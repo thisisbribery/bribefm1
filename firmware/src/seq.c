@@ -1327,6 +1327,70 @@ static void seq_tick(track_t *t, uint32_t n)
  * here: midi_event drops them), SEL (1) every channel the selected track; CH5-8 .. CH13-16 (2..4) as CH1-4 on
  * their four channels (midi_base); TRACK (5, 1.5.5) the first track set to the channel, else the first set to OMNI, else
  * none (dropped as a channel outside a block) */
+static volatile uint8_t bench_dual;          /* Bribeluge bench (bench.c con_dual) */
+/* Bribe Link SAT: what the MIDI ISR notes for the main loop (sat.c): a patch slot + 1 (0: none) and the knob CCs per part */
+#define SAT_NCC 12u
+static const uint8_t SAT_CC[SAT_NCC] = {74, 71, 44, 73, 75, 79, 72, 46, 47, 48, 49, 5};
+static volatile uint16_t sat_slot_req[NPART], sat_cc_req[NPART];
+static volatile uint8_t sat_ccv[NPART][SAT_NCC];
+/* The knobs move the sound around the patch: 64 is the patch as made, 127 the control's top, 0 its bottom */
+static uint8_t sat_base[NPART][SAT_NCC];     /* the patch's own values, in SAT_CC's order */
+static uint8_t sat_knob[NPART][SAT_NCC];     /* where the Deluge's knobs are, + 1 (0: not sent yet, as 64) */
+static uint32_t sat_value(uint32_t tr, uint32_t k)
+{
+    uint32_t b = sat_base[tr][k], v = sat_knob[tr][k] ? sat_knob[tr][k] - 1u : 64u;
+    return v >= 64u ? b + ((127u - b) * (v - 64u) + 31u) / 63u : b * v / 64u;
+}
+static void sat_apply_par(uint32_t tr, uint32_t k)       /* k < 11 (the glide is in the patch's bytes: sat.c) */
+{
+    static const uint8_t SAT_P[10] = {P_E0, P_E1, P_E2, P_ATK, P_DEC, P_SUS, P_REL, P_E3, P_E4, P_E5};
+    uint32_t v = sat_value(tr, k);
+    if (k < 10u)
+        trk[tr].p[SAT_P[k]] = (int16_t)v;
+    else                                                 /* the filter contour's release (its own from now on) */
+        trk[tr].frel = (uint8_t)(0x80u | v);
+}
+/* A patch going in releases what its part plays, so the notes that come while it does wait for it: 1 from the Program Change
+ * (ISR), 2 once the main loop has loaded it; events_block then plays them, after that release */
+#define SAT_NQ 12u
+static volatile uint8_t sat_wait[NPART];
+static uint8_t sat_q[NPART][SAT_NQ][2], sat_qn[NPART];
+/* ISR. Straight into the part, so a note right after it starts with it; with a patch going in, after that (sat_poll) */
+static void sat_cc_note(uint32_t tr, uint32_t cc, uint32_t v)
+{
+    uint32_t k;
+    tr %= NPART;
+    for (k = 0; k < SAT_NCC; k++)
+        if (SAT_CC[k] == cc) {
+            sat_ccv[tr][k] = (uint8_t)v;
+            if (k < 11u && !sat_wait[tr] && !((sat_cc_req[tr] >> k) & 1u)) {
+                sat_knob[tr][k] = (uint8_t)(v + 1u);
+                sat_apply_par(tr, k);
+            } else
+                sat_cc_req[tr] |= (uint16_t)(1u << k);
+        }
+}
+static int sat_note_waits(uint32_t tr, uint32_t note, uint32_t vel)
+{
+    uint32_t i;
+    if (tr >= NPART || !sat_wait[tr])
+        return 0;
+    for (i = 0; i < sat_qn[tr]; i++)
+        if (sat_q[tr][i][0] == note) {                   /* again: the newer one; its note-off: not at all */
+            sat_q[tr][i][0] = sat_q[tr][--sat_qn[tr]][0];
+            sat_q[tr][i][1] = sat_q[tr][sat_qn[tr]][1];
+            if (!vel)
+                return 1;
+            break;
+        }
+    if (!vel)
+        return 0;                                        /* (a note from before the patch) */
+    if (sat_qn[tr] < SAT_NQ) {
+        sat_q[tr][sat_qn[tr]][0] = (uint8_t)note;
+        sat_q[tr][sat_qn[tr]++][1] = (uint8_t)vel;
+    }
+    return 1;
+}
 static uint8_t midi_route;                 /* the G_ROUTE events_block last saw (a change to a block: midi_route_block;
                                             * MIDI_ROUTE_AGAIN: TRACK's channels changed, the same again) */
 #define MIDI_ROUTE_AGAIN 0xFFu
@@ -1352,8 +1416,8 @@ static int32_t midi_slot(uint32_t ch)      /* the track channel ch plays, -1 non
 {
     int32_t b = midi_base(), omni = -1;
 #if FELUCCA_FMINI_ONLY
-    (void)b; (void)omni; (void)ch;
-    return 0;
+    (void)b; (void)omni;
+    return bench_dual && ch < NPART ? (int32_t)ch : 0;   /* Bribeluge bench: console 'dual' -> channel k plays track k */
 #endif
     uint32_t i;
     if (b != -2)
@@ -1560,6 +1624,13 @@ static void events_block(uint32_t n)
             arp_forget(t);
         }
         engine_block(t);                              /* engine switch: fade, then switch (voice.c) */
+        if (bench_dual && i < NPART && sat_wait[i] == 2u) {   /* SAT: the patch is in, the notes that waited for it */
+            uint32_t q;
+            sat_wait[i] = 0;
+            for (q = 0; q < sat_qn[i]; q++)
+                midi_note_event(i, sat_q[i][q][0], sat_q[i][q][1]);
+            sat_qn[i] = 0;
+        }
         /* ARP turned off, or HOLD released with no key down: drop the latched chord */
         if ((t->armp && !t->p[P_AMODE]) || (t->aholdp && !t->p[P_AHOLD] && !t->arp_phys)) {
             t->nheld = 0;

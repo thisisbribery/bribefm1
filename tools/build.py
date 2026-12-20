@@ -207,7 +207,8 @@ def build_app():
     flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen"]
     for flag in ("FELUCCA_FLASH", "FELUCCA_OTA", "FELUCCA_OTA_DRYRUN", "FELUCCA_OTA_RAMONLY", "FELUCCA_CDC",
                  "FELUCCA_UART", "FELUCCA_UAC", "FELUCCA_UAC_TONE", "FELUCCA_UAC_48K", "FELUCCA_ICONS", "FELUCCA_FM4",
-                 "FELUCCA_CDC_DEFAULT", "FELUCCA_UAC_AS_FIRST", "FELUCCA_CPU2", "FELUCCA_FMINI_ONLY"):
+                 "FELUCCA_CDC_DEFAULT", "FELUCCA_UAC_AS_FIRST", "FELUCCA_CPU2", "FELUCCA_FMINI_ONLY",
+                 "FELUCCA_UAC_STEMS"):
         v = os.environ.get(flag)    # unset: the default in firmware/src/felucca.c
         if v in ("0", "1"):
             flags.append(f"-D{flag}={v}")
@@ -242,8 +243,16 @@ def build_app():
             raise SystemExit("app.ld: the XIP LENGTH line was not found")
         ld = OUT / "app.ld"
         ld.write_text(txt.replace("LENGTH = 0x8DFBC", f"LENGTH = {APP_SLOT:#X}".replace("0X", "0x")))
+    # Bribeluge step 0 bench: the v1.78 BRUNO106 oscillator + IR3109 filter, soft float (bench/)
+    cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
+           "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim", "-Ibench/src", "-isystem", "/opt/jieli/pi32v2/include",
+           "-w", "-c")
+    tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bench" / "bench_bruno.cpp", "-o", OUT / "bench_bruno.o"),
+           ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
+            OUT / "bruno106_osc.o"))
     tc("pi32v2/bin/ld", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
-       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", "-o", elf)
+       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bench_bruno.o", OUT / "bruno106_osc.o",
+       "/opt/jieli/pi32v2/lib/libm.a", "/opt/jieli/pi32v2/lib/libcompiler-rt.a", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)
     *_, syms, dis, rt = tc_all(("common/bin/objcopy", "-O", "binary", "-j", ".text", elf, OUT / "text.bin"),

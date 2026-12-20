@@ -1631,7 +1631,26 @@ static const uint16_t ENG_VCOST[NENGINES] = {163, FELUCCA_FM4 ? 181 : 0, 162, 67
 
 /* one synth part into the dry mix and the sends of sm (mx[0]; mx[1] on the second core); a part with no voice sounding costs
  * the LFO tick and a cleared buffer only (after the DIST tail has run out) */
+#if FELUCCA_UAC_STEMS
+/* Bribe Link SAT: the four parts on their own, after their level, before the sends and the master (usb.c uac_tap sends
+ * each to the Deluge as a channel). The left sum's difference: a part is mono, its pan 0 and SPREAD off here (sat.c).
+ * Each part writes only its own: either core may render it */
+static int32_t stem[NPART][CTL] __attribute__((section(".pool")));
+static void mix_part_body(track_t *t, uint32_t n SM_DECL);
 static void mix_part(track_t *t, uint32_t n SM_DECL)
+{
+    uint32_t k = (uint32_t)(t - trk) % NPART, i;
+    int32_t pl[CTL];
+    for (i = 0; i < n; i++)
+        pl[i] = SM(l)[i];
+    mix_part_body(t, n SM_ARG(sm));
+    for (i = 0; i < n; i++)
+        stem[k][i] = SM(l)[i] - pl[i];
+}
+#else
+#define mix_part_body mix_part
+#endif
+static void mix_part_body(track_t *t, uint32_t n SM_DECL)
 {
     int32_t *b = SM(b);
     uint32_t i;

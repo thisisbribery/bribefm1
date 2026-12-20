@@ -1223,6 +1223,10 @@ static void fa_arp_show(void)
     fa_ar = 1;
 }
 
+#if BRIBE_SAT_TEST
+static void fa_factory_extras(track_t *t, uint32_t n);
+#include "sat.c"
+#endif
 /* control n of the list -> its page and place, its tag and name */
 static void fa_ctl_loc(uint32_t n, uint32_t *pg, uint32_t *i)
 {
@@ -2873,6 +2877,9 @@ static void fa_input(void)
     }
     fa_track_preset();                                      /* a new preset (the knob, a Program Change, a saved one): the screen stays */
     fa_cc_poll();                                         /* the CCs the MIDI inputs brought */
+#if BRIBE_SAT_TEST
+    sat_poll();                                           /* the Deluge's patches and knobs, part by part */
+#endif
     if (fa_gl || fa_sq || fa_ar || fa_sv || fa_page != 6u)
         fmg_fx = 0;
     if (fa_page != 3u && fa_gl == 7u)
@@ -3226,6 +3233,18 @@ static void fa_init(void)
     fa_cpu_seen = cpu_crit;
     fa_cpu_last = fm1_ms - 1000u;
     fa_mono();
+#if BRIBE_SAT_TEST
+    /* Bribe Link SAT (Bribeluge): MIDI ch 1..4 play parts 1..4, until the Deluge picks their patches (sat.c) */
+    {
+        static const uint8_t SLOT[NPART] = {41, 30, 0, 40};   /* WARM PAD, MINI BASS, MINI LEAD, SOLINA */
+        for (i = 0; i < NPART; i++) {
+            sat_load(i, SLOT[i]);
+            trk[i].p[P_MUTE] = 0;
+        }
+    }
+    song.g[G_ROUTE] = 0;
+    bench_dual = 1;
+#endif
     fa_page = FA_HOME_PAGE;                                 /* power-on: HOME's page, FILT (1.21.0) */
     fa_track_preset();                                      /* the patch loaded at power-on: shown, no pop-up */
     fa_primed = 1;

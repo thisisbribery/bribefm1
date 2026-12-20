@@ -29,6 +29,13 @@
 #ifndef FELUCCA_UAC
 #define FELUCCA_UAC 0
 #endif
+#ifndef FELUCCA_UAC_STEMS
+#define FELUCCA_UAC_STEMS 0      /* Bribe Link SAT: 4 channels of 32 bits = the four parts dry, each mono (fx.c stem) */
+#endif
+#if FELUCCA_UAC_STEMS
+#undef FELUCCA_UAC_48K
+#define FELUCCA_UAC_48K 0        /* (stems: 44.1 kHz only) */
+#endif
 #ifndef FELUCCA_UAC_48K
 #define FELUCCA_UAC_48K 1
 #endif
@@ -95,10 +102,22 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #define UA_MAXF 46u              /* frames in the largest packet */
 #endif
 #define UAC_MAXP (UA_MAXF * 4u)
+#if FELUCCA_UAC_STEMS
+#define UAC_NCH 4u               /* channels to the host: part 1 .. part 4 */
+#define UAC_SSZ 4u               /* bytes a sample */
+#define UAC_IT_CFG 0x00u         /* (no spatial positions) */
+#define STEM_SHIFT 13            /* a part's LSB (16-bit full scale: 32768) -> 32 bits with 18 dB above it: every bit, no clipping */
+static uint32_t ua_stem[3][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
+#else
+#define UAC_NCH 2u
+#define UAC_SSZ 2u
+#define UAC_IT_CFG 0x03u
+#endif
+#define UAC_IN_MAXP (UA_MAXF * UAC_SSZ * UAC_NCH)
 _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
 static uint32_t ua_ring[UA_N];
 static volatile uint32_t ua_w, ua_r;
-static uint32_t ep4tx[UA_MAXF] __attribute__((aligned(4)));
+static uint32_t ep4tx[UAC_IN_MAXP / 4u] __attribute__((aligned(4)));
 #if FELUCCA_UAC_OUT
 /* the playback stream (EP3 OUT, step 2): the packets' frames go to pb_ring (16-bit L | R << 16, as ua_ring);
  * step 3 reads it in the audio ISR. Written only by the TIMER5 ISR (usb_poll), so no lock. */
@@ -286,7 +305,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define D_FMT 14, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
 #define FMT_LEN 14
 #elif FELUCCA_UAC
-#define D_FMT 11, 0x24, 2, 1, 2, 2, 16, 1, UAC_RATE & 0xFF, (UAC_RATE >> 8) & 0xFF, UAC_RATE >> 16,
+#define D_FMT 11, 0x24, 2, 1, UAC_NCH, UAC_SSZ, UAC_SSZ * 8u, 1, UAC_RATE & 0xFF, (UAC_RATE >> 8) & 0xFF, UAC_RATE >> 16,
 #define FMT_LEN 11
 #else
 #define FMT_LEN 0
@@ -317,7 +336,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define D_AC(a)                                                                                      \
     9, 4, (a), 0, 0, 1, 1, 0, 0,                                                                     \
     11, 0x24, 1, 0x00, 0x01, 53, 0, 3, AC_COLL(a),         /* AC header 1.00: audio + MIDI streaming */ \
-    12, 0x24, 2, 1, 0x03, 0x06, 0, 2, 0x03, 0x00, 0, 0,    /* input terminal 1: line, 2 ch (L R) */      \
+    12, 0x24, 2, 1, 0x03, 0x06, 0, UAC_NCH, UAC_IT_CFG, 0x00, 0, 0,    /* input terminal 1: line, 2 ch (L R) */      \
     9, 0x24, 3, 2, 0x01, 0x01, 0, 1, 0,                    /* output terminal 2: USB streaming, from 1 */ \
     12, 0x24, 2, 3, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,    /* input terminal 3: USB streaming, 2 ch (playback) */ \
     9, 0x24, 3, 4, 0x01, 0x03, 0, 3, 3,                    /* output terminal 4: speaker, from 3; name: string 3 (FM-1 Audio) */
@@ -326,7 +345,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
     9, 4, (s), 1, 1, 1, 2, 0, 0,                           /* alt 1: the stream */                      \
     7, 0x24, 1, 2, 1, 0x01, 0x00,                          /* AS general: terminal 2, delay 1, PCM */   \
     D_FMT                                                  /* type I: 2 ch, 16 bit, the rates */        \
-    9, 5, 0x84, 0x05, UAC_MAXP & 0xFF, UAC_MAXP >> 8, 1, 0, 0,   /* EP4 IN isochronous async, 1 ms */   \
+    9, 5, 0x84, 0x05, UAC_IN_MAXP & 0xFF, UAC_IN_MAXP >> 8, 1, 0, 0,   /* EP4 IN isochronous async, 1 ms */   \
     7, 0x25, 1, 0x01, 0, 0, 0,                             /* CS endpoint: sampling frequency control */
 #define D_ASO(s)                                                                                     \
     9, 4, (s), 0, 0, 1, 2, 0, 0,                           /* playback, alt 0: no bandwidth */          \
@@ -344,14 +363,14 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define D_AC(a)                                                                                      \
     9, 4, (a), 0, 0, 1, 1, 0, 0,                                                                     \
     10, 0x24, 1, 0x00, 0x01, 31, 0, 2, AC_COLL(a),         /* AC header 1.00: audio + MIDI streaming */ \
-    12, 0x24, 2, 1, 0x03, 0x06, 0, 2, 0x03, 0x00, 0, 0,    /* input terminal 1: line, 2 ch (L R) */      \
+    12, 0x24, 2, 1, 0x03, 0x06, 0, UAC_NCH, UAC_IT_CFG, 0x00, 0, 0,    /* input terminal 1: line, 2 ch (L R) */      \
     9, 0x24, 3, 2, 0x01, 0x01, 0, 1, 0,                    /* output terminal 2: USB streaming, from 1 */
 #define D_AS(s)                                                                                      \
     9, 4, (s), 0, 0, 1, 2, 0, 0,                           /* audio streaming, alt 0: no bandwidth */    \
     9, 4, (s), 1, 1, 1, 2, 0, 0,                           /* alt 1: the stream */                      \
     7, 0x24, 1, 2, 1, 0x01, 0x00,                          /* AS general: terminal 2, delay 1, PCM */   \
     D_FMT                                                  /* type I: 2 ch, 16 bit, the rates */        \
-    9, 5, 0x84, 0x05, UAC_MAXP & 0xFF, UAC_MAXP >> 8, 1, 0, 0,   /* EP4 IN isochronous async, 1 ms */   \
+    9, 5, 0x84, 0x05, UAC_IN_MAXP & 0xFF, UAC_IN_MAXP >> 8, 1, 0, 0,   /* EP4 IN isochronous async, 1 ms */   \
     7, 0x25, 1, 0x01, 0, 0, 0,                             /* CS endpoint: sampling frequency control */
 #define D_ASO(s)
 #endif
@@ -1412,9 +1431,21 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
         (void)out;
     }
 #else
+#if FELUCCA_UAC_STEMS
+    {                                                   /* the parts, dry (fx.c mix_part), not the master */
+        uint32_t p;
+        for (p = 0; p < NPART; p++) {
+            uint32_t *d = p ? ua_stem[p - 1u] : ua_ring;
+            for (i = 0; i < n; i++)
+                d[(w + i) & (UA_N - 1u)] = (uint32_t)clamp(stem[p][i], -(1 << 18), (1 << 18) - 1) << STEM_SHIFT;
+        }
+    }
+    (void)out;
+#else
     for (i = 0; i < n; i++)
         ua_ring[(w + i) & (UA_N - 1u)] = (uint32_t)(uint16_t)uac_s16(out[2u * i]) |
                                          (uint32_t)(uint16_t)uac_s16(out[2u * i + 1u]) << 16;
+#endif
 #endif
     RING_PUBLISH();
     ua_w = w + n;
@@ -1440,7 +1471,7 @@ static uint32_t uac_packet(uint32_t *d)
         }
     }
     if (!uac.go || uac.ring48 != uac.r48) {             /* not primed (at this rate) yet */
-        for (i = 0; i < n; i++)
+        for (i = 0; i < n * UAC_NCH * UAC_SSZ / 4u; i++)
             d[i] = 0;
         return n;
     }
@@ -1455,6 +1486,20 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
+#if FELUCCA_UAC_STEMS
+    for (i = 0; i < k; i++) {                           /* frames of four words: part 1 .. part 4 */
+        uint32_t x = (r + i) & (UA_N - 1u);
+        d[4u * i] = ua_ring[x];
+        d[4u * i + 1u] = ua_stem[0][x];
+        d[4u * i + 2u] = ua_stem[1][x];
+        d[4u * i + 3u] = ua_stem[2][x];
+    }
+    if (k < n) {
+        uac.underruns++;
+        for (i = 4u * k; i < 4u * n; i++)
+            d[i] = 0;                                   /* (silence: a repeated frame of the parts is no better) */
+    }
+#else
     for (i = 0; i < k; i++)
         d[i] = ua_ring[(r + i) & (UA_N - 1u)];
     if (k < n) {
@@ -1464,6 +1509,7 @@ static uint32_t uac_packet(uint32_t *d)
             d[i] = last;
     }
     uac.last = d[n - 1u];
+#endif
     RING_PUBLISH();
     ua_r = r + k;
     uac.pkts++;
@@ -1497,7 +1543,7 @@ static void uac_service(void)
     uac.queued = 1;
     uac.wait = 0;
     n = uac_packet(ep4tx);
-    fm1_usb_ep4_send(ep4tx, n * 4u);
+    fm1_usb_ep4_send(ep4tx, n * UAC_SSZ * UAC_NCH);
     sie_wr(S_TXCSR1, 0x01);                             /* TxPktRdy (and UnderRun cleared) */
 }
 #endif

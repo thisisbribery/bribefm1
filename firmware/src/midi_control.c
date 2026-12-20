@@ -47,7 +47,7 @@ static void midi_expression(track_t *t, const midi_channel_t *c)
     if (drum_track(t))
         return;
 #if FELUCCA_FMINI_ONLY
-    {   /* FMini-1: GLO > PITCH BEND (+-2, +-12, +2 -12, +2 -24 semitones); RPN 0 does not change it */
+    if (!bench_dual) {   /* (SAT: each part its channel's bend and RPN 0 range) FMini-1: GLO > PITCH BEND (+-2, +-12, +2 -12, +2 -24 semitones); RPN 0 does not change it */
         static const uint8_t UP[4] = {2, 12, 2, 2}, DN[4] = {2, 12, 12, 24};
         int32_t r = (int32_t)(fm_wheel < 0 ? DN : UP)[fm_bend_mode & 3u] * 256;
         midi_bend_target[trk_index(t)] = (int32_t)fm_wheel * r / (fm_wheel < 0 ? 8192 : 8191);
@@ -145,6 +145,8 @@ static void midi_note_event(uint32_t ch, uint32_t note, uint32_t vel)
 {
     midi_channel_t *c = midi_channel(ch);
     uint32_t id = midi_notes[ch][note] & 0x7Fu;
+    if (bench_dual && sat_note_waits(ch, note, vel))     /* SAT: a patch is going in */
+        return;
     if (vel) {
         track_t *t = midi_track(ch);
         /* Repeated notes replace the previous press, including a pedal-held one. */
@@ -310,6 +312,10 @@ static void __attribute__((noinline)) midi_cc_map(track_t *t, uint32_t cc, uint3
     uint32_t i, id = 0xFFFFu, e;
 #if FELUCCA_FMINI_ONLY
     (void)t; (void)i; (void)id; (void)e;
+    if (bench_dual) {                                    /* SAT: each part has its own knobs (sat.c) */
+        sat_cc_note(trk_index(t), cc, value);
+        return;
+    }
     fm_cc_rx[cc & 127u] = (uint8_t)value;                /* FMini-1: GLO > MIDI CC's map, applied by the main loop */
     fm_cc_pend[(cc & 127u) >> 5] |= 1u << (cc & 31u);
     return;
@@ -339,6 +345,8 @@ static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
         c->wheel = (uint8_t)value;
         break;
     case 120:                                      /* All Sound Off: ignores the pedal */
+        if (bench_dual && ch < NPART)
+            sat_qn[ch] = 0;
         mask = midi_targets(ch);
         for (i = 0; i < NTRK; i++)
             if (mask & (1u << i))
@@ -447,6 +455,10 @@ static void __attribute__((noinline)) midi_event(uint32_t st, uint32_t ch, uint3
         midi_control(ch, d1, d2);
     } else if (st == 0xD0u)
         mod_midi(midi_track(ch), st, d1, d2);
+    else if (st == 0xC0u && bench_dual) {          /* SAT: slot = CC32 x 128 + program, loaded by the main loop (sat.c) */
+        sat_wait[trk_index(midi_track(ch)) % NPART] = 1;
+        sat_slot_req[trk_index(midi_track(ch)) % NPART] = (uint16_t)(midi_channel(ch)->bank_lsb * 128u + d1 + 1u);
+    }
     else if (st == 0xC0u && mpc_io && d1 < 100u) { /* Program Change 0..99 in the bank selected by CC0 / CC32; the main
                                                     * loop loads bank x 100 + program (ui.c midi_pc_poll) */
         midi_channel_t *c = midi_channel(ch);

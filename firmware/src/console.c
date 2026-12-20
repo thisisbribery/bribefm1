@@ -424,12 +424,29 @@ static void con_padtest(void)
 }
 #endif
 
+static void con_bench(void);
+static void con_poly(void);
+static void con_cpu2(int on);
+static void con_dual(void);
+static void con_reboot(void);
 static void con_exec(const char *p)
 {
     if (con_word(&p, "help") || con_word(&p, "?"))
         con_puts("status  dbg  inp  crash  params  memr ADDR [LEN]  flr OFF [LEN]  uboot yes\r\n");
     else if (con_word(&p, "status"))
         con_status();
+    else if (con_word(&p, "bench"))
+        con_bench();
+    else if (con_word(&p, "poly"))
+        con_poly();
+    else if (con_word(&p, "cpu2on"))
+        con_cpu2(1);
+    else if (con_word(&p, "cpu2off"))
+        con_cpu2(0);
+    else if (con_word(&p, "dual"))
+        con_dual();
+    else if (con_word(&p, "reboot"))
+        con_reboot();
     else if (con_word(&p, "dbg"))
         con_dbg();
     else if (con_word(&p, "crash"))

@@ -1,0 +1,4 @@
+#pragma once
+namespace std {
+template <class To, class From> inline To bit_cast(const From& f) { To t; __builtin_memcpy(&t, &f, sizeof(To)); return t; }
+}

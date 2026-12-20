@@ -230,8 +230,10 @@ static void fmini_poll(void)
 
 /* once a block and part, before its voices: the ISR's copy of the patch, the noise (one source for all the part's
  * voices, white or pink: Kellet's filter) and the modulation noise */
+static volatile uint8_t bench_dual;                  /* (seq.c) */
 static void fmini_block(track_t *t)
 {
+    const int32_t glide = bench_dual ? 4600 : 238;       /* SAT: 10 ms, so the Deluge's automation and locks land on their step */
     uint32_t tr = (uint32_t)(t - trk), i;
     const uint8_t *g;
     if (tr >= NTRK)
@@ -253,7 +255,7 @@ static void fmini_block(track_t *t)
                 fmini_sm[tr][j] = want;
                 continue;
             }
-            st = d >= 0 ? (int32_t)(((int64_t)d * 238) >> 16) : -(int32_t)(((int64_t)-d * 238) >> 16);
+            st = d >= 0 ? (int32_t)(((int64_t)d * glide) >> 16) : -(int32_t)(((int64_t)-d * glide) >> 16);
             if (!st)
                 st = d > 0 ? 1 : d < 0 ? -1 : 0;
             fmini_sm[tr][j] += st;

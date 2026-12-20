@@ -1,0 +1,3 @@
+#pragma once
+extern "C" { float expf(float); float tanhf(float); float tanf(float); float fabsf(float); float sqrtf(float); float logf(float); float powf(float, float); float sinf(float); float exp2f(float); }
+namespace std { inline float fabs(float x) { return fabsf(x); } inline float exp(float x) { return expf(x); } inline float tanh(float x) { return tanhf(x); } inline float tan(float x) { return tanf(x); } }

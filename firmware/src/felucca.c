@@ -144,6 +144,7 @@
 #endif
 #if FELUCCA_CDC
 #include "console.c"
+#include "bench.c"
 #endif
 #include "master.c"              /* the MASTER pot (#137: read before the audio starts) */
 #include "fmini_app.c"
