@@ -1048,6 +1048,15 @@ static void sysex_byte(uint8_t b)
     static const uint8_t UBOOT_KEY[6] = {0xF0, 0x22, 0x24, 0x35, 0x7D, 0xF7};
     if (b >= 0xF8u)
         return;                                        /* realtime may occur anywhere in SysEx */
+#if FELUCCA_UAC_STEMS && !defined(FELUCCA_LOADER)
+    if (bribe_rx(b)) {                                  /* Bribe Link: a Deluge track's notes and knobs */
+        usb.sx_on = 0;
+#if FELUCCA_OTA
+        sx_collect = 0;
+#endif
+        return;
+    }
+#endif
     if ((b & 0x80u) && b != 0xF0u && b != 0xF7u) {
         usb.sx_on = 0;
 #if FELUCCA_OTA
@@ -1132,6 +1141,10 @@ static int ep1_take(const uint8_t *b, uint32_t n)
 #ifndef FELUCCA_LOADER
     if (MQ - (mi_w - mi_r) < EP1_ROOM)
         return 0;
+#if FELUCCA_UAC_STEMS
+    if (!bribe_room())
+        return 0;
+#endif
 #endif
     for (i = 0; i + 3u < n; i += 4u)
         midi_in_event((uint32_t)b[i] | (uint32_t)b[i + 1] << 8 | (uint32_t)b[i + 2] << 16 | (uint32_t)b[i + 3] << 24);
@@ -1436,6 +1449,14 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
         uint32_t p;
         for (p = 0; p < NPART; p++) {
             uint32_t *d = p ? ua_stem[p - 1u] : ua_ring;
+#ifndef FELUCCA_LOADER
+            if (bribe_on && p >= 2u) {                  /* parts 3 and 4: a Deluge track's voices, left and right */
+                const int32_t *s = bribe_out[p - 2u] + bribe_at;
+                for (i = 0; i < n; i++)
+                    d[(w + i) & (UA_N - 1u)] = (uint32_t)s[i];
+                continue;
+            }
+#endif
             for (i = 0; i < n; i++)
                 d[(w + i) & (UA_N - 1u)] = (uint32_t)clamp(stem[p][i], -(1 << 18), (1 << 18) - 1) << STEM_SHIFT;
         }

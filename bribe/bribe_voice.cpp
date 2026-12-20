@@ -1,0 +1,1654 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Bribe Link: the Deluge's BRUNO106 synth voice on the FM-1. The Bribeluge firmware's own voice code (Voice::render and
+// what it calls: envelopes, LFOs, patch cables, the BRUNO106 oscillator and filter), cut down to what a BRUNO track
+// uses, so a track sounds the same here as on the Deluge. Built on the Synthstrom Audible Deluge Firmware and its
+// community fork; the oscillator and filter are after Ultramaster KR-106. C++17 at most: the FM-1's compiler is clang 4.
+//
+// The Deluge sends a track's settings (SETUP), then its knobs, notes and clock as events with the Deluge's sample time.
+// bribe_rx() takes them a byte at a time from the USB interrupt; bribe_render() plays them in the audio interrupt.
+// Integers only cross to the C side (this file is built for the float unit, that one isn't).
+#include "bribe.h"
+#include "tables.h"
+#include "dsp/drum_synth/bruno106.h"
+#include "dsp/filter/bruno106_core.h"
+#include <algorithm>
+#include <cmath>
+namespace osc = deluge::dsp::drum_synth::bruno106;
+namespace ir = deluge::dsp::filter::bruno106;
+extern "C" void* memset(void*, int, __SIZE_TYPE__);
+
+#ifdef BRIBE_FM1
+#define BIG __attribute__((section(".pool"))) /* zeroed at boot, as .bss */
+#else
+#define BIG
+#endif
+#define INLINE __attribute__((always_inline)) inline
+
+namespace {
+
+constexpr int32_t kMin = -2147483647 - 1, kMax = 2147483647;
+constexpr int kSlots = 10;      ///< Voices, the ones fading out counted
+constexpr int kPlaying = 8;     ///< Voices before the oldest makes way
+constexpr int kOscs = 28;       ///< Oscillators: one per voice, or per unison part
+constexpr int kBlock = 64;      ///< Frames a voice renders at a time
+constexpr int kCables = 32;
+
+// --- The Deluge's fixed point ----------------------------------------------------------------------------------------
+
+INLINE int32_t mul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
+INLINE int32_t mulR(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b + 0x80000000ll) >> 32); }
+INLINE int32_t addSat(int32_t a, int32_t b) {
+	const int64_t s = (int64_t)a + b;
+	return s > kMax ? kMax : s < kMin ? kMin : (int32_t)s;
+}
+INLINE int32_t satBits(int32_t v, int bits) {
+	const int32_t top = (int32_t)((1u << (bits - 1)) - 1u);
+	return v > top ? top : v < -top - 1 ? -top - 1 : v;
+}
+INLINE int32_t shlSat(int32_t v, int n) { return (int32_t)((uint32_t)satBits(v, 32 - n) << n); }
+INLINE int32_t clamp64(int64_t v) { return v > kMax ? kMax : v < kMin ? kMin : (int32_t)v; }
+
+int32_t table16(uint32_t input, int bits, const uint16_t* table) { // interpolateTable(), 256 steps
+	const uint32_t which = input >> (bits - 8);
+	const int shift = bits - 15 - 8;
+	const uint32_t shifted = shift >= 0 ? input >> shift : input << -shift;
+	const int32_t s2 = shifted & 32767, s1 = 32768 - s2;
+	return (int32_t)((uint32_t)table[which] * (uint32_t)s1 + (uint32_t)table[which + 1] * (uint32_t)s2);
+}
+uint32_t tableInverse(int32_t valueBig, int bits, const uint16_t* table) { // interpolateTableInverse()
+	const int32_t value = valueBig >> 15;
+	const int32_t dir = (table[0] < table[256]) ? 1 : -1;
+	if ((value - table[0]) * dir <= 0)
+		return 0;
+	if ((value - table[256]) * dir >= 0)
+		return (1u << bits) - 1;
+	int32_t lo = 0, hi = 256;
+	while (lo + 1 < hi) {
+		const int32_t at = (lo + hi) >> 1;
+		if ((value - table[at]) * dir >= 0)
+			lo = at;
+		else
+			hi = at;
+	}
+	uint32_t out = (uint32_t)lo << (bits - 8);
+	// As it's written there. On a falling table both sides wrap, so it's a whole step every time: kept, to sound the same
+	out += (uint32_t)((uint64_t)(int64_t)(valueBig - ((int32_t)table[lo] << 15)) * (1u << (bits - 8))
+	                  / (uint64_t)(int64_t)(((int32_t)table[lo + 1] - (int32_t)table[lo]) * 32768));
+	return out;
+}
+int32_t sine(uint32_t phase, int bits = 32) {
+	const uint32_t which = phase >> (bits - 8);
+	const int shift = bits - 16 - 8;
+	const uint32_t shifted = shift >= 0 ? phase >> shift : phase << -shift;
+	const int32_t s2 = shifted & 65535, s1 = 65536 - s2;
+	return (int32_t)sineWaveSmall[which] * s1 + (int32_t)sineWaveSmall[which + 1] * s2;
+}
+int32_t lerp31(const int32_t* t, int32_t further) {
+	return (int32_t)((uint32_t)(mul(t[1], further) + mul(t[0], kMax - further)) << 1);
+}
+int32_t expOf(int32_t preset, int32_t adjustment) { // getExp()
+	const int32_t up = (adjustment >> 26) + 2;
+	const int32_t v = mul(preset, table16((uint32_t)adjustment & 67108863u, 26, expTableSmall));
+	if (up > 0)
+		return shlSat(v, up > 31 ? 31 : up);
+	return v >> (-up > 31 ? 31 : -up);
+}
+int32_t releaseRate(int32_t input) { // lookupReleaseRate()
+	const int32_t which = (input >> 24) + 32;
+	if (which < 0)
+		return releaseRateTable64[0];
+	if (which >= 64)
+		return releaseRateTable64[64];
+	return lerp31(&releaseRateTable64[which], (int32_t)(((uint32_t)input << 7) & 2147483647u));
+}
+int32_t tanOf(int32_t input) { // instantTan()
+	return lerp31(&tanTable[input >> 25], (int32_t)(((uint32_t)input << 6) & 2147483647u));
+}
+INLINE int32_t detune(int32_t increment, int32_t multiplier) { return (int32_t)((uint32_t)mul(increment, multiplier) << 2); }
+
+uint32_t noiseState = 380116160u;
+INLINE int32_t noise() { return (int32_t)(noiseState = 69069u * noiseState + 1234567u); }
+
+// --- Params and sources: the Deluge's numbers (share_link.cpp there checks them) --------------------------------------
+
+enum {
+	OSC_A_VOLUME, OSC_B_VOLUME, VOLUME, NOISE_VOLUME, MOD0_VOLUME, MOD1_VOLUME, FOLD,
+	FIRST_LINEAR, MOD0_FEEDBACK = FIRST_LINEAR, MOD1_FEEDBACK, CARRIER0_FEEDBACK, CARRIER1_FEEDBACK, LPF_RES, HPF_RES,
+	ENV_SUSTAIN, LPF_MORPH = ENV_SUSTAIN + 4, HPF_MORPH, VOICE_FEEDBACK,
+	FIRST_HYBRID, A_WIDTH = FIRST_HYBRID, B_WIDTH, A_WAVE, B_WAVE, PAN, A_START, B_START,
+	FIRST_EXP, LPF_FREQ = FIRST_EXP, PITCH, A_PITCH, B_PITCH, MOD0_PITCH, MOD1_PITCH, HPF_FREQ, LFO_RATE_L1, LFO_RATE_L2,
+	ENV_ATTACK, ENV_DECAY = ENV_ATTACK + 4, ENV_RELEASE = ENV_DECAY + 4,
+	LOCALS = ENV_RELEASE + 4,
+	LFO_RATE_G1 = LOCALS + 7, LFO_RATE_G2, PARAMS
+};
+enum { LFO_G1, LFO_G2, SIDECHAIN, ENV_0, LFO_L1 = ENV_0 + 4, LFO_L2, SRC_X, SRC_Y, AFTERTOUCH, VELOCITY, NOTE, RANDOM, SOURCES };
+enum { ATTACK, HOLD, DECAY, SUSTAIN, RELEASE, FAST_RELEASE, OFF };
+enum { SINE, TRIANGLE, SQUARE, SAW, SAMPLE_HOLD, WALK, WARBLE };
+enum { AUTO, POLY, MONO, LEGATO, CHOKE };
+constexpr uint32_t kSoftCull = 65536;
+constexpr int32_t kUnityPitch = 1 << 24;
+constexpr int32_t kOne = 536870912;
+
+int32_t rangeOf(int p) {
+	if (p >= ENV_ATTACK && p < ENV_ATTACK + 4)
+		return 805306368;
+	if (p >= PITCH && p <= MOD1_PITCH)
+		return 536870912;
+	if (p == LPF_FREQ)
+		return 751619276;
+	return 1073741824;
+}
+int32_t neutralOf(int p) {
+	if (p <= NOISE_VOLUME)
+		return 134217728;
+	if (p <= MOD1_VOLUME)
+		return 33554432;
+	if (p >= ENV_SUSTAIN && p < ENV_SUSTAIN + 4)
+		return 1073741824;
+	if (p == FOLD || p == LPF_RES || p == HPF_RES || p == LPF_MORPH || p == HPF_MORPH)
+		return 25 * 10737418;
+	if (p >= PITCH && p <= MOD1_PITCH)
+		return kUnityPitch;
+	if (p == LPF_FREQ)
+		return 2000000;
+	if (p == LFO_RATE_L1 || p == LFO_RATE_L2 || p == LFO_RATE_G1 || p == LFO_RATE_G2)
+		return 121739;
+	if (p >= ENV_ATTACK && p < ENV_ATTACK + 4)
+		return 4096;
+	if (p >= ENV_DECAY && p < ENV_DECAY + 4)
+		return 70 << 9;
+	if (p >= ENV_RELEASE && p < ENV_RELEASE + 4)
+		return 140 << 9;
+	return 0;
+}
+int32_t finalOf(int p, int32_t combination) {
+	const int32_t neutral = neutralOf(p);
+	if (p < FIRST_LINEAR) {
+		int32_t v = combination + kOne;
+		v = (v >> 16) * (v >> 15);
+		return shlSat(mul(v, neutral), 5);
+	}
+	if (p < FIRST_HYBRID)
+		return shlSat(mul(combination + kOne, neutral), 3);
+	if (p < FIRST_EXP)
+		return (int32_t)((uint32_t)satBits((neutral >> 2) + (combination >> 1), 29) << 2);
+	if (p >= ENV_DECAY && p < ENV_RELEASE + 4)
+		return mul(neutral, releaseRate(combination));
+	if (p >= ENV_ATTACK && p < ENV_ATTACK + 4)
+		combination = (int32_t)(0u - (uint32_t)combination);
+	return expOf(neutral, combination);
+}
+
+// --- The sound: its settings and knobs, for every voice ---------------------------------------------------------------
+
+struct Lfo {
+	uint32_t phase;
+	int32_t hold, target, speed;
+};
+struct LfoShape {
+	uint8_t wave, syncType, syncLevel;
+};
+struct Cable {
+	uint32_t to; ///< ParamDescriptor: the param, then the source whose depth this moves, or 0xFF
+	int32_t amount;
+	uint8_t from, bipolar, range;
+};
+struct Group { ///< Cables to one place
+	uint32_t to;
+	uint32_t sources;
+	uint8_t first, end;
+};
+struct Patch {
+	bool saw, pulse, snappy, lpf, filters, tails, arp;
+	uint8_t unison, unisonSpread, spread, spreadMode, polyphony, maxVoices;
+	int16_t transpose, oscTranspose;
+	int32_t oscTune, tune;
+	int32_t unisonTune[8], unisonPan[8];
+	int32_t unisonLevel;
+	LfoShape lfo[4];
+	uint8_t cables, groups, ranges;
+	uint32_t sourcesUsed;
+	bool panCabled, cutoffCabled;
+};
+
+BIG Patch P;
+BIG Cable cable[kCables];
+BIG Group group[kCables];
+BIG int32_t rangeNow[kCables + 1];
+BIG int32_t value[PARAMS]; ///< The knobs, as the Deluge's params
+int32_t portamento;
+int32_t monoExpression[3];
+int32_t bendRange;
+uint32_t tickInverse;
+Lfo globalLfo[2];
+int32_t globalSource[3];
+uint32_t globalChanged;
+uint32_t expressionChanged;
+int32_t lastNote;
+uint32_t stateCount; ///< nextVoiceState
+uint32_t slopSeed;
+uint8_t spreadCounter;
+uint32_t held[4];
+uint8_t lastVelocity;
+bool loaded;
+uint8_t loadedGeneration;
+
+// --- Voices ----------------------------------------------------------------------------------------------------------
+
+struct Env {
+	uint32_t pos;
+	int32_t last, lastBefore, sustainNow;
+	uint32_t entered, fastRate;
+	uint8_t state;
+	bool ignoredOff;
+
+	void enter(int s) {
+		state = (uint8_t)s;
+		entered = stateCount++;
+	}
+	void release(int kind = RELEASE, uint32_t rate = kSoftCull) {
+		fastRate = rate;
+		if (state != kind) {
+			enter(kind);
+			pos = 0;
+			lastBefore = last;
+		}
+	}
+	int32_t on(bool straightToDecay, int32_t sustain) {
+		sustainNow = sustain;
+		ignoredOff = false;
+		pos = 0;
+		enter(straightToDecay ? DECAY : ATTACK);
+		last = straightToDecay ? kMax : 0;
+		return (int32_t)((uint32_t)(last - 1073741824) << 1);
+	}
+	void smooth(int32_t sustain, int32_t n) {
+		sustainNow = addSat(sustainNow, (int32_t)((uint32_t)n * (uint32_t)((sustain - sustainNow) >> 9)));
+	}
+	static int32_t steeper(int32_t c) { return (int32_t)((uint32_t)mul(c, c) << 1); }
+	int32_t render(int32_t n, uint32_t attack, uint32_t decay, int32_t sustain, uint32_t rel, bool snappy) {
+		for (;;) {
+			switch (state) {
+			case ATTACK:
+				pos += attack * (uint32_t)n;
+				if (pos >= 8388608) {
+					pos = 0;
+					enter(DECAY);
+					continue;
+				}
+				last = kMax - table16(pos, 23, decayTableSmall4);
+				last = std::max(last, (int32_t)1);
+				break;
+			case DECAY: {
+				smooth(sustain, n);
+				int32_t c = table16(pos, 23, decayTableSmall8);
+				if (snappy)
+					c = steeper(c);
+				last = sustainNow + mul(c, kMax - sustainNow) * 2;
+				pos += decay * (uint32_t)n;
+				if (pos >= 8388608)
+					enter(SUSTAIN);
+				break;
+			}
+			case SUSTAIN:
+				smooth(sustain, n);
+				last = sustainNow;
+				if (sustain == 0)
+					enter(OFF);
+				else if (ignoredOff)
+					release();
+				break;
+			case RELEASE: {
+				pos += rel * (uint32_t)n;
+				if (pos >= 8388608) {
+					enter(OFF);
+					last = 0;
+					return kMin;
+				}
+				int32_t c = table16(pos, 23, decayTableSmall8);
+				if (snappy)
+					c = steeper(c);
+				last = (int32_t)((uint32_t)mul(c, lastBefore) << 1);
+				break;
+			}
+			case FAST_RELEASE:
+				if (fastRate < 2 * rel)
+					fastRate = 2 * rel;
+				pos += fastRate * (uint32_t)n;
+				if (pos >= 8388608) {
+					enter(OFF);
+					return kMin;
+				}
+				last = (int32_t)((uint32_t)mul((sine(pos + 4194304u, 24) >> 1) + 1073741824, lastBefore) << 1);
+				break;
+			default:
+				return kMin;
+			}
+			return (int32_t)((uint32_t)(last - 1073741824) << 1);
+		}
+	}
+};
+
+struct Channel {
+	ir::State l, r;
+	ir::Fixed fixed;
+	ir::ResCache res;
+	float g1, invDen, g1To, invDenTo, inGain, outGain, dry;
+	int32_t lastFreq, lastRes, lastMorph;
+	bool primed, cached, wasOff; ///< wasOff: the filter was off on the block before
+};
+
+struct Osc {
+	osc::Voice v;
+	uint32_t increment; ///< The note's, before bends
+	bool trigger, playing;
+};
+
+struct Voice {
+	bool used, started;       ///< started: has rendered
+	bool created;             ///< (matching the Deluge: its first block is silent)
+	bool ignoredOff, filtersWere;
+	uint8_t note;
+	int16_t noteCode;
+	uint32_t smoothing, jumped; ///< Expression on its way, and there
+	uint32_t order;
+	int32_t source[SOURCES];
+	int32_t final[LOCALS];
+	Env env[4];
+	Lfo lfo[2];
+	int32_t spreadPan;
+	uint32_t portaPos;
+	int32_t portaMax;
+	int32_t oscLevel, level, gainWas;
+	Channel filter;
+};
+
+BIG Voice voices[kSlots];
+BIG Osc oscs[kOscs];
+BIG float oscOut[kBlock * 2];
+BIG float chunk[kBlock];
+BIG float dryOut[kBlock * 2];
+uint32_t orderCount;
+bool asDeluge = false; ///< For the comparison with the Deluge's own code: its first block and its pitch
+
+// Patch cables
+
+INLINE int32_t polar(const Cable& c, int32_t v) {
+	if (c.from == AFTERTOUCH)
+		return c.bipolar ? (int32_t)((uint32_t)(v - kMax / 2) * 2u) : v;
+	if (c.from == SRC_Y || c.bipolar)
+		return v;
+	return v / 2 + kMax / 2;
+}
+INLINE int32_t ranged(const Cable& c, int32_t v) { return (int32_t)((uint32_t)satBits(mul(v, rangeNow[c.range]), 27) << 3); }
+INLINE int32_t linearStep(int32_t total, int32_t scaled) { return shlSat(mul(total, scaled + kOne), 3); }
+int32_t cableAmount(const Cable& c, int p) { // getModifiedPatchCableAmount()
+	if (p < PITCH || p > MOD1_PITCH)
+		return c.amount;
+	int32_t out = (c.amount >> 15) * (c.amount >> 16);
+	if (c.amount < 0)
+		out = -out;
+	if (p == PITCH)
+		out = (int32_t)((uint32_t)mulR(out, c.from == VELOCITY ? 1431655765 : 1518500250) << 1);
+	return out;
+}
+int32_t combine(const Voice& v, int p, const Group* g) {
+	if (p < FIRST_HYBRID) {
+		int32_t total = linearStep(kOne, mul(value[p], rangeOf(p)));
+		if (g)
+			for (int c = g->first; c < g->end; c++)
+				total = linearStep(total, ranged(cable[c], mul(polar(cable[c], v.source[cable[c].from]), cable[c].amount)));
+		return total - kOne;
+	}
+	int32_t total = 0;
+	if (g) {
+		for (int c = g->first; c < g->end; c++)
+			total = addSat(total, ranged(cable[c], mul(polar(cable[c], v.source[cable[c].from]), cableAmount(cable[c], p))));
+		if (p == A_WAVE || p == B_WAVE)
+			total = shlSat(total, 1);
+	}
+	return addSat(total, mul(value[p], rangeOf(p)));
+}
+void rangesFor(const Voice& v) { // the depths other cables move: worked out afresh for each voice
+	for (int i = 0; i < P.ranges; i++) {
+		int32_t total = kOne;
+		for (int c = group[i].first; c < group[i].end; c++) {
+			int32_t s = v.source[cable[c].from];
+			s = (cable[c].from == AFTERTOUCH) ? (int32_t)((uint32_t)(s - 1073741824) << 1) : polar(cable[c], s);
+			total = linearStep(total, mul(s, cable[c].amount));
+		}
+		rangeNow[i] = shlSat(mul(total, kOne), 3);
+	}
+}
+/// A param nothing here reads
+INLINE bool unread(int p) {
+	return (p >= MOD0_VOLUME && p < LPF_RES) || p == OSC_B_VOLUME || p == NOISE_VOLUME || p == HPF_RES || p == HPF_MORPH
+	       || p == VOICE_FEEDBACK || (p >= A_WIDTH && p < PAN) || p == A_START || p == B_START
+	       || (p >= B_PITCH && p <= HPF_FREQ);
+}
+void patchAll(Voice& v) {
+	for (int p = 0; p < LOCALS; p++)
+		if (!unread(p))
+			v.final[p] = finalOf(p, combine(v, p, nullptr));
+	rangesFor(v);
+	for (int i = P.ranges; i < P.groups; i++) {
+		const int p = group[i].to & 0xFF;
+		if (!unread(p))
+			v.final[p] = finalOf(p, combine(v, p, &group[i]));
+	}
+}
+void patch(Voice& v, uint32_t changed) {
+	changed &= P.sourcesUsed;
+	if (!changed)
+		return;
+	if (P.ranges)
+		rangesFor(v);
+	for (int i = P.ranges; i < P.groups; i++) {
+		const int p = group[i].to & 0xFF;
+		if ((group[i].sources & changed) && !unread(p))
+			v.final[p] = finalOf(p, combine(v, p, &group[i]));
+	}
+}
+/// A control the BRUNO engine reads straight from its param, with any cables to it
+int32_t control(const Voice& v, int p) {
+	for (int i = P.ranges; i < P.groups; i++) {
+		if ((int)(group[i].to & 0xFF) != p)
+			continue;
+		int64_t total = value[p];
+		for (int c = group[i].first; c < group[i].end; c++)
+			total += (int64_t)ranged(cable[c], mul(polar(cable[c], v.source[cable[c].from]), cable[c].amount)) << 2;
+		return clamp64(total);
+	}
+	return value[p];
+}
+int32_t toKnob(int32_t raw) {
+	const int64_t scale = raw < 0 ? 0x4000 : 0x3F00;
+	return 0x4000 + (int32_t)(((int64_t)raw * scale + (1ll << 30)) >> 31);
+}
+float knob(int32_t raw) { return (float)std::clamp<int32_t>(toKnob(raw), 0, 0x7F00) / (float)0x7F00; }
+/// A switch on a param: its option, or -1 to follow the patch
+int32_t switchOf(int32_t raw) {
+	const int32_t v = std::clamp<int32_t>((toKnob(raw) + 0x80) >> 8, 0, 127);
+	return v <= 0 ? -1 : std::min<int32_t>(((v - 1) * 2) / 127, 1);
+}
+
+
+osc::Settings common;  ///< From the knobs alone
+bool commonStale = true;
+uint32_t cabledControls; ///< By control: those with a cable, which each voice has its own value for
+constexpr uint8_t kControls[6] = {CARRIER0_FEEDBACK, CARRIER1_FEEDBACK, MOD0_VOLUME, MOD1_VOLUME, MOD0_FEEDBACK, MOD1_FEEDBACK};
+void controlTo(osc::Settings& set, int which, int32_t raw) {
+	switch (which) {
+	case 0: {
+		const int32_t on = switchOf(raw);
+		set.pulseOn = on < 0 ? P.pulse : on != 0;
+		break;
+	}
+	case 1: {
+		const int32_t on = switchOf(raw);
+		set.sawOn = on < 0 ? P.saw : on != 0;
+		break;
+	}
+	case 2:
+		set.pw = knob(raw);
+		break;
+	case 3:
+		set.sub = osc::subLevel(knob(raw));
+		break;
+	case 4:
+		set.noise = osc::noiseLevel(knob(raw));
+		break;
+	}
+}
+osc::Settings settingsFor(const Voice& v) {
+	if (commonStale) {
+		commonStale = false;
+		cabledControls = 0;
+		for (int k = 0; k < 6; k++) {
+			controlTo(common, k, value[kControls[k]]);
+			for (int i = P.ranges; i < P.groups; i++)
+				cabledControls |= (uint32_t)((group[i].to & 0xFF) == kControls[k]) << k;
+		}
+	}
+	osc::Settings set = common;
+	for (int k = 0; cabledControls >> k; k++)
+		if ((cabledControls >> k) & 1u)
+			controlTo(set, k, control(v, kControls[k]));
+	return set;
+}
+
+// LFOs
+
+uint32_t lfoStart(int wave) { return wave == SAW ? 2147483648u : wave == SINE ? 3221225472u : 0u; }
+int32_t lfoRender(Lfo& l, int wave, uint32_t increment, int32_t n) {
+	int32_t v = 0;
+	const uint32_t move = increment * (uint32_t)n;
+	switch (wave) {
+	case SAW:
+		v = (int32_t)l.phase;
+		break;
+	case SQUARE:
+		v = l.phase >= 2147483648u ? kMin : kMax;
+		break;
+	case SINE:
+		v = sine(l.phase);
+		break;
+	case TRIANGLE:
+		v = (int32_t)(l.phase >= 0x80000000u ? 0u - 2u * l.phase + 0x7FFFFFFFu : 2u * l.phase + 0x80000000u);
+		break;
+	case SAMPLE_HOLD:
+		if (l.phase == 0 || l.phase + move < l.phase)
+			l.hold = noise();
+		v = l.hold;
+		break;
+	case WALK: {
+		const uint32_t range = 4294967295u / 20;
+		if (l.phase == 0)
+			l.hold = (int32_t)(range / 2 - (uint32_t)noise() % range);
+		else if (l.phase + move < l.phase)
+			l.hold = addSat((int32_t)((uint32_t)(l.hold / -16) + range / 2 - (uint32_t)noise() % range), l.hold);
+		v = l.hold;
+		break;
+	}
+	case WARBLE: {
+		increment *= 2;
+		const uint32_t twice = increment * (uint32_t)n;
+		if (l.phase + twice < l.phase) {
+			l.target = noise();
+			l.speed = 0;
+		}
+		const int32_t to = (int32_t)((uint32_t)l.target - (uint32_t)l.hold);
+		l.speed = (int32_t)((uint32_t)l.speed + (uint32_t)n * (uint32_t)mul(to, (int32_t)(increment >> 8)));
+		l.hold = addSat(l.hold, l.speed);
+		l.phase += twice;
+		return l.hold;
+	}
+	}
+	l.phase += move;
+	return v;
+}
+uint32_t lfoIncrement(const LfoShape& s, int32_t rate) {
+	if (s.syncLevel == 0)
+		return (uint32_t)rate;
+	uint32_t inc = tickInverse >> (9 - std::min<int>(s.syncLevel, 9));
+	if (s.syncType == 10)
+		inc = inc * 3 / 2;
+	else if (s.syncType == 19)
+		inc = inc * 2 / 3;
+	return inc;
+}
+
+// Filter: FilterSet with only the BRUNO106 LPF, see bruno106.cpp there
+
+float atanOf(float x) {
+	const bool big = x > 1.f;
+	const float t = big ? 1.f / x : x;
+	const float t2 = t * t;
+	const float a = t * (0.9998660f + t2 * (-0.3302995f + t2 * (0.1801410f + t2 * (-0.0851330f + t2 * 0.0208351f))));
+	return big ? 1.5707963f - a : a;
+}
+void filterConfig(Channel& f, int32_t freq, int32_t res, int32_t morph) {
+	f.fixed.noise = ir::noiseFor(f.l);
+	const bool resMoved = !f.cached || res != f.lastRes;
+	const bool morphMoved = !f.cached || morph != f.lastMorph;
+	if (!resMoved && !morphMoved && freq == f.lastFreq) {
+		f.g1 = f.g1To;
+		f.invDen = f.invDenTo;
+		return;
+	}
+	f.cached = true;
+	f.lastFreq = freq;
+	f.lastRes = res;
+	f.lastMorph = morph;
+	if (resMoved)
+		f.res = ir::resCache(std::clamp((float)res * (1.f / 536870912.f), 0.f, 1.f));
+	const float g = std::max((float)tanOf(shlSat(freq, 5)) * (1.f / 268435456.f), 0.f);
+	const float frq = atanOf(g) * (2.f / 3.14159265f);
+	const float quiet = f.fixed.noise;
+	f.g1To = ir::freqCoefs(frq, g, f.res, f.fixed, f.invDenTo, false);
+	f.fixed.noise = quiet;
+	if (!f.primed) {
+		f.g1 = f.g1To;
+		f.invDen = f.invDenTo;
+		f.primed = true;
+	}
+	if (morphMoved) {
+		const float drive = std::clamp((float)morph * (1.f / 2147483648.f), 0.f, 1.f);
+		f.inGain = exp2f(3.f * drive) * 0.6f / 134217728.f;
+		f.outGain = 134217728.f / 0.6f / (ir::kDirectGain * ir::kOutGain) * exp2f(-2.f * drive);
+	}
+}
+INLINE uint32_t bitsOf(float x) {
+	union {
+		float f;
+		uint32_t u;
+	} b;
+	b.f = x;
+	return b.u;
+}
+/// One channel through the filter: tickPar()'s sums in an order with fewer of them, as this FPU does one at a time
+INLINE void filterRunOne(ir::State& st, float* s, int32_t m, int32_t stride, float g1, float invDen, const ir::Fixed& f, float in,
+                         float out) {
+	float s0 = st.s0, s1 = st.s1, s2 = st.s2, s3 = st.s3;
+	uint32_t seed = st.seed;
+	const float h = 1.f - g1, c2 = h * g1, c1 = c2 * g1, c0 = c1 * g1;
+	const float inD = ir::kDirectGain * invDen, otaD = f.k * f.invKFb * invDen;
+	const float inFb = f.inRatio * f.kFb, kFb = f.kFb, hiss = f.noise, hiss3 = 3.f * f.noise;
+	for (int32_t i = 0; i < m; i++, s += stride) {
+		seed = seed * 196314165u + 907633515u;
+		union {
+			uint32_t u;
+			float fl;
+		} n;
+		n.u = (seed >> 9) | 0x40000000u;
+		const float x = *s * in + (n.fl * hiss - hiss3);
+		const float S = (c0 * s0 + c1 * s1) + (c2 * s2 + h * s3);
+		float dd = x * inFb - S * kFb;
+		if (__builtin_expect((bitsOf(dd) & 0x7FFFFFFFu) > 0x40400000u, 0)) // past +-3
+			dd = dd > 0.f ? 3.f : -3.f;
+		const float dd2 = dd * dd;
+		const float u = x * inD + otaD * (dd * (27.f + dd2) / (27.f + 9.f * dd2));
+		const float d0 = g1 * (u - s0), y1 = s0 + d0;
+		s0 = y1 + d0;
+		const float d1 = g1 * (y1 - s1), y2 = s1 + d1;
+		s1 = y2 + d1;
+		const float d2 = g1 * (y2 - s2), y3 = s2 + d2;
+		s2 = y3 + d2;
+		const float d3 = g1 * (y3 - s3), y4 = s3 + d3;
+		s3 = y4 + d3;
+		*s = y4 * out;
+	}
+	st.s0 = s0, st.s1 = s1, st.s2 = s2, st.s3 = s3;
+	st.seed = seed;
+}
+void filterRun(Channel& f, float* s, int32_t n, bool stereo) {
+	const float inv = 1.f / (float)n;
+	const float dg = (f.g1To - f.g1) * inv, dd = (f.invDenTo - f.invDen) * inv;
+	const float in = f.inGain, out = f.outGain * ir::kOutGain;
+	const int32_t run = (dg != 0.f || dd != 0.f) ? ir::kParRun : n, stride = stereo ? 2 : 1;
+	f.l.s0 += 1e-20f;
+	f.r.s0 += 1e-20f;
+	for (int32_t done = 0; done < n; done += run) {
+		const int32_t m = std::min(run, n - done);
+		const float mid = (float)done + 0.5f * (float)(m + 1);
+		const float g1 = f.g1 + dg * mid, invDen = f.invDen + dd * mid;
+		filterRunOne(f.l, s + done * stride, m, stride, g1, invDen, f.fixed, in, out);
+		if (stereo)
+			filterRunOne(f.r, s + done * stride + 1, m, stride, g1, invDen, f.fixed, in, out);
+	}
+	f.g1 = f.g1To;
+	f.invDen = f.invDenTo;
+}
+void filterBlock(Channel& f, float* s, int32_t n, bool stereo) {
+	if (f.dry < 0.001f) {
+		filterRun(f, s, n, stereo);
+		return;
+	}
+	const int32_t count = stereo ? 2 * n : n; // coming on in a held note: fade from dry over about 500 samples
+	for (int32_t i = 0; i < count; i++)
+		dryOut[i] = s[i];
+	filterRun(f, s, n, stereo);
+	for (int32_t i = 0; i < count; i++) {
+		s[i] = s[i] * (1.f - f.dry) + dryOut[i] * f.dry;
+		f.dry *= 0.99f;
+	}
+}
+
+// Notes
+
+void setPitch(Voice& v, int slot) {
+	const int32_t n = v.noteCode + P.transpose + P.oscTranspose;
+	const int32_t within = (int32_t)((uint16_t)(n + 240 - 4) % 12);
+	const int32_t shift = 20 - (n + 120 - 4) / 12;
+	for (int u = 0; u < P.unison; u++) {
+		Osc& o = oscs[slot * P.unison + u];
+		if (shift < 0) {
+			o.playing = false;
+			continue;
+		}
+		int32_t inc = detune(detune(noteFrequencyTable[within] >> shift, P.oscTune), P.tune);
+		if (P.unison > 1)
+			inc = detune(inc, P.unisonTune[u]);
+		o.increment = (uint32_t)inc;
+	}
+}
+void glideFrom(Voice& v) { // setupPorta()
+	v.portaPos = 0;
+	const int32_t semis = lastNote - v.noteCode + 120;
+	const int32_t shift = 16 - semis / 12;
+	v.portaMax = (shift >= 0 ? noteIntervalTable[semis % 12] >> shift : kMax) - kUnityPitch;
+}
+bool hasReleaseStage(const Voice& v) { return v.final[ENV_RELEASE] <= 18359; }
+bool sustains(int e) { // envelopeHasSustainCurrently()
+	return value[ENV_SUSTAIN + e] != kMin || value[ENV_DECAY + e] > value[ENV_RELEASE + e];
+}
+int32_t expressionNow(int i) { return shlSat(monoExpression[i] >> 1, 1); }
+
+void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
+	v.note = (uint8_t)note;
+	v.noteCode = (int16_t)note;
+	v.order = orderCount++;
+	v.source[NOTE] = note <= 0 ? kMin : (note - 64) * 33554432;
+	for (int i = 0; i < 2; i++) {
+		v.lfo[i] = Lfo{};
+		const int wave = P.lfo[i == 0 ? 1 : 3].wave;
+		v.lfo[i].phase = lfoStart(wave);
+		v.source[LFO_L1 + i] = lfoRender(v.lfo[i], wave, 0, 0);
+	}
+	v.source[VELOCITY] = (velocity - 64) * 33554432;
+	v.source[RANDOM] = noise();
+	for (int i = 0; i < 3; i++)
+		v.source[SRC_X + i] = expressionNow(i);
+	if (fresh) {
+		v.oscLevel = v.level = 0;
+		v.started = false;
+		memset(&v.filter, 0, sizeof v.filter);
+		v.filter.wasOff = false;
+	}
+	if (P.polyphony != LEGATO && portamento != kMin && lastNote != kMin)
+		glideFrom(v);
+	else
+		v.portaPos = 0xFFFFFFFFu;
+	for (int i = 0; i < 3; i++)
+		v.source[i] = globalSource[i];
+	patchAll(v);
+	for (int e = 0; e < 4; e++)
+		v.source[ENV_0 + e] = v.env[e].on(v.final[ENV_ATTACK + e] > 245632, v.final[ENV_SUSTAIN + e]);
+	for (int u = 0; u < P.unison; u++) {
+		memset(&oscs[slot * P.unison + u], 0, sizeof(Osc)); // (a voice that's used again gets a new one there too)
+		oscs[slot * P.unison + u].playing = true;
+		oscs[slot * P.unison + u].trigger = true;
+	}
+	setPitch(v, slot);
+	v.ignoredOff = false;
+	v.smoothing = 0;
+	v.gainWas = 0;
+}
+bool fading(const Voice& v) { return v.env[0].state >= FAST_RELEASE && v.env[0].fastRate >= kSoftCull; }
+uint32_t rating(const Voice& v) { return ((uint32_t)v.env[0].state << 24) + ((0u - v.env[0].entered) & 0xFFFFFFu); }
+int slotCount() { return std::min<int>(kSlots, kOscs / P.unison); }
+
+int32_t placeInStereo(int note) { // nextVoiceSpreadPan()
+	constexpr int32_t kFull = 1073741824;
+	static const int8_t places[8] = {-7, 7, -3, 3, -5, 5, -1, 1};
+	switch (P.spreadMode) {
+	case 1:
+		return std::clamp<int32_t>(note - 60, -30, 30) * (kFull / 30);
+	case 2:
+		return ((int32_t)((uint32_t)noise() >> 24) - 128) * (kFull >> 7);
+	case 3:
+		spreadCounter ^= 1;
+		return (spreadCounter & 1) ? -kFull : kFull;
+	default: {
+		const int32_t at = places[spreadCounter & 7];
+		spreadCounter = (spreadCounter + 1) & 7;
+		return at * (kFull / 7);
+	}
+	}
+}
+int acquire() {
+	const int slots = slotCount();
+	const int most = std::max(1, std::min<int>(std::min<int>(P.maxVoices, kPlaying), slots - 1));
+	int playing = 0;
+	for (int s = 0; s < slots; s++)
+		playing += voices[s].used && !fading(voices[s]);
+	if (playing >= most) {
+		Voice* worst = nullptr;
+		for (int s = 0; s < slots; s++)
+			if (voices[s].used && !fading(voices[s]) && (!worst || rating(*worst) < rating(voices[s])))
+				worst = &voices[s];
+		if (worst->started)
+			worst->env[0].release(FAST_RELEASE);
+		else
+			worst->used = false;
+	}
+	int best = -1;
+	for (int s = 0; s < slots; s++) {
+		if (!voices[s].used)
+			return s;
+		if (best < 0 || rating(voices[best]) < rating(voices[s]))
+			best = s;
+	}
+	return best; // more fading than there's room for: the furthest gone makes way
+}
+
+void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
+	const int slots = slotCount();
+	int reuse = -1, legato = -1;
+	if (P.polyphony != POLY)
+		for (int s = 0; s < slots; s++) {
+			Voice& v = voices[s];
+			if (!v.used)
+				continue;
+			if (P.polyphony != MONO && v.env[0].state < RELEASE && P.tails) {
+				legato = s;
+				break;
+			}
+			if (reuse >= 0)
+				v.used = false;
+			else
+				reuse = s;
+		}
+	if (P.polyphony == LEGATO && legato >= 0) {
+		Voice& v = voices[legato];
+		v.note = (uint8_t)note;
+		v.noteCode = (int16_t)note;
+		v.smoothing = 7;
+		if (portamento != kMin)
+			glideFrom(v);
+		setPitch(v, legato);
+	}
+	else if (reuse >= 0) {
+		Voice& v = voices[reuse];
+		int32_t was[4];
+		for (int e = 0; e < 4; e++)
+			was[e] = v.env[e].last;
+		startNote(v, reuse, note, velocity, false);
+		for (int e = 0; e < 4; e++)
+			if (v.env[e].state == ATTACK)
+				v.env[e].pos = tableInverse(kMax - was[e], 23, decayTableSmall4);
+	}
+	else {
+		const int s = acquire();
+		Voice& v = voices[s];
+		memset(&v, 0, sizeof v);
+		v.used = true;
+		v.spreadPan = (P.spread && P.polyphony == POLY) ? placeInStereo(note) : 0;
+		for (int u = 0; u < P.unison; u++) {
+			noise(), noise(); // (the Deluge starts its other oscillators' phases here)
+		}
+		startNote(v, s, note, velocity, true);
+	}
+	lastNote = note;
+}
+void letGo(Voice& v) { // Voice::noteOff()
+	if (!P.tails) {
+		v.ignoredOff = true;
+		return;
+	}
+	if (!hasReleaseStage(v)) {
+		v.env[0].release(FAST_RELEASE);
+		return;
+	}
+	for (int e = 0; e < 2; e++) {
+		if (e == 1 && v.final[ENV_RELEASE + 1] < 9)
+			break;
+		if (!sustains(e))
+			v.env[e].ignoredOff = true;
+		else if (v.env[e].state < RELEASE)
+			v.env[e].release();
+	}
+}
+void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
+	for (int s = 0; s < slotCount(); s++) {
+		Voice& v = voices[s];
+		if (!v.used || v.note != note || v.env[0].state >= RELEASE)
+			continue;
+		if (!P.arp && P.tails && (P.polyphony == LEGATO || P.polyphony == MONO)) {
+			int back = 127;
+			while (back >= 0 && !((held[back >> 5] >> (back & 31)) & 1u))
+				back--;
+			if (back >= 0) { // another key's still down: back to it
+				if (P.polyphony == MONO) {
+					noteOnNow(back, lastVelocity);
+					return;
+				}
+				v.note = (uint8_t)back;
+				v.noteCode = (int16_t)back;
+				v.smoothing = 7;
+				if (portamento != kMin)
+					glideFrom(v);
+				setPitch(v, s);
+				lastNote = back;
+				continue;
+			}
+		}
+		letGo(v);
+	}
+}
+void silence() {
+	for (Voice& v : voices)
+		v.used = false;
+	for (uint32_t& h : held)
+		h = 0;
+}
+
+// Rendering
+
+INLINE void panTo(int32_t pan, int32_t& l, int32_t& r) {
+	pan = std::clamp<int32_t>(pan, -1073741824, 1073741824);
+	r = pan >= 0 ? 1073741823 : 1073741824 + pan;
+	l = pan <= 0 ? 1073741823 : 1073741824 - pan;
+}
+/// False if it's too high to play
+INLINE bool bend(uint32_t& increment, int32_t by) {
+	if (by != kUnityPitch) {
+		const int32_t out = mulR((int32_t)increment, by);
+		if (out >= (1 << 23))
+			return false;
+		increment = (uint32_t)out << 8;
+	}
+	return true;
+}
+
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+extern "C" uint32_t bribe_ticks(void);
+uint32_t spent[6], laps, mostEvent, mostHalf;
+#define LAP_START uint32_t lapAt = bribe_ticks()
+#define LAP(k) do { const uint32_t t_ = bribe_ticks(); spent[k] += t_ - lapAt; lapAt = t_; } while (0)
+#else
+#define LAP_START
+#define LAP(k)
+#endif
+
+/// Adds n frames of a voice. False once it's over
+bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bool stereo) {
+	if (asDeluge && !v.created) {
+		v.created = true;
+		return true;
+	}
+	LAP_START;
+	uint32_t changed = globalChanged;
+	if (v.ignoredOff && P.tails) {
+		v.ignoredOff = false;
+		letGo(v);
+	}
+	for (int e = 0; e < 4; e++) {
+		if (e && !(P.sourcesUsed & (1u << (ENV_0 + e))))
+			continue;
+		const int32_t was = v.source[ENV_0 + e];
+		v.source[ENV_0 + e] = v.env[e].render(n, (uint32_t)v.final[ENV_ATTACK + e], (uint32_t)v.final[ENV_DECAY + e],
+		                                      v.final[ENV_SUSTAIN + e], (uint32_t)v.final[ENV_RELEASE + e], e == 0 && P.snappy);
+		changed |= (uint32_t)(was != v.source[ENV_0 + e]) << (ENV_0 + e);
+	}
+	const bool over = v.env[0].state == OFF || (v.env[0].state > DECAY && v.source[ENV_0] == kMin);
+	for (int i = 0; i < 2; i++) {
+		if (!(P.sourcesUsed & (1u << (LFO_L1 + i))))
+			continue;
+		const LfoShape& shape = P.lfo[i == 0 ? 1 : 3];
+		const int32_t was = v.source[LFO_L1 + i];
+		v.source[LFO_L1 + i] = lfoRender(v.lfo[i], shape.wave, lfoIncrement(shape, v.final[LFO_RATE_L1 + i]), n);
+		changed |= (uint32_t)(was != v.source[LFO_L1 + i]) << (LFO_L1 + i);
+	}
+	v.smoothing |= expressionChanged;
+	if (v.smoothing) {
+		v.jumped |= v.smoothing;
+		for (int i = 0; i < 3; i++) {
+			if (!(v.smoothing & (1u << i)))
+				continue;
+			const int32_t diff = (expressionNow(i) >> 8) - (v.source[SRC_X + i] >> 8);
+			if (diff == 0)
+				v.smoothing &= ~(1u << i);
+			else
+				v.source[SRC_X + i] += (int32_t)((uint32_t)diff * (uint32_t)n) / 4;
+		}
+	}
+	changed |= v.jumped << SRC_X;
+	v.jumped = 0;
+	if (changed) {
+		for (int i = 0; i < 3; i++)
+			v.source[i] = globalSource[i];
+		patch(v, changed);
+	}
+
+	LAP(0); // envelopes, LFOs, cables
+	int32_t pitch = expOf(v.final[PITCH], (int32_t)((monoExpression[0] / 192) * bendRange) >> 1);
+	if (v.portaPos < 8388608) {
+		const int32_t here = kUnityPitch + (int32_t)((uint32_t)mulR(table16(v.portaPos, 23, decayTableSmall4), v.portaMax) << 1);
+		pitch = (int32_t)((uint32_t)std::min<int32_t>(mulR(pitch, here), 8388607) << 8);
+		v.portaPos += (uint32_t)(releaseRate(portamento >> 2) >> 13) * (uint32_t)n;
+	}
+
+	const bool startAtLevel = !v.started && v.final[ENV_ATTACK] > 245632;
+	const int32_t level = shlSat(mul(v.final[VOLUME], (v.source[ENV_0] >> 1) + 1073741824), 2);
+	const bool lpf = P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin);
+	if (lpf) {
+		if (!v.filtersWere) { // as FilterSet and Filter::reset() start it: from a note's beginning at once, else faded in
+			const bool fade = v.filter.wasOff;
+			v.filter.l = ir::State{0.f, 0.f, 0.f, 0.f, 123456789u};
+			v.filter.r = ir::State{0.f, 0.f, 0.f, 0.f, 987654321u};
+			v.filter.primed = v.filter.cached = false;
+			v.filter.dry = fade ? 1.f : 0.f;
+		}
+		filterConfig(v.filter, v.final[LPF_FREQ], v.final[LPF_RES], shlSat(v.final[LPF_MORPH], 2));
+	}
+	else
+		v.filter.wasOff = true;
+	v.filtersWere = lpf;
+	const int32_t gain = (int32_t)((uint32_t)mul(P.unisonLevel << 1, 1720000000) << 1);
+	const int32_t oscLevel = P.filters ? mulR(v.final[OSC_A_VOLUME], gain) : v.final[OSC_A_VOLUME] >> 4;
+	if (v.started ? v.gainWas != gain : startAtLevel)
+		v.oscLevel = oscLevel;
+	if (startAtLevel)
+		v.level = level;
+	v.gainWas = gain;
+	v.started = true;
+	const int32_t oscStep = (oscLevel - v.oscLevel) / n, step = (level - v.level) / n;
+
+	const bool wide = P.unisonSpread && P.unison > 1;
+	LAP(1); // levels, filter settings
+	bool first = true; ///< Nothing in oscOut yet
+	if (value[OSC_A_VOLUME] != kMin) {
+		const osc::Settings set = settingsFor(v);
+		for (int u = 0; u < P.unison; u++) {
+			Osc& o = oscs[slot * P.unison + u];
+			uint32_t inc = o.increment;
+			if (!o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
+				continue;
+			if (!asDeluge)
+				inc = (uint32_t)(((uint64_t)inc * 4293249309u) >> 32); // 44100 / (24 MHz / 544): in tune with the Deluge
+			if (o.trigger) {
+				o.trigger = false;
+				slopSeed += 0x9E3779B9u;
+				osc::trigger(o.v, knob(control(v, MOD1_FEEDBACK)), slopSeed);
+			}
+			LAP(1);
+			osc::render(o.v, set, inc, chunk, n);
+			LAP(2);
+			float amp = (float)v.oscLevel;
+			const float ampStep = (float)oscStep;
+			if (wide) {
+				int32_t l, r;
+				panTo(P.unisonPan[u], l, r);
+				const float gl = (float)l * (1.f / 1073741824.f), gr = (float)r * (1.f / 1073741824.f);
+				for (int32_t i = 0; i < n; i++) {
+					amp += ampStep;
+					const float x = chunk[i] * amp;
+					oscOut[2 * i] = (first ? 0.f : oscOut[2 * i]) + x * gl;
+					oscOut[2 * i + 1] = (first ? 0.f : oscOut[2 * i + 1]) + x * gr;
+				}
+			}
+			else if (first)
+				for (int32_t i = 0; i < n; i++) {
+					amp += ampStep;
+					oscOut[i] = chunk[i] * amp;
+				}
+			else
+				for (int32_t i = 0; i < n; i++) {
+					amp += ampStep;
+					oscOut[i] += chunk[i] * amp;
+				}
+			first = false;
+		}
+	}
+	if (first)
+		for (int32_t i = 0; i < (wide ? 2 * n : n); i++)
+			oscOut[i] = 0.f;
+	v.oscLevel = oscLevel;
+	LAP(3); // the last of the oscillator's level
+	if (lpf)
+		filterBlock(v.filter, oscOut, n, wide);
+	LAP(4);
+
+	int32_t l = 1073741823, r = 1073741823, pan = 0;
+	if (P.panCabled || (P.spread && P.polyphony == POLY)) {
+		pan = v.final[PAN];
+		if (v.spreadPan && P.spread && P.polyphony == POLY)
+			pan = addSat(pan, (int32_t)((int64_t)v.spreadPan * P.spread / 50));
+	}
+	if (pan)
+		panTo(pan, l, r);
+	constexpr float kUnit = 1.f / 2147483648.f;
+	float amp = (float)v.level * kUnit;
+	const float ampStep = (float)step * kUnit;
+	if (!wide && !pan) {
+		for (int32_t i = 0; i < n; i++) {
+			amp += ampStep;
+			const int32_t x = (int32_t)(oscOut[i] * amp);
+			outL[i] += x;
+			if (stereo)
+				outR[i] += x;
+		}
+	}
+	else {
+		const float gl = pan ? (float)l * (1.f / 1073741824.f) : 1.f, gr = pan ? (float)r * (1.f / 1073741824.f) : 1.f;
+		for (int32_t i = 0; i < n; i++) {
+			amp += ampStep;
+			outL[i] += (int32_t)(oscOut[wide ? 2 * i : i] * amp * gl);
+			outR[i] += (int32_t)(oscOut[wide ? 2 * i + 1 : i] * amp * gr);
+		}
+	}
+	v.level = level;
+	LAP(5);
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+	laps += n;
+#endif
+	return !over;
+}
+
+/// Adds n (up to kBlock) frames of every voice
+void renderSound(int32_t* outL, int32_t* outR, int32_t n) {
+	for (int i = 0; i < 2; i++) {
+		if (!(P.sourcesUsed & (1u << i)))
+			continue;
+		const LfoShape& shape = P.lfo[i * 2];
+		const int32_t rate = shape.syncLevel ? 0 : finalOf(LFO_RATE_G1 + i, mul(value[LFO_RATE_G1 + i], 1073741824));
+		const int32_t was = globalSource[i];
+		globalSource[i] = lfoRender(globalLfo[i], shape.wave, lfoIncrement(shape, rate), n);
+		globalChanged |= (uint32_t)(was != globalSource[i]) << i;
+	}
+	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
+	const bool stereo = voicePan || (P.unisonSpread && P.unison > 1);
+	bool any = false;
+	uint32_t after = 0; // (in the order they were played, as the Deluge has them)
+	for (;;) {
+		int next = -1;
+		for (int s = 0; s < kSlots; s++)
+			if (voices[s].used && voices[s].order >= after && (next < 0 || voices[s].order < voices[next].order))
+				next = s;
+		if (next < 0)
+			break;
+		after = voices[next].order + 1;
+		any = true;
+		if (!renderVoice(voices[next], next, outL, outR, n, stereo))
+			voices[next].used = false;
+	}
+	globalChanged = 0;
+	expressionChanged = 0;
+	if (!any)
+		return;
+	if (!stereo)
+		for (int32_t i = 0; i < n; i++)
+			outR[i] = outL[i];
+	const int32_t pan = value[PAN] >> 1;
+	if (!voicePan && pan) {
+		int32_t l, r;
+		panTo(pan, l, r);
+		for (int32_t i = 0; i < n; i++) {
+			outL[i] = (int32_t)((uint32_t)mul(outL[i], l) << 2);
+			outR[i] = (int32_t)((uint32_t)mul(outR[i], r) << 2);
+		}
+	}
+}
+
+// --- Settings and events ----------------------------------------------------------------------------------------------
+
+uint32_t get32(const uint8_t* b) {
+	return (uint32_t)b[0] << 28 | (uint32_t)b[1] << 21 | (uint32_t)b[2] << 14 | (uint32_t)b[3] << 7 | b[4];
+}
+/// A cable's id: the param, then up to two sources, the last being the cable's own (PatchCableSet::getParamId())
+void splitId(uint32_t id, uint32_t& to, uint8_t& from) {
+	const bool second = (id & 0x00FF0000u) != 0x00FF0000u;
+	from = (uint8_t)(second ? id >> 16 : id >> 8);
+	to = id | (second ? 0xFFFF0000u : 0xFFFFFF00u);
+}
+int32_t get14(const uint8_t* b) { return (((int32_t)b[0] << 7) | b[1]) - 8192; }
+
+/// SETUP, as share_link.cpp writeSetup() there. The voices carry on
+bool setup(const uint8_t* b, int32_t length) {
+	constexpr int32_t kFixed = 41;
+	if (length == 0) { // the Deluge has no track for us any more
+		silence();
+		loaded = false;
+		return true;
+	}
+	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || length != kFixed + 6 * b[40])
+		return false;
+	Patch q;
+	memset(&q, 0, sizeof q);
+	q.saw = b[2] & 1;
+	q.pulse = b[2] & 2;
+	q.snappy = b[2] & 4;
+	q.lpf = b[2] & 8;
+	q.filters = b[2] & 16;
+	q.tails = b[2] & 32;
+	q.arp = b[2] & 64;
+	q.unison = (uint8_t)std::clamp<int>(b[3], 1, 8);
+	const int32_t detuneAmount = b[4];
+	q.unisonSpread = b[5];
+	q.spread = b[6];
+	q.spreadMode = b[7];
+	q.polyphony = b[8];
+	q.maxVoices = (uint8_t)std::max<int>(b[9], 1);
+	q.transpose = (int16_t)get14(b + 10);
+	q.oscTranspose = (int16_t)get14(b + 12);
+	q.oscTune = (int32_t)get32(b + 14);
+	q.tune = (int32_t)get32(b + 19);
+	q.unisonLevel = (int32_t)get32(b + 24); // volumeNeutralValueForUnison
+	for (int i = 0; i < 4; i++)
+		q.lfo[i] = LfoShape{(uint8_t)(b[29 + i] & 7), (uint8_t)b[33 + i], 0};
+	for (int i = 0; i < 4; i++) // sync type and level share a byte
+		q.lfo[i].syncLevel = b[33 + i] & 15, q.lfo[i].syncType = (uint8_t)((b[33 + i] >> 4) == 1 ? 10 : (b[33 + i] >> 4) == 2 ? 19 : 0);
+	for (int u = 0; u < q.unison; u++) {
+		if (q.unison > 1) { // setupUnisonDetuners(), setupUnisonStereoSpread()
+			const int32_t wide = detuneAmount * 42949672, spreadWide = q.unisonSpread * 42949672;
+			q.unisonTune[u] = ((q.unison & 1) && u == (q.unison - 1) >> 1)
+			                      ? 1073741824
+			                      : table16(2147483648u + (uint32_t)(-(wide >> 1) + wide / (q.unison - 1) * u), 32, centAdjustTableSmall);
+			const int32_t sign = (std::min(u, q.unison - 1 - u) & 1) ? -1 : 1;
+			q.unisonPan[u] = sign * (-(spreadWide >> 1) + spreadWide / (q.unison - 1) * u);
+		}
+	}
+
+	// The cables, grouped by where they go, the ones that move another's depth first
+	Cable in[kCables];
+	q.cables = b[40];
+	for (int c = 0; c < q.cables; c++) {
+		splitId(get32(b + kFixed + 6 * c), in[c].to, in[c].from);
+		in[c].bipolar = b[kFixed + 6 * c + 5];
+		in[c].range = kCables;
+		in[c].amount = 0;
+		if (in[c].from >= SOURCES || (in[c].to & 0xFF) >= LOCALS)
+			return false;
+		for (int old = 0; old < P.cables; old++)
+			if (cable[old].to == in[c].to && cable[old].from == in[c].from)
+				in[c].amount = cable[old].amount;
+	}
+	if (q.unison != P.unison) // each slot's oscillators move
+		silence();
+	uint32_t done = 0;
+	int at = 0;
+	while (at < q.cables) {
+		uint32_t lowest = 0xFFFFFFFFu;
+		for (int c = 0; c < q.cables; c++)
+			if (!((done >> c) & 1u) && in[c].to < lowest)
+				lowest = in[c].to;
+		Group& g = group[q.groups++];
+		g.to = lowest;
+		g.sources = 0;
+		g.first = (uint8_t)at;
+		for (int c = 0; c < q.cables; c++)
+			if (!((done >> c) & 1u) && in[c].to == lowest) {
+				done |= 1u << c;
+				cable[at++] = in[c];
+				g.sources |= 1u << in[c].from;
+			}
+		g.end = (uint8_t)at;
+		q.ranges += lowest < 0xFFFFFF00u;
+		q.sourcesUsed |= g.sources;
+		const int p = lowest & 0xFF;
+		q.panCabled |= lowest >= 0xFFFFFF00u && p == PAN;
+		q.cutoffCabled |= lowest >= 0xFFFFFF00u && p == LPF_FREQ;
+	}
+	for (int i = 0; i < q.ranges; i++) {
+		const uint32_t to = group[i].to | 0x0000FF00u; // the param
+		const uint8_t moved = (uint8_t)((group[i].to >> 8) & 0xFF);
+		for (int c = 0; c < q.cables; c++)
+			if (cable[c].to == to && cable[c].from == moved)
+				cable[c].range = (uint8_t)i;
+		for (int j = q.ranges; j < q.groups; j++)
+			if (group[j].to == to)
+				group[j].sources |= group[i].sources;
+	}
+	rangeNow[kCables] = kOne;
+	P = q;
+	commonStale = true;
+	loaded = true;
+	loadedGeneration = b[0];
+	for (Voice& v : voices) {
+		if (v.used) {
+			patchAll(v);
+			setPitch(v, (int)(&v - voices));
+		}
+	}
+	globalChanged = 0xFFFFFFFFu;
+	return true;
+}
+
+void knobTo(int p, int32_t to) {
+	if (p >= PARAMS || value[p] == to)
+		return;
+	value[p] = to;
+	commonStale = true;
+	if (p >= LOCALS || unread(p))
+		return;
+	for (int i = P.ranges; i < P.groups; i++)
+		if ((int)(group[i].to & 0xFF) == p) {
+			globalChanged |= group[i].sources;
+			return;
+		}
+	const int32_t now = finalOf(p, combine(voices[0], p, nullptr));
+	for (Voice& v : voices)
+		v.final[p] = now;
+}
+
+uint32_t sampleTime; ///< Now, on the Deluge's clock as the events have it
+
+void run(uint8_t type, const uint8_t* b) {
+	switch (type) {
+	case BRIBE_NOTE_ON:
+		if (!loaded)
+			break;
+		held[b[0] >> 5] |= 1u << (b[0] & 31);
+		lastVelocity = b[1];
+		noteOnNow(b[0], b[1]);
+		break;
+	case BRIBE_NOTE_OFF:
+		held[b[0] >> 5] &= ~(1u << (b[0] & 31));
+		noteOffNow(b[0]);
+		break;
+	case BRIBE_ALL_OFF:
+		silence();
+		break;
+	case BRIBE_PATCHED:
+		knobTo(b[0], (int32_t)get32(b + 1));
+		break;
+	case BRIBE_UNPATCHED:
+		if (b[0] == BRIBE_PORTAMENTO)
+			portamento = (int32_t)get32(b + 1);
+		break;
+	case BRIBE_CABLE: {
+		uint32_t to;
+		uint8_t from;
+		splitId(get32(b), to, from);
+		for (int c = 0; c < P.cables; c++)
+			if (cable[c].from == from && cable[c].to == to) {
+				cable[c].amount = (int32_t)get32(b + 5);
+				globalChanged |= 1u << cable[c].from;
+			}
+		break;
+	}
+	case BRIBE_EXPRESSION:
+		if (b[0] < 3) {
+			monoExpression[b[0]] = (int32_t)get32(b + 1);
+			expressionChanged |= 1u << b[0];
+		}
+		else if (b[0] == 3)
+			bendRange = (int32_t)get32(b + 1);
+		break;
+	case BRIBE_LFO_PHASE: {
+		const uint32_t to = get32(b + 1);
+		Lfo& l = globalLfo[b[0] & 1];
+		const int32_t off = (int32_t)(to - l.phase);
+		if (asDeluge || off > (1 << 26) || off < -(1 << 26)) // a block's difference isn't worth a step
+			l.phase = to;
+		break;
+	}
+	case BRIBE_TEMPO:
+		tickInverse = get32(b + 10);
+		break;
+	}
+}
+
+} // namespace
+
+// --- Events in, from the USB interrupt ---------------------------------------------------------------------------------
+
+static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 0, 0, 0, 0};
+constexpr uint32_t kRing = 4096;
+BIG static uint8_t ring[kRing];
+static volatile uint32_t ringTo, ringFrom; ///< Whole events only
+static uint32_t ringAt;
+static struct {
+	uint8_t state; ///< How far into F0 00 21 7B 01 02 60, then 7: the kind, 8: an event's type, 9: its bytes, 10: a setup
+	uint8_t left;
+	uint16_t length;
+	uint32_t lengthAt;
+} rx;
+static volatile uint32_t messages;
+#define BARRIER() __asm__ volatile("" ::: "memory")
+
+static void put(uint8_t b) { ring[ringAt++ & (kRing - 1)] = b; }
+static void publish(void) {
+	BARRIER();
+	ringTo = ringAt;
+}
+extern "C" int bribe_room(void) { return (int)(kRing - (ringAt - ringFrom)) > 80; }
+extern "C" uint32_t bribe_messages(void) { return messages; }
+static void take(uint8_t b) {
+	static const uint8_t header[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x60};
+	if (b == 0xF0) {
+		ringAt = ringTo; // (what was half there goes)
+		rx.state = 1;
+		return;
+	}
+	if (b & 0x80) {
+		if (b == 0xF7 && rx.state == 10) {
+			ring[rx.lengthAt & (kRing - 1)] = (uint8_t)(rx.length >> 8);
+			ring[(rx.lengthAt + 1) & (kRing - 1)] = (uint8_t)rx.length;
+			publish();
+		}
+		if (b >= 0x80 && b < 0xF8) {
+			ringAt = ringTo;
+			rx.state = 0;
+		}
+		return;
+	}
+	switch (rx.state) {
+	case 0:
+		return;
+	case 7:
+		messages++;
+		rx.state = b == BRIBE_MSG_EVENTS ? 8 : 0;
+		if (b == BRIBE_MSG_SYNC) {
+			put(BRIBE_TIME);
+			rx.left = 5;
+			rx.state = 9;
+		}
+		else if (b == BRIBE_MSG_SETUP) {
+			put(BRIBE_SETUP);
+			rx.lengthAt = ringAt;
+			ringAt += 2;
+			rx.length = 0;
+			rx.state = 10;
+		}
+		return;
+	case 8:
+		put(b);
+		rx.left = kBytes[b & 15];
+		rx.state = 9;
+		if (rx.left == 0) {
+			publish();
+			rx.state = 8;
+		}
+		return;
+	case 9:
+		put(b);
+		if (--rx.left == 0) {
+			publish();
+			rx.state = 8;
+		}
+		return;
+	case 10:
+		if (rx.length < BRIBE_SETUP_MOST) {
+			put(b);
+			rx.length++;
+		}
+		else {
+			ringAt = ringTo;
+			rx.state = 0;
+		}
+		return;
+	default:
+		rx.state = (b == header[rx.state]) ? rx.state + 1 : 0;
+	}
+}
+extern "C" int bribe_rx(uint8_t b) {
+	const bool ours = rx.state >= 7;
+	take(b);
+	return ours || rx.state >= 7; // (its F7 too)
+}
+
+// --- The clock: the Deluge's event times in our samples ----------------------------------------------------------------
+// Both count samples, ours at 1.0004 times its rate. An event's time plus the least delay seen lately is when it would
+// have got here at best; a margin on top, for the late ones, makes every event's delay the same.
+
+static struct {
+	uint32_t seen;      ///< Events looked at for their times, ahead of being played
+	uint32_t fraction;
+	int32_t best[2], offset, margin;
+	uint32_t count;
+	bool any, set;
+	uint32_t eventTime;
+	uint32_t late, worst;
+} clk;
+
+static uint32_t eventLength(uint32_t at) { // the type byte and what follows
+	const uint8_t type = ring[at & (kRing - 1)] & 15;
+	if (type == BRIBE_SETUP)
+		return 3u + ((uint32_t)ring[(at + 1) & (kRing - 1)] << 8 | ring[(at + 2) & (kRing - 1)]);
+	return 1u + kBytes[type];
+}
+static void copyOut(uint8_t* to, uint32_t at, uint32_t n) {
+	while (n--)
+		*to++ = ring[at++ & (kRing - 1)];
+}
+static void clockLook(uint32_t to) {
+	uint8_t b[5];
+	while (clk.seen != to) {
+		if ((ring[clk.seen & (kRing - 1)] & 15) == BRIBE_TIME) {
+			copyOut(b, clk.seen + 1, 5);
+			const int32_t d = (int32_t)(sampleTime - get32(b));
+			if (!clk.set || d - clk.offset > 22050 || d - clk.offset < -22050) { // the first, or the Deluge began again
+				clk.offset = clk.best[0] = clk.best[1] = d;
+				clk.margin = asDeluge ? 128 : BRIBE_MARGIN;
+				clk.set = true;
+				clk.count = 0;
+			}
+			clk.best[0] = clk.any ? std::min(clk.best[0], d) : d;
+			clk.any = true;
+		}
+		clk.seen += eventLength(clk.seen);
+	}
+}
+static void clockAdvance(uint32_t n) {
+	clk.fraction += asDeluge ? 0 : n * 26844u; // 1 - 44100 / (24 MHz / 544) of a sample each, in 2^-26
+	sampleTime += n - (clk.fraction >> 26);
+	clk.fraction &= (1u << 26) - 1;
+	clk.count += n;
+	if (clk.count >= 66150 && clk.any) { // the least of the last 1.5 to 3 seconds
+		clk.count = 0;
+		const int32_t to = std::min(clk.best[0], clk.best[1]);
+		clk.best[1] = clk.best[0];
+		clk.any = false;
+		clk.offset = (to - clk.offset > 2000 || clk.offset - to > 2000) ? to : clk.offset;
+	}
+	else if (clk.set) { // and there a sample a block at most: nobody hears it move
+		const int32_t to = clk.any ? std::min(clk.best[0], clk.best[1]) : clk.best[1];
+		clk.offset += (to > clk.offset) - (to < clk.offset);
+	}
+}
+
+extern "C" int bribe_voices(void) {
+	int n = 0;
+	for (const Voice& v : voices)
+		n += v.used;
+	return n;
+}
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+extern "C" uint32_t bribe_spent(int k) { // ps per voice and sample in each part of the work, since last asked
+	if (k >= 6) { // ns: the longest event, the longest half
+		uint32_t& m = (k == 6) ? mostEvent : mostHalf;
+		const uint32_t t = m * 42u;
+		m = 0;
+		return t;
+	}
+	const uint32_t r = laps ? (uint32_t)((uint64_t)spent[k] * 41667u / laps) : 0;
+	spent[k] = 0;
+	if (k == 5)
+		laps = 0;
+	return r;
+}
+#endif
+static uint32_t mostVoices;
+extern "C" int bribe_most(void) {
+	const int n = (int)mostVoices;
+	mostVoices = 0;
+	return n;
+}
+extern "C" uint32_t bribe_generation(void) { return loaded ? loadedGeneration : 0; }
+extern "C" uint32_t bribe_late(uint32_t* worst) {
+	*worst = clk.worst;
+	return clk.late;
+}
+extern "C" int32_t bribe_margin(void) { return clk.margin; }
+extern "C" void bribe_reset(int likeDeluge) {
+	silence();
+	asDeluge = likeDeluge;
+	loaded = false;
+	loadedGeneration = 0;
+	P.unison = 1;
+	for (int32_t& v : value)
+		v = kMin;
+	portamento = lastNote = kMin;
+	bendRange = 2;
+	globalLfo[0].phase = globalLfo[1].phase = 0;
+	stateCount = 1;
+	slopSeed = 0x6A09E667u;
+	noiseState = 380116160u;
+	for (int32_t& e : monoExpression)
+		e = 0;
+	spreadCounter = 0;
+	clk.set = false;
+	ringFrom = clk.seen = ringTo;
+	globalChanged = expressionChanged = 0;
+}
+#ifndef BRIBE_FM1
+uint32_t* bribe_noise() { return &noiseState; } // (harness/fm1voice)
+#endif
+/// Fades the note that's furthest gone: the FM-1 is running late
+extern "C" void bribe_shed(void) {
+	Voice* worst = nullptr;
+	for (Voice& v : voices)
+		if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
+			worst = &v;
+	if (worst)
+		worst->env[0].release(FAST_RELEASE);
+}
+
+/// n (a multiple of 64) frames, overwriting. Returns whether a track is here to play
+extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
+	BIG static uint8_t body[BRIBE_SETUP_MOST];
+	for (uint32_t i = 0; i < n; i++)
+		outL[i] = outR[i] = 0;
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+	const uint32_t began = bribe_ticks();
+#endif
+	const uint32_t to = ringTo;
+	BARRIER();
+	clockLook(to);
+	uint32_t done = 0;
+	while (done < n) {
+		// Everything due in the next block: knobs at its start, a note at the 16 samples it's nearest
+		uint32_t until = std::min<uint32_t>(n - done, kBlock);
+		while (ringFrom != to) {
+			const uint32_t at = ringFrom, length = eventLength(at);
+			const uint8_t type = ring[at & (kRing - 1)];
+			if ((type & 15) == BRIBE_TIME) {
+				copyOut(body, at + 1, 5);
+				clk.eventTime = get32(body);
+				const int32_t over = (int32_t)(sampleTime + done - clk.eventTime) - clk.offset - clk.margin;
+				if (over > 0 && over < 22050) {
+					clk.late++;
+					clk.worst = std::max<uint32_t>(clk.worst, (uint32_t)over);
+					clk.margin = std::min<int32_t>(clk.margin + over, BRIBE_MARGIN_MOST);
+				}
+				ringFrom = at + length;
+				continue;
+			}
+			const int32_t wait = (int32_t)(clk.eventTime - sampleTime - done) + clk.offset + clk.margin;
+			const bool note = (type & 15) >= BRIBE_NOTE_ON && (type & 15) <= BRIBE_ALL_OFF;
+			if (wait >= (int32_t)until && wait < 22050)
+				break;
+			if (note && wait >= 16 && wait < 22050) {
+				until = (uint32_t)wait & ~15u;
+				break;
+			}
+			if (type == BRIBE_SETUP) {
+				copyOut(body, at + 3, length - 3);
+				setup(body, (int32_t)length - 3);
+			}
+			else if (type >> 4 == 0) { // (the other slot's aren't ours)
+				copyOut(body, at + 1, length - 1);
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+				const uint32_t t = bribe_ticks();
+				run(type & 15, body);
+				mostEvent = std::max(mostEvent, bribe_ticks() - t);
+#else
+				run(type & 15, body);
+#endif
+			}
+			BARRIER();
+			ringFrom = at + length;
+		}
+		if (loaded)
+			renderSound(outL + done, outR + done, (int32_t)until);
+		done += until;
+	}
+	clockAdvance(n);
+	mostVoices = std::max<uint32_t>(mostVoices, bribe_voices());
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+	mostHalf = std::max(mostHalf, bribe_ticks() - began);
+#endif
+	return loaded;
+}

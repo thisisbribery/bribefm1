@@ -108,6 +108,10 @@
 #if BOARD_SMK37
 #include "smk_midi_out.c"        /* SMK-37: MIDI OUT on the TRS jack, the MIDI OUT / MIDI OUT CH settings */
 #endif
+#if FELUCCA_UAC_STEMS
+#include "../../bribe/bribe.h"   /* Bribe Link: a Deluge synth track's voices (bribe_voice.cpp) */
+#include "../../bribe/bribe_fm1.c"
+#endif
 #include "usb.c"
 #if FELUCCA_UART
 #include "midi_uart.c"

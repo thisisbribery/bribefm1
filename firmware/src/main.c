@@ -404,6 +404,9 @@ static void fm1_main(void)
             }
         }
 #if FELUCCA_OTA
+#if FELUCCA_UAC_STEMS
+        bribe_service();
+#endif
         ed_service();                                   /* web editor SysEx */
         ota_service();                                  /* M-UPGRADE handshake */
         if (usb.ota_req) {                              /* M-UPGRADE upgrade command */

@@ -238,6 +238,28 @@ static void con_status(void)
 #if FELUCCA_UAC
     con_uac();
 #endif
+#if FELUCCA_UAC_STEMS
+    {
+        uint32_t worst;
+        con_kv("bribe_generation", (int32_t)bribe_generation());
+        con_kv("bribe_voices", bribe_voices());
+        con_kv("bribe_messages", (int32_t)bribe_messages());
+        con_kv("bribe_late", (int32_t)bribe_late(&worst));
+        con_kv("bribe_late_worst", (int32_t)worst);
+        con_kv("bribe_margin", bribe_margin());
+        con_kv("bribe_most_voices", bribe_most());
+#if BRIBE_PROFILE
+        con_kv("most_event_ns", (int32_t)bribe_spent(6));
+        con_kv("most_half_ns", (int32_t)bribe_spent(7));
+        con_kv("ps_patching", (int32_t)bribe_spent(0));
+        con_kv("ps_settings", (int32_t)bribe_spent(1));
+        con_kv("ps_osc", (int32_t)bribe_spent(2));
+        con_kv("ps_osc_level", (int32_t)bribe_spent(3));
+        con_kv("ps_filter", (int32_t)bribe_spent(4));
+        con_kv("ps_mix", (int32_t)bribe_spent(5));
+#endif
+    }
+#endif
     con_kv("uart_enabled", FELUCCA_UART);
 #if FELUCCA_UART
     con_kv("uart_rx_bytes", (int32_t)um.bytes);

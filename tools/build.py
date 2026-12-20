@@ -243,15 +243,15 @@ def build_app():
             raise SystemExit("app.ld: the XIP LENGTH line was not found")
         ld = OUT / "app.ld"
         ld.write_text(txt.replace("LENGTH = 0x8DFBC", f"LENGTH = {APP_SLOT:#X}".replace("0X", "0x")))
-    # Bribeluge step 0 bench: the v1.78 BRUNO106 oscillator + IR3109 filter, float unit on (bench/)
+    # Bribe Link (bribe/): the Deluge's BRUNO106 voice, C++ for the float unit
     cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
-           "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim", "-Ibench/src", "-isystem", "/opt/jieli/pi32v2/include",
-           "-w", "-c")
-    tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bench" / "bench_bruno.cpp", "-o", OUT / "bench_bruno.o"),
+           "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
+           "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c")
+    tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
            ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
             OUT / "bruno106_osc.o"))
     tc("pi32v2/bin/ld", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
-       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bench_bruno.o", OUT / "bruno106_osc.o",
+       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o",
        "/opt/jieli/pi32v2/lib/libm.a", "/opt/jieli/pi32v2/lib/libcompiler-rt.a", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)

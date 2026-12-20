@@ -100,6 +100,20 @@ static void shed_voice(void)
     }
 }
 
+#if FELUCCA_UAC_STEMS
+static uint8_t bribe_turn;
+/* Bribe Link: the next half of the Deluge's track (bribe/bribe_voice.cpp), while its audio is being read */
+static __attribute__((noinline)) void bribe_half(void)
+{
+    if (uac.feed)
+        bribe_on = (uint8_t)bribe_render(bribe_out[0], bribe_out[1], HALF_FRAMES);
+    else if (bribe_on || bribe_generation()) {
+        bribe_on = 0;
+        bribe_reset(0);
+    }
+}
+#endif
+
 void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) */
 {
     uint8_t p;
@@ -114,12 +128,23 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
         int32_t *o = &abuf[half * HALF_WORDS];
         if (shed_req) {
             shed_req = 0;
+#if FELUCCA_UAC_STEMS
+            if (bribe_voices() > 1 && (bribe_turn ^= 1u))
+                bribe_shed();                           /* take turns: the Deluge's track, our own voices */
+            else
+#endif
             shed_voice();
         }
 #if FELUCCA_UAC
         uac_render_start();
 #endif
+#if FELUCCA_UAC_STEMS
+        bribe_half();
+#endif
         for (b = 0; b < HALF_FRAMES; b += CTL) {
+#if FELUCCA_UAC_STEMS
+            bribe_at = b;
+#endif
 #ifdef FM1_INPUT_LAT
             kb_out_tick = t0 + (HALF_FRAMES + b) * DAC_TICKS;   /* when this block plays (seq.c kb_lat) */
 #endif

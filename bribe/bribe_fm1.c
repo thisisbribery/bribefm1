@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Bribe Link on the FM-1: what the firmware's own C needs around bribe_voice.cpp (included by felucca.c) */
+static int32_t bribe_out[2][HALF_FRAMES] __attribute__((section(".pool")));  /* the half being sent, left and right */
+static uint8_t bribe_on;                                /* a track is here: parts 3 and 4 are its left and right */
+static uint32_t bribe_at;                               /* how far into the half (audio.c) */
+
+/* Main loop: while the Deluge talks to us, tell it we're here and whose settings we have */
+static int ota_wire_send(const uint8_t *p, uint32_t n);
+static void bribe_service(void)
+{
+    static uint32_t seen, heard_at, sent_at;
+    static uint8_t ever;
+    uint32_t m = bribe_messages();
+    if (m != seen) {
+        seen = m;
+        heard_at = fm1_ms;
+        ever = 1;
+    }
+    if (ever && fm1_ms - heard_at < 500u && fm1_ms - sent_at >= 100u) {
+        uint32_t load = song.cpu_q8 * 100u / 256u;
+        uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(), 0,
+                       BRIBE_SETUP_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(), 0xF7};
+        sent_at = fm1_ms;
+        ota_wire_send(b, sizeof b);
+    }
+}
+uint32_t bribe_ticks(void) { return fm1_ticks(); }
