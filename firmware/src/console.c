@@ -447,6 +447,12 @@ static void con_padtest(void)
 #endif
 
 static void con_bench(void);
+#ifdef TRIBE_BENCH
+static void con_tribebench(const char *p);
+static void con_tribestat(void);
+static void con_tribeclear(void);
+static void con_tribe(const char *p);
+#endif
 static void con_poly(void);
 static void con_cpu2(int on);
 static void con_dual(void);
@@ -459,6 +465,16 @@ static void con_exec(const char *p)
         con_status();
     else if (con_word(&p, "bench"))
         con_bench();
+#ifdef TRIBE_BENCH
+    else if (con_word(&p, "tribebench"))
+        con_tribebench(p);
+    else if (con_word(&p, "tribestat"))
+        con_tribestat();
+    else if (con_word(&p, "tribeclear"))
+        con_tribeclear();
+    else if (con_word(&p, "tribe"))
+        con_tribe(p);
+#endif
     else if (con_word(&p, "poly"))
         con_poly();
     else if (con_word(&p, "cpu2on"))

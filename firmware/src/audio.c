@@ -114,6 +114,40 @@ static __attribute__((noinline)) void bribe_half(void)
 }
 #endif
 
+#ifdef TRIBE_BENCH
+/* Speed test: a TRIBE kit in every half, on this core or the other */
+static uint8_t tribe_other;                         /* the second core has it */
+static uint32_t tribe_wait, tribe_wait_most, tribe_whole, tribe_whole_most;
+static void tribe_half_start(void)
+{
+    if (tribe_set) {                                /* from the console: begin again */
+        tribe_set = 0;
+        tribe_on = tribe_cfg[1] != 0u;
+        tribe_start(tribe_cfg[0], tribe_cfg[1], tribe_cfg[3]);
+    }
+    tribe_other = 0;
+    if (!tribe_on)
+        return;
+#if FELUCCA_CPU2
+    if (tribe_cfg[2] && C1_RUN(tribe_job, 0))
+        tribe_other = 1;
+    else
+#endif
+        tribe_job(0);
+}
+static void tribe_half_end(void)
+{
+#if FELUCCA_CPU2
+    if (tribe_other) {
+        uint32_t t = fm1_ticks();
+        if (C1_WAIT())
+            tribe_lost++;
+        t = fm1_ticks() - t;
+        tribe_wait_most = t > tribe_wait_most ? t : tribe_wait_most;
+    }
+#endif
+}
+#endif
 void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) */
 {
     uint8_t p;
@@ -139,7 +173,13 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
         uac_render_start();
 #endif
 #if FELUCCA_UAC_STEMS
+#ifdef TRIBE_BENCH
+        tribe_half_start();
         bribe_half();
+        tribe_half_end();
+#else
+        bribe_half();
+#endif
 #endif
         for (b = 0; b < HALF_FRAMES; b += CTL) {
 #if FELUCCA_UAC_STEMS

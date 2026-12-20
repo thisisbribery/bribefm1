@@ -50,6 +50,13 @@ void fm1_timer5_irq(void)
 #if FELUCCA_UAC
         if (usb_due)
             uac_service();
+#ifdef TRIBE_BENCH
+        else {
+            uac_quick = 1;
+            uac_service();
+            uac_quick = 0;
+        }
+#endif
 #endif
 #if FELUCCA_UAC_OUT
         uac_out_nested();
@@ -59,6 +66,13 @@ void fm1_timer5_irq(void)
     }
     if (owed & 1u)
         usb_poll();
+#ifdef TRIBE_BENCH
+    else {
+        uac_quick = 1;
+        uac_service();
+        uac_quick = 0;
+    }
+#endif
 #if FELUCCA_UART
     if (owed & 2u)
         uart_midi_poll();

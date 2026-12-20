@@ -103,3 +103,69 @@ static void con_reboot(void)
     con_puts("rebooting\r\n");
     fm1_reboot();
 }
+
+#ifdef TRIBE_BENCH
+static uint32_t tb_late, tb_shed, tb_under;
+static void con_tribeclear(void)                         /* the counts from here on */
+{
+    fm1_irq_off();
+    tribe_stat_clear();
+    tribe_wait_most = tribe_lost = 0;
+    felucca_dbg.max_us = 0;
+    fm1_irq_on();
+    tb_late = felucca_dbg.late;
+    tb_shed = shed_count;
+    tb_under = uac.underruns + uac.missed;
+    con_puts("cleared\r\n");
+}
+static void con_tribe(const char *p)                     /* tribe KIT PATTERN CORE MOVING */
+{
+    int ok = 1;
+    uint32_t i, v[4];
+    for (i = 0; i < 4u; i++)
+        v[i] = con_num(&p, &ok);
+    fm1_irq_off();
+    for (i = 0; i < 4u; i++)
+        tribe_cfg[i] = v[i];
+    tribe_set = 1;
+    fm1_irq_on();
+    con_puts(ok ? "tribe set\r\n" : "tribe ?\r\n");
+}
+static void con_tribestat(void)
+{
+    con_kv("t_halves", (int32_t)tribe_stat(0));
+    con_kv("t_kit_us", (int32_t)(tribe_stat(1) / 24u));
+    con_kv("t_kit_most_us", (int32_t)(tribe_stat(2) / 24u));
+    con_kv("t_wait_most_us", (int32_t)(tribe_wait_most / 24u));
+    con_kv("t_half_most_us", (int32_t)felucca_dbg.max_us);
+    con_kv("t_cpu", (int32_t)(song.cpu_q8 * 100u / 256u));
+    con_kv("t_late", (int32_t)(felucca_dbg.late - tb_late));
+    con_kv("t_shed", (int32_t)(shed_count - tb_shed));
+    con_kv("t_under", (int32_t)(uac.underruns + uac.missed - tb_under));
+    con_kv("t_lost", (int32_t)tribe_lost);
+#if FELUCCA_CPU2
+    con_kv("t_core1", fm1_c1_on);
+    con_kv("t_core1_gave_up", fm1_c1_gave_up);
+    con_kv("t_core1_stack", (int32_t)fm1_cpu1_stack_used());
+#endif
+    con_kv("t_bribe_voices", bribe_voices());
+    con_puts("t_hash "); con_hex(tribe_stat(3), 8); con_puts("\r\n");
+    con_kv("t_hashed", (int32_t)tribe_stat(4));
+}
+/* per row, ps a sample: ringing, its first half (start and prepare), and ns for a moved knob's prepare + 4 samples */
+static void con_tribebench(const char *p)
+{
+    int ok = 1, row, kit = (int)con_num(&p, &ok);
+    if (kit < tribe_kits())
+        for (row = 0; row < 8; row++) {
+            uint32_t a = tribe_time(kit, row, 1), b = tribe_time(kit, row, 0), c = tribe_time(kit, row, 2);
+            con_puts("v "); con_puts(tribe_name(kit)); con_puts(" "); con_dec(row);
+            con_puts(" "); con_dec((int32_t)((uint64_t)a * 125000u / 3u / 256u));
+            con_puts(" "); con_dec((int32_t)((uint64_t)b * 125000u / 3u / 128u));
+            con_puts(" "); con_dec((int32_t)((uint64_t)c * 125u / 3u));
+            con_puts("\r\n");
+            fm1_wdt_feed();
+        }
+    con_puts("bench done\r\n");
+}
+#endif

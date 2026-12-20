@@ -103,11 +103,16 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #endif
 #define UAC_MAXP (UA_MAXF * 4u)
 #if FELUCCA_UAC_STEMS
+#ifdef TRIBE_BENCH
+#define UAC_NCH 7u               /* part 1 .. part 4, then a TRIBE kit: left, right, reverb send */
+#define UAC_SSZ 3u
+#else
 #define UAC_NCH 4u               /* channels to the host: part 1 .. part 4 */
 #define UAC_SSZ 4u               /* bytes a sample */
+#endif
 #define UAC_IT_CFG 0x00u         /* (no spatial positions) */
 #define STEM_SHIFT 13            /* a part's LSB (16-bit full scale: 32768) -> 32 bits with 18 dB above it: every bit, no clipping */
-static uint32_t ua_stem[3][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
+static uint32_t ua_stem[UAC_NCH - 1u][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
 #else
 #define UAC_NCH 2u
 #define UAC_SSZ 2u
@@ -117,7 +122,7 @@ static uint32_t ua_stem[3][UA_N] __attribute__((section(".pool")));   /* parts 2
 _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
 static uint32_t ua_ring[UA_N];
 static volatile uint32_t ua_w, ua_r;
-static uint32_t ep4tx[UAC_IN_MAXP / 4u] __attribute__((aligned(4)));
+static uint32_t ep4tx[(UAC_IN_MAXP + 3u) / 4u] __attribute__((aligned(4)));
 #if FELUCCA_UAC_OUT
 /* the playback stream (EP3 OUT, step 2): the packets' frames go to pb_ring (16-bit L | R << 16, as ua_ring);
  * step 3 reads it in the audio ISR. Written only by the TIMER5 ISR (usb_poll), so no lock. */
@@ -1460,6 +1465,11 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
             for (i = 0; i < n; i++)
                 d[(w + i) & (UA_N - 1u)] = (uint32_t)clamp(stem[p][i], -(1 << 18), (1 << 18) - 1) << STEM_SHIFT;
         }
+#if defined(TRIBE_BENCH) && !defined(FELUCCA_LOADER)
+        for (p = 0; p < 3u; p++)
+            for (i = 0; i < n; i++)
+                ua_stem[p + 3u][(w + i) & (UA_N - 1u)] = tribe_on ? (uint32_t)tribe_out[p][bribe_at + i] : 0u;
+#endif
     }
     (void)out;
 #else
@@ -1492,7 +1502,7 @@ static uint32_t uac_packet(uint32_t *d)
         }
     }
     if (!uac.go || uac.ring48 != uac.r48) {             /* not primed (at this rate) yet */
-        for (i = 0; i < n * UAC_NCH * UAC_SSZ / 4u; i++)
+        for (i = 0; i < (n * UAC_NCH * UAC_SSZ + 3u) / 4u; i++)
             d[i] = 0;
         return n;
     }
@@ -1507,7 +1517,26 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
-#if FELUCCA_UAC_STEMS
+#if FELUCCA_UAC_STEMS && defined(TRIBE_BENCH)
+    {                                                   /* frames of seven 24-bit samples */
+        uint8_t *o = (uint8_t *)d;
+        uint32_t c;
+        for (i = 0; i < k; i++) {
+            uint32_t x = (r + i) & (UA_N - 1u);
+            for (c = 0; c < UAC_NCH; c++) {
+                uint32_t v = c ? ua_stem[c - 1u][x] : ua_ring[x];
+                *o++ = (uint8_t)(v >> 8);
+                *o++ = (uint8_t)(v >> 16);
+                *o++ = (uint8_t)(v >> 24);
+            }
+        }
+        if (k < n) {
+            uac.underruns++;
+            for (i = (n - k) * UAC_NCH * UAC_SSZ; i; i--)
+                *o++ = 0;
+        }
+    }
+#elif FELUCCA_UAC_STEMS
     for (i = 0; i < k; i++) {                           /* frames of four words: part 1 .. part 4 */
         uint32_t x = (r + i) & (UA_N - 1u);
         d[4u * i] = ua_ring[x];
@@ -1542,6 +1571,12 @@ static uint32_t uac_packet(uint32_t *d)
  * next one as soon as the last has gone (TxPktRdy clear). Not paced on SOF-pending (see usb_poll).
  * The ring is fed only while the host reads: it often selects alt 1 long before its first IN token,
  * and a recorder may stop reading without going back to alt 0 (a packet waiting > 20 ms). */
+#ifdef TRIBE_BENCH
+static uint8_t uac_quick;                               /* a look between the 2 kHz polls: a 966-byte packet leaves the bus
+                                                         * free for a third of the frame only, less than a poll's period */
+#else
+#define uac_quick 0
+#endif
 static void uac_service(void)
 {
     uint32_t csr, n;
@@ -1550,7 +1585,7 @@ static void uac_service(void)
     sie_wr(S_INDEX, 4);
     csr = sie_rd(S_TXCSR1);
     if (csr & 0x01u) {                                  /* still queued */
-        if (uac.wait < 255u && ++uac.wait == 40u && uac.flowing) {
+        if (!uac_quick && uac.wait < 255u && ++uac.wait == 40u && uac.flowing) {
             uac.flowing = 0;
             uac.stalls++;
         }

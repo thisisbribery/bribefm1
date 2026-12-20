@@ -1,0 +1,5 @@
+#pragma once
+extern "C" { float expf(float); float tanhf(float); float tanf(float); float fabsf(float); float sqrtf(float); float logf(float); float powf(float, float); float sinf(float); float exp2f(float); }
+namespace std { inline float fabs(float x) { return fabsf(x); } inline float exp(float x) { return expf(x); } inline float tanh(float x) { return tanhf(x); } inline float tan(float x) { return tanf(x); } }
+extern "C" { float cosf(float); float floorf(float); float log2f(float); float roundf(float); }
+namespace std { inline float abs(float x) { return __builtin_fabsf(x); } inline float sqrt(float x) { return sqrtf(x); } inline float round(float x) { return roundf(x); } inline float pow(float a, float b) { return powf(a, b); } inline float sin(float x) { return sinf(x); } inline float cos(float x) { return cosf(x); } inline float log(float x) { return logf(x); } inline float floor(float x) { return floorf(x); } inline float exp2(float x) { return powf(2.f, x); } inline float log2(float x) { return logf(x) * 1.442695041f; } }

@@ -111,6 +111,19 @@
 #if FELUCCA_UAC_STEMS
 #include "../../bribe/bribe.h"   /* Bribe Link: a Deluge synth track's voices (bribe_voice.cpp) */
 #include "../../bribe/bribe_fm1.c"
+#ifdef TRIBE_BENCH
+int tribe_kits(void);
+const char *tribe_name(int kit);
+uint32_t tribe_time(int kit, int row, int what);
+void tribe_start(uint32_t kit, uint32_t pattern, uint32_t moving);
+void tribe_job(uint32_t arg);
+uint32_t tribe_stat(int k);
+void tribe_stat_clear(void);
+extern int32_t tribe_out[3][128];
+static volatile uint8_t tribe_set, tribe_on;
+static volatile uint32_t tribe_cfg[4];              /* kit, pattern, core, rows with a knob moving */
+static uint32_t tribe_lost;
+#endif
 #endif
 #include "usb.c"
 #if FELUCCA_UART

@@ -212,6 +212,8 @@ def build_app():
         v = os.environ.get(flag)    # unset: the default in firmware/src/felucca.c
         if v in ("0", "1"):
             flags.append(f"-D{flag}={v}")
+    if os.environ.get("TRIBE_BENCH") == "1":
+        flags.append("-DTRIBE_BENCH=1")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
     if v in ("0", "1", "2", "3"):
         flags.append(f"-DFELUCCA_USB_LAYOUT={v}")
@@ -250,8 +252,16 @@ def build_app():
     tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
            ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
             OUT / "bruno106_osc.o"))
+    tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
+    if os.environ.get("TRIBE_BENCH") == "1":
+        tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
+                  for f in cxx]
+        tribe = [OUT / "bench_tribe.o", OUT / "tribe.o"]
+        tc_all(("pi32v2/bin/clang++", *tflags, SRC / "bench" / "bench_tribe.cpp", "-o", tribe[0]),
+               ("pi32v2/bin/clang++", *tflags, SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp", "-o",
+                tribe[1]))
     tc("pi32v2/bin/ld", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
-       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o",
+       *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o", *tribe,
        "/opt/jieli/pi32v2/lib/libm.a", "/opt/jieli/pi32v2/lib/libcompiler-rt.a", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)
