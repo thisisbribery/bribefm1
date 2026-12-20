@@ -1304,6 +1304,7 @@ void knobTo(int p, int32_t to) {
 
 uint32_t sampleTime; ///< Now, on the Deluge's clock as the events have it
 
+void knobMoved(int p, int32_t to);
 void run(uint8_t type, const uint8_t* b) {
 	switch (type) {
 	case BRIBE_NOTE_ON:
@@ -1321,7 +1322,7 @@ void run(uint8_t type, const uint8_t* b) {
 		silence();
 		break;
 	case BRIBE_PATCHED:
-		knobTo(b[0], (int32_t)get32(b + 1));
+		knobMoved(b[0], (int32_t)get32(b + 1));
 		break;
 	case BRIBE_UNPATCHED:
 		if (b[0] == BRIBE_PORTAMENTO)
@@ -1473,6 +1474,60 @@ static struct {
 	uint32_t late, worst;
 } clk;
 
+namespace {
+// The Deluge sends a moving knob's value every few ms. The last one's reached over the time since the one before, so it
+// moves smoothly; a value on its own (a p-lock, a preset) counts at once
+constexpr uint32_t kGlideMost = 1323; ///< Samples. Values further apart than this aren't one movement
+constexpr int kGlides = 6;
+struct Glide {
+	int32_t to;
+	uint32_t left; ///< Samples to go, 0 unused
+	uint8_t param;
+};
+Glide glides[kGlides];
+BIG uint32_t knobAt[PARAMS];
+void knobMoved(int p, int32_t to) {
+	if (p >= PARAMS)
+		return;
+	const uint32_t since = clk.eventTime - knobAt[p];
+	knobAt[p] = clk.eventTime;
+	Glide* g = nullptr;
+	for (Glide& one : glides)
+		if (one.left && one.param == p)
+			g = &one;
+	if (asDeluge || since == 0 || since > kGlideMost) {
+		if (g)
+			g->left = 0;
+		knobTo(p, to);
+		return;
+	}
+	for (Glide& one : glides)
+		if (!g && !one.left)
+			g = &one;
+	if (!g) {
+		knobTo(p, to);
+		return;
+	}
+	g->param = (uint8_t)p;
+	g->to = to;
+	g->left = std::max<uint32_t>(since, kBlock);
+}
+void glide(uint32_t n) {
+	for (Glide& g : glides) {
+		if (!g.left)
+			continue;
+		if (g.left <= n) {
+			g.left = 0;
+			knobTo(g.param, g.to);
+			continue;
+		}
+		const int32_t from = value[g.param];
+		knobTo(g.param, from + (int32_t)(((float)g.to - (float)from) * ((float)n / (float)g.left)));
+		g.left -= n;
+	}
+}
+} // namespace
+
 static uint32_t eventLength(uint32_t at) { // the type byte and what follows
 	const uint8_t type = ring[at & (kRing - 1)] & 15;
 	if (type == BRIBE_SETUP)
@@ -1563,6 +1618,8 @@ extern "C" void bribe_reset(int likeDeluge) {
 	portamento = lastNote = kMin;
 	bendRange = 2;
 	globalLfo[0].phase = globalLfo[1].phase = 0;
+	for (Glide& g : glides)
+		g.left = 0;
 	stateCount = 1;
 	slopSeed = 0x6A09E667u;
 	noiseState = 380116160u;
@@ -1608,7 +1665,9 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 				copyOut(body, at + 1, 5);
 				clk.eventTime = get32(body);
 				const int32_t over = (int32_t)(sampleTime + done - clk.eventTime) - clk.offset - clk.margin;
-				if (over > 0 && over < 22050) {
+				// Only a note is worth more delay: a late knob's value counts as soon as it's here
+				const uint8_t next = ring[(at + length) & (kRing - 1)] & 15;
+				if (over > 0 && over < 22050 && next >= BRIBE_NOTE_ON && next <= BRIBE_ALL_OFF) {
 					clk.late++;
 					clk.worst = std::max<uint32_t>(clk.worst, (uint32_t)over);
 					clk.margin = std::min<int32_t>(clk.margin + over, BRIBE_MARGIN_MOST);
@@ -1641,6 +1700,7 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 			BARRIER();
 			ringFrom = at + length;
 		}
+		glide(until);
 		if (loaded)
 			renderSound(outL + done, outR + done, (int32_t)until);
 		done += until;
