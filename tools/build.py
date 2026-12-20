@@ -243,9 +243,9 @@ def build_app():
             raise SystemExit("app.ld: the XIP LENGTH line was not found")
         ld = OUT / "app.ld"
         ld.write_text(txt.replace("LENGTH = 0x8DFBC", f"LENGTH = {APP_SLOT:#X}".replace("0X", "0x")))
-    # Bribeluge step 0 bench: the v1.78 BRUNO106 oscillator + IR3109 filter, soft float (bench/)
+    # Bribeluge step 0 bench: the v1.78 BRUNO106 oscillator + IR3109 filter, float unit on (bench/)
     cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
-           "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim", "-Ibench/src", "-isystem", "/opt/jieli/pi32v2/include",
+           "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim", "-Ibench/src", "-isystem", "/opt/jieli/pi32v2/include",
            "-w", "-c")
     tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bench" / "bench_bruno.cpp", "-o", OUT / "bench_bruno.o"),
            ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",

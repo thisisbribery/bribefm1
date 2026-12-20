@@ -7,8 +7,13 @@
  * Times run in windows of about 0.3 ms (under the 2.9 ms audio period) and the fastest of 15 is kept, so the audio
  * interrupt mostly stays out of the numbers. TIMER4 counts 24 MHz. */
 #include "../../bench/bench_prims.h"
-void bench_bruno_init(void);
+void bench_bruno_init(int all);
 uint32_t bench_bruno_block(int part);
+uint32_t bench_bruno_chord(void);
+uint32_t bench_bruno_hash(int all);
+int32_t bench_bruno_sample(int i);
+uint32_t bench_hard_fmac(uint32_t n);
+uint32_t bench_hard_fdiv(uint32_t n);
 static volatile uint32_t bench_sink;
 static volatile uint32_t bench_in[4] = {1u, 3u, 1103515245u, 0x40000000u};
 
@@ -20,6 +25,8 @@ static uint32_t bf_fmac(uint32_t n) { volatile float a = 0.1f, b = 0.7f; return 
 static uint32_t bf_fdiv(uint32_t n) { volatile float a = 0.1f, b = 0.9f; return bp_fdiv(n, a, b); }
 static int bench_part;
 static uint32_t bf_bruno(uint32_t n) { uint32_t c = 0; while (n--) c ^= bench_bruno_block(bench_part); return c; }
+
+static uint32_t bf_chord(uint32_t n) { uint32_t c = 0; while (n--) c ^= bench_bruno_chord(); return c; }
 
 /* ticks for n iterations: the fastest of 15 windows, n grown until a window takes ~0.3 ms */
 static uint32_t bench_time(bench_fn f, uint32_t *n_out)
@@ -74,10 +81,22 @@ static void con_bench(void)
     bench_line("q31_mul_add", bf_mulq31, 8u);
     bench_line("soft_float_mac", bf_fmac, 8u);
     bench_line("soft_float_div_add", bf_fdiv, 8u);
-    bench_bruno_init();
-    bench_part = 1; bench_line("bruno_osc_per_sample", bf_bruno, 128u);
-    bench_part = 2; bench_line("ir3109_filter_per_sample", bf_bruno, 128u);
-    bench_part = 3; bench_line("bruno_voice_per_sample", bf_bruno, 128u);
+    con_puts("hard fmac "); con_hex(bench_hard_fmac(1000), 8);
+    con_puts(" fdiv "); con_hex(bench_hard_fdiv(1000), 8);
+    con_puts("\r\n");
+    bench_line("hard_float_mac", bench_hard_fmac, 8u);
+    bench_line("hard_float_div_add", bench_hard_fdiv, 8u);
+    for (int all = 0; all < 2; all++) {
+        con_puts(all ? "BRUNO saw+pulse+sub+noise\r\n" : "BRUNO saw only\r\n");
+        con_puts("hash "); con_hex(bench_bruno_hash(all), 8);
+        con_puts(" last "); con_dec(bench_bruno_sample(63)); con_puts("\r\n");
+        bench_bruno_init(all);
+        bench_part = 1; bench_line("osc_per_sample", bf_bruno, 64u);
+        bench_part = 2; bench_line("filter_per_sample", bf_bruno, 64u);
+        bench_part = 3; bench_line("voice_per_sample", bf_bruno, 64u);
+        bench_bruno_init(all);
+        bench_line("4_voices_per_voice_sample", bf_chord, 256u);
+    }
     con_puts("budget per sample at 44.1k = 22675737 ps\r\nbench done\r\n");
 }
 
