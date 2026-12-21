@@ -183,6 +183,10 @@ static void con_uac(void)                              /* USB audio input: strea
     con_kv("uac_pkts", (int32_t)p);
     con_kv("uac_rate_hz", p ? (int32_t)base * 1000 + (int32_t)(uac.frames - base * p) * 1000 / (int32_t)p : 0);   /* < 5 h */
     con_kv("uac_underruns", (int32_t)uac.underruns);
+    con_kv("uac_pack_mean_x100us", uac_timed ? (int32_t)(uac_pack_sum / uac_timed * 100u / 24u) : 0);
+    con_kv("uac_pack_most_us", (int32_t)(uac_pack_most / 24u));
+    con_kv("uac_send_mean_x100us", uac_timed ? (int32_t)(uac_send_sum / uac_timed * 100u / 24u) : 0);
+    con_kv("uac_send_most_us", (int32_t)(uac_send_most / 24u));
     con_kv("uac_overruns", (int32_t)uac.overruns);
     con_kv("uac_missed", (int32_t)uac.missed);
     con_kv("uac_stalls", (int32_t)uac.stalls);
@@ -197,6 +201,27 @@ static void con_uac(void)                              /* USB audio input: strea
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
 /* The Deluge's kit rows on the second core (audio.c kit_run): their job's time a half, kitclear to begin again */
 extern volatile uint32_t kit_job_most, kit_job_sum, kit_job_halves, kit_half_most, kit_lost, kit_wait_most;
+#if BRIBE_FILT
+static void con_kitfilt(const char *p)   /* kitfilt MODE FREQ RES HPF HFREQ HRES ROUTE MORPH: bribe_filter_test */
+{
+    int32_t i, v[8] = {-1, 0, 0, 0, 0, 0, 0, 0};
+    for (i = 0; i < 8; i++) {
+        int32_t s = 1, x = 0;
+        while (*p == ' ')
+            p++;
+        if (*p == '-')
+            s = -1, p++;
+        if (*p < '0' || *p > '9')
+            break;
+        while (*p >= '0' && *p <= '9')
+            x = x * 10 + (*p++ - '0');
+        v[i] = s * x;
+    }
+    for (i = 7; i >= 0; i--)
+        bribe_filter_test[i] = v[i];
+    con_kv("kitfilt", v[0]);
+}
+#endif
 static void con_kitstat(void)
 {
     con_kv("kit_halves", (int32_t)kit_job_halves);
@@ -507,6 +532,18 @@ static void con_exec(const char *p)
         con_kitstat();
     else if (con_word(&p, "kitclear"))
         con_kitclear();
+#if BRIBE_FILT
+    else if (con_word(&p, "kitfilt"))
+        con_kitfilt(p);
+#endif
+#endif
+#if BRIBE_WIDE
+    else if (con_word(&p, "widetest")) {   /* widetest 1: the 4 spare channels carry a frame count (a bit-exact check) */
+        while (*p == ' ')
+            p++;
+        uac_widetest = *p == '1';
+        con_kv("widetest", uac_widetest);
+    }
 #endif
 #ifdef TRIBE_BENCH
     else if (con_word(&p, "tribebench"))

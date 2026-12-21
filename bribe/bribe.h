@@ -41,7 +41,10 @@ uint32_t bribe_spent(int k);
 #if BRIBE_KIT
 extern int32_t bribe_kit_out[2][3][BRIBE_HALF];
 void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: it makes bribe_kit_out[back] */
-void bribe_kit_job(uint32_t n);            /* either core: the kit's half into bribe_kit_out[back] */
+void bribe_kit_job(uint32_t n);
+/* console kitfilt, a speed test: LPF mode (-1 off, else the Deluge's FilterMode), its frequency and resonance (the
+ * Deluge's final param values), HPF on, its frequency and resonance, the route, the LPF morph */
+extern volatile int32_t bribe_filter_test[8];            /* either core: the kit's half into bribe_kit_out[back] */
 uint32_t bribe_kit_generation(void);       /* the rows' settings that are in, 0 none */
 int bribe_kit_voices(void);
 uint32_t bribe_kit_late(void);

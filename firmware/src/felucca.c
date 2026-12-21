@@ -167,7 +167,7 @@ static uint32_t tribe_lost;
 #include "bench.c"
 #endif
 #include "master.c"              /* the MASTER pot (#137: read before the audio starts) */
-#if FELUCCA_OTA && FELUCCA_UAC_STEMS && !BOARD_SMK37
+#if FELUCCA_OTA && FELUCCA_UAC_STEMS && !BOARD_SMK37 && !BRIBE_FILT   /* (the filter speed test has no room for it) */
 #include "../../bribe/bribe_face.c"   /* the acid smiley while a Deluge is linked (fmini_app.c fa_draw) */
 #define BRIBE_FACE 1
 #endif

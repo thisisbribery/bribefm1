@@ -370,13 +370,19 @@ struct Glide {
 #if BRIBE_KIT
 } // namespace
 #include "dsp/drum_synth/tribe.h"
+#if BRIBE_FILT
+#include "dsp/filter/filter_set.h" // the Deluge's row filters, as is (bench/src_filter, tools/sync_deluge_filters.sh)
+#endif
 namespace {
 namespace tribe = deluge::dsp::drum_synth::tribe;
-/// A kit row's oscillator: the Deluge's TRIBE drum voice
+/// A kit row's oscillator: the Deluge's TRIBE drum voice, and its filters (a row has one voice)
 struct TribeOsc {
 	tribe::Voice v;
 	uint32_t increment;
 	bool trigger, playing;
+#if BRIBE_FILT
+	deluge::dsp::filter::FilterSet filters; ///< (all zeroes is its reset state)
+#endif
 };
 constexpr float kRate = 24000000.f / 544.f; ///< Our sample rate
 /// The params the drum controls live on (drum_synth_params.h there), TRIBE's twelve knobs
@@ -1033,6 +1039,17 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	}
 	BIG static int32_t out[kBlock]; // (off the stack: the second core's is small, and TRIBE's settings take 3 KB of it)
 	o.v.render((tribe::Kind)P.kind, set, inc, asDeluge ? 44100.f : kRate, out, n);
+#if BRIBE_FILT
+	if (bribe_filter_test[0] >= 0) { // console kitfilt: every row through these filters, for timing (not the sound yet)
+		using namespace deluge::dsp::filter;
+		q31_t amplitude = ONE_Q31 >> 4;
+		o.filters.setConfig(bribe_filter_test[1], bribe_filter_test[2], (FilterMode)bribe_filter_test[0],
+		                    bribe_filter_test[7], bribe_filter_test[4], bribe_filter_test[5],
+		                    bribe_filter_test[3] ? FilterMode::HPLADDER : FilterMode::OFF, 0, ONE_Q31 >> 1,
+		                    (FilterRoute)bribe_filter_test[6], false, &amplitude);
+		o.filters.renderLong(out, out + n, n);
+	}
+#endif
 	ended = o.v.finished();
 	float amp = (float)v.oscLevel;
 	const float step = (float)oscStep;
@@ -1991,6 +2008,9 @@ extern "C" void bribe_kit_start(uint32_t back) {
 	kitClock = clk.set;
 }
 /// n frames of the kit into bribe_kit_out (either core)
+#if BRIBE_FILT
+extern "C" { volatile int32_t bribe_filter_test[8] = {-1, 0, 0, 0, 0, 0, 0, 0}; }
+#endif
 extern "C" void bribe_kit_job(uint32_t n) {
 	BIG static uint8_t body[BRIBE_SETUP_MOST + 4];
 	BIG static int32_t l[kBlock], r[kBlock];

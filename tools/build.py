@@ -216,6 +216,11 @@ def build_app():
         flags.append("-DTRIBE_BENCH=1")
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
+    if kit and os.environ.get("BRIBE_WIDE") == "1":   # the Deluge stream as 11 channels of 16 bits (usb.c)
+        flags.append("-DBRIBE_WIDE=1")
+    filt = kit and os.environ.get("BRIBE_FILT") == "1"   # the filter speed test: the Deluge's row filters (console kitfilt)
+    if filt:
+        flags.append("-DBRIBE_FILT=1")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
     if v in ("0", "1", "2", "3"):
         flags.append(f"-DFELUCCA_USB_LAYOUT={v}")
@@ -252,8 +257,9 @@ def build_app():
            "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
            "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c")
     # with the kit rows: TRIBE's own shims (a superset), and its sources (bench/src_tribe)
-    kflags = ([("-Ibench/shim_tribe" if f == "-Ibench/shim" else f) for f in cxx] + ["-Ibench/src_tribe", "-DBRIBE_KIT=1"]
-              if kit else cxx)
+    kflags = ([("-Ibench/shim_tribe" if f == "-Ibench/shim" else f) for f in cxx]
+              + ["-Ibench/src_tribe", "-Ibench/shim_filter", "-Ibench/src_filter", "-DBRIBE_KIT=1"]
+              + (["-DBRIBE_FILT=1"] if filt else []) if kit else cxx)
     tc_all(("pi32v2/bin/clang++", *kflags, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
            ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
             OUT / "bruno106_osc.o"))
@@ -264,6 +270,15 @@ def build_app():
         tribe = [OUT / "tribe.o"]
         tc("pi32v2/bin/clang++", *tflags, SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp", "-o",
            tribe[0])
+        # the Deluge's row filters, as is (tools/sync_deluge_filters.sh)
+        fflags = [*tflags, "-Ibench/shim_filter", "-Ibench/src_filter"]
+        fsrc = [SRC / "bench" / "src_filter" / "dsp" / "filter" / (f + ".cpp")
+                for f in ("filter_set", "lpladder", "hpladder", "svf")] + [SRC / "bench" / "shim_filter" / "filter_tables.cpp"]
+        if not filt:
+            fsrc = []
+        tribe += [OUT / ("filt_" + f.stem + ".o") for f in fsrc]
+        if fsrc:
+            tc_all(*[("pi32v2/bin/clang++", *fflags, f, "-o", OUT / ("filt_" + f.stem + ".o")) for f in fsrc])
     elif os.environ.get("TRIBE_BENCH") == "1":
         tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
                   for f in cxx]
@@ -371,8 +386,9 @@ def check(img, syms, dis, rt):
         errors.append("app.ld: POOL does not start where RAM ends")
     if ram_len - bss < 4096:                      # keep >= 4 KiB of .bss spare (state the audio side touches)
         errors.append(f"RAM headroom {ram_len - bss} B < 4096 B")
-    if pool_len - pool < 8192:                    # keep >= 8 KiB of the pool spare
-        errors.append(f"pool headroom {pool_len - pool} B < 8192 B")
+    pool_min = int(os.environ.get("FM1_BENCH_POOL_MIN", "8192"))   # (a speed-test build may say less; never a release)
+    if pool_len - pool < pool_min:                # keep >= 8 KiB of the pool spare
+        errors.append(f"pool headroom {pool_len - pool} B < {pool_min} B")
     return errors, notes
 
 

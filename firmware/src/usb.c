@@ -103,7 +103,13 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #endif
 #define UAC_MAXP (UA_MAXF * 4u)
 #if FELUCCA_UAC_STEMS
-#if defined(TRIBE_BENCH) || BRIBE_KIT
+#if BRIBE_WIDE
+#define UAC_NCH 11u              /* part 1 .. part 4, the kit's left, right, reverb send, then 4 spare (silent; console */
+#define UAC_SSZ 2u               /* widetest: a check pattern); 16 bits, a q31 >> UA_S16_SHIFT (rounded, saturated) */
+#define UA_S16_SHIFT 14          /* 16-bit full scale = -12 dBFS of a q31; its step -102 dBFS. The Deluge: << 14 */
+#define UA_STEMS_KEPT 7u         /* channels with a ring here (the spares have none) */
+static volatile uint8_t uac_widetest;
+#elif defined(TRIBE_BENCH) || BRIBE_KIT
 #define UAC_NCH 7u               /* part 1 .. part 4, then a TRIBE kit: left, right, reverb send */
 #define UAC_SSZ 3u
 #else
@@ -112,7 +118,10 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #endif
 #define UAC_IT_CFG 0x00u         /* (no spatial positions) */
 #define STEM_SHIFT 13            /* a part's LSB (16-bit full scale: 32768) -> 32 bits with 18 dB above it: every bit, no clipping */
-static uint32_t ua_stem[UAC_NCH - 1u][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
+#ifndef UA_STEMS_KEPT
+#define UA_STEMS_KEPT UAC_NCH
+#endif
+static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
 #else
 #define UAC_NCH 2u
 #define UAC_SSZ 2u
@@ -1521,7 +1530,29 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
-#if FELUCCA_UAC_STEMS && (defined(TRIBE_BENCH) || BRIBE_KIT)
+#if FELUCCA_UAC_STEMS && BRIBE_WIDE
+    {                                                   /* frames of eleven 16-bit samples */
+        int16_t *o = (int16_t *)d;
+        uint32_t c;
+        static uint16_t tick;                           /* (widetest: the spares count frames) */
+        for (i = 0; i < k; i++) {
+            uint32_t x = (r + i) & (UA_N - 1u);
+            for (c = 0; c < UA_STEMS_KEPT; c++) {
+                int32_t v = (int32_t)(c ? ua_stem[c - 1u][x] : ua_ring[x]);
+                v = v > 0x7FFFFFFF - (1 << (UA_S16_SHIFT - 1)) ? 32767 : (v + (1 << (UA_S16_SHIFT - 1))) >> UA_S16_SHIFT;
+                *o++ = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            }
+            tick++;
+            for (; c < UAC_NCH; c++)
+                *o++ = uac_widetest ? (int16_t)(uint16_t)(tick * (c - 6u) ^ (c == 10u ? 0xA5A5u : 0u)) : 0;
+        }
+        if (k < n) {
+            uac.underruns++;
+            for (i = (n - k) * UAC_NCH; i; i--)
+                *o++ = 0;
+        }
+    }
+#elif FELUCCA_UAC_STEMS && (defined(TRIBE_BENCH) || BRIBE_KIT)
     {                                                   /* frames of seven 24-bit samples */
         uint8_t *o = (uint8_t *)d;
         uint32_t c;
@@ -1581,6 +1612,7 @@ static uint8_t uac_quick;                               /* a look between the 2 
 #else
 #define uac_quick 0
 #endif
+static uint32_t uac_pack_most, uac_send_most, uac_pack_sum, uac_send_sum, uac_timed;   /* (console, ticks) */
 static void uac_service(void)
 {
     uint32_t csr, n;
@@ -1602,8 +1634,20 @@ static void uac_service(void)
     }
     uac.queued = 1;
     uac.wait = 0;
-    n = uac_packet(ep4tx);
-    fm1_usb_ep4_send(ep4tx, n * UAC_SSZ * UAC_NCH);
+    {
+        uint32_t t0 = fm1_ticks(), t1, t2;
+        n = uac_packet(ep4tx);
+        t1 = fm1_ticks();
+        fm1_usb_ep4_send(ep4tx, n * UAC_SSZ * UAC_NCH);
+        t2 = fm1_ticks();
+        if (t1 - t0 > uac_pack_most)
+            uac_pack_most = t1 - t0;
+        if (t2 - t1 > uac_send_most)
+            uac_send_most = t2 - t1;
+        uac_pack_sum += t1 - t0;
+        uac_send_sum += t2 - t1;
+        uac_timed++;
+    }
     sie_wr(S_TXCSR1, 0x01);                             /* TxPktRdy (and UnderRun cleared) */
 }
 #endif
