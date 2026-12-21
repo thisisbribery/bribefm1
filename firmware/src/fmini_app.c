@@ -2104,6 +2104,10 @@ static void fa_draw(void)
     sig = (sig ^ (fa_mv_on() ? 0x80000000u | fa_mv_val() : 0u)) * 16777619u;   /* (the MASTER VOLUME pop-up) */
     sig = (sig ^ (fa_bp_on() ? 0x40000000u ^ (uint32_t)(uintptr_t)fa_bp_l2 : 0u)) * 16777619u;   /* (the bank pop-up) */
 #endif
+#ifdef BRIBE_FACE
+    if (bribe_face(fa_msg_on()))
+        return;
+#endif
     if (sig == fa_sig_prev && !ui.force)
         return;
     fa_sig_prev = sig;

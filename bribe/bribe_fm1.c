@@ -6,17 +6,22 @@ static uint32_t bribe_at;                               /* how far into the half
 
 /* Main loop: while the Deluge talks to us, tell it we're here and whose settings we have */
 static int ota_wire_send(const uint8_t *p, uint32_t n);
+static uint32_t bribe_heard_at;                         /* when the Deluge was last heard */
+static uint8_t bribe_ever;
+static uint32_t bribe_linked(void)                     /* a Deluge is linked (it talks at least every 500 ms) */
+{
+    return bribe_ever && fm1_ms - bribe_heard_at < 1500u;
+}
 static void bribe_service(void)
 {
-    static uint32_t seen, heard_at, sent_at;
-    static uint8_t ever;
+    static uint32_t seen, sent_at;
     uint32_t m = bribe_messages();
     if (m != seen) {
         seen = m;
-        heard_at = fm1_ms;
-        ever = 1;
+        bribe_heard_at = fm1_ms;
+        bribe_ever = 1;
     }
-    if (ever && fm1_ms - heard_at < 500u && fm1_ms - sent_at >= 100u) {
+    if (bribe_ever && fm1_ms - bribe_heard_at < 500u && fm1_ms - sent_at >= 100u) {
         uint32_t load = song.cpu_q8 * 100u / 256u;
         uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(),
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
