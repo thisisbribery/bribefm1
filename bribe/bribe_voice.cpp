@@ -977,7 +977,7 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 		const int s = acquire();
 		Voice& v = voices[s];
 		if (kTribe && plainKnown) { // (its finals kept: see patchAll())
-			const size_t at = (size_t)((char*)v.final - (char*)&v), after = at + sizeof v.final;
+			const uint32_t at = (uint32_t)((char*)v.final - (char*)&v), after = at + (uint32_t)sizeof v.final;
 			memset(&v, 0, at);
 			memset((char*)&v + after, 0, sizeof v - after);
 		}

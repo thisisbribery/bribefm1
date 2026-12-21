@@ -50,6 +50,13 @@ constexpr float kSweepOver = 0x1p-20f; ///< A pitch envelope under this has fini
 // automated. The library's powf, expf and tanf cost hundreds of cycles each on the Deluge's ARMv7, these a few tens.
 // Errors are under a millionth: well inside what any of these numbers needs.
 
+#ifdef TRIBE_VECTOR
+#define TRIBE_CALLED inline
+#else
+/// The larger of these as calls, not pasted in at every use: half the code, and flash is short on the FM-1
+#define TRIBE_CALLED [[gnu::noinline]]
+#endif
+
 /// 2^x, to a relative error under 2e-7
 inline float fastExp2(float x) {
 	x = std::clamp(x, -126.f, 126.f);
@@ -79,10 +86,13 @@ inline float fastLog2(float x) {
 	                                           + t * (0.1922947482f + t * (-0.0783470272f + t * 0.0152479581f))))));
 }
 /// a^b for a > 0
-inline float fastPow(float a, float b) {
+TRIBE_CALLED float fastPow(float a, float b) {
+	if (b == 0.f) {
+		return 1.f; // just what the rest gives: a knob at its centre, or MORPH at the 808's end
+	}
 	return fastExp2(b * fastLog2(a));
 }
-inline float fastExp(float x) {
+TRIBE_CALLED float fastExp(float x) {
 	return fastExp2(x * 1.44269504f);
 }
 /// sin(x) for x from 0 to pi/2
@@ -111,11 +121,11 @@ inline float amount(float knob, float top) {
 	return (v <= 64.f) ? v / 64.f : 1.f + (v - 64.f) / 63.f * (top - 1.f);
 }
 /// A time or frequency knob: range^-1 at 0, 1 at 64, range at 127
-inline float around(float knob, float range) {
+TRIBE_CALLED float around(float knob, float range) {
 	return fastPow(range, centred(knob));
 }
 /// Morph a time or frequency (in log) and a level (in line)
-inline float geo(float a, float b, float m) {
+TRIBE_CALLED float geo(float a, float b, float m) {
 	return a * fastPow(b / a, m);
 }
 inline float mix(float a, float b, float m) {
@@ -172,11 +182,6 @@ inline WaveShape waveShape(float shape, float square) {
 	const float keep = 1.f - shape;
 	return {1.f + 15.f * square * square, kSin1 + shape * (1.f - kSin1), kSin3 * keep, kSin5 * keep};
 }
-[[gnu::always_inline]] inline float shapedWave(uint32_t phase, const WaveShape& w) {
-	const float t = std::clamp(triangle(phase) * w.gain, -1.f, 1.f);
-	const float t2 = t * t;
-	return t * (w.c1 + t2 * (w.c3 + t2 * w.c5));
-}
 
 #ifdef TRIBE_VECTOR
 // Four samples at a time (NEON, which the Deluge's Cortex-A9 has): the oscillators and anything else that doesn't feed
@@ -215,14 +220,9 @@ using U4 = uint32x4_t;
 }
 #endif
 
-/// +1 or -1, a square in phase with the oscillator
-[[gnu::always_inline]] inline int32_t squareSign(uint32_t phase) {
-	return static_cast<int32_t>(phase) >> 31; // 0 or -1
-}
-
 using SvfCoefs = Voice::SvfCoefs;
 
-inline SvfCoefs svfCoefs(float hz, float q, float sr) {
+TRIBE_CALLED SvfCoefs svfCoefs(float hz, float q, float sr) {
 	const float g = fastTan(3.14159265f * std::clamp(hz, 10.f, 0.45f * sr) / sr);
 	const float k = 1.f / q;
 	SvfCoefs c;
@@ -752,6 +752,59 @@ void prepareBell(Voice& v, float m, float sr) {
 // Each fills out[] with n samples, envelopes applied, about -1 to 1, and returns the loudest of its envelopes (times
 // their levels) as of the end, for when to end.
 
+#ifndef TRIBE_VECTOR
+/// A run of a shaped wave, one layer of a voice: its phase stepped by incs[g] for each of `per` samples, so a pitch that
+/// moves every four samples and one that stands still are the same loop, its numbers all in registers.
+/// kEnv: times level and its falling envelope; else plain, with `level` of its own square on top (a second harmonic).
+/// kClamp: squared off. kAdd: on top of what is in out[].
+template <bool kEnv, bool kClamp, bool kAdd>
+[[gnu::noinline]] void waveLoop(uint32_t& phase, const uint32_t* incs, int32_t groups, int32_t per, const WaveShape& w,
+                                float level, float* env, float coef, float* __restrict out) {
+	uint32_t ph = phase + 0x40000000u;
+	const WaveShape k = w;
+	float e = kEnv ? *env : 0.f;
+	for (int32_t g = 0; g < groups; g++) {
+		const uint32_t inc = incs[g];
+		for (int32_t i = 0; i < per; i++) {
+			ph += inc;
+			// triangle(), its peak a whole 1 without the clamp's help
+			const uint32_t up = (static_cast<int32_t>(ph) < 0) ? 0u - ph : ph;
+			float t = static_cast<float>(up) * (2.f / 2147483648.f) - 1.f;
+			if (kClamp) {
+				t = std::clamp(t * k.gain, -1.f, 1.f);
+			}
+			const float t2 = t * t;
+			float x = t * (k.c1 + t2 * (k.c3 + t2 * k.c5));
+			if (kEnv) {
+				e *= coef;
+				x = level * e * x;
+			}
+			else {
+				x += level * x * x;
+			}
+			*out = kAdd ? *out + x : x;
+			out++;
+		}
+	}
+	phase = ph - 0x40000000u;
+	if (kEnv) {
+		*env = e;
+	}
+}
+template <bool kEnv, bool kAdd>
+[[gnu::always_inline]] inline void waveRun(uint32_t& phase, const uint32_t* incs, bool moving, int32_t n,
+                                           const WaveShape& w, float level, float* env, float coef, float* out) {
+	const int32_t groups = moving ? n >> 2 : 1;
+	const int32_t per = moving ? 4 : n;
+	if (w.gain != 1.f) {
+		waveLoop<kEnv, true, kAdd>(phase, incs, groups, per, w, level, env, coef, out);
+	}
+	else {
+		waveLoop<kEnv, false, kAdd>(phase, incs, groups, per, w, level, env, coef, out);
+	}
+}
+#endif
+
 float renderKick(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.kick;
@@ -863,10 +916,12 @@ float renderKick(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 		}
 	}
 #else
-	for (int32_t i = 0; i < n; i++) {
+	std::array<uint32_t, kChunk / 4> incs;
+	incs[0] = inc;
+	if (sweeping) {
 		// The pitch envelopes move every four samples (counted from the note's start, as the chunks are)
-		if (sweeping && (i & 3) == 0) {
-			inc =
+		for (int32_t g = 0; g < n >> 2; g++) {
+			incs[g] =
 			    static_cast<uint32_t>(std::min(p.baseInc * (1.f + p.d1 * s.pitchFast + p.d2 * s.pitchSlow), p.maxInc));
 			if (s.toBurst > 0) {
 				s.toBurst -= 4; // The 808's step holds
@@ -876,41 +931,60 @@ float renderKick(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 			}
 			s.pitchSlow *= p.c2;
 		}
-		const uint32_t last = s.phase[0];
-		s.phase[0] += inc;
-		float x = shapedWave(s.phase[0], w);
-		x += p.even * x * x;
-		if (folded) {
-			// A wavefolder: the wave read round a triangle, rounded by a cubic
-			float f = triangle(static_cast<uint32_t>(static_cast<int32_t>(x * p.fold * 1073741824.f)));
+	}
+	uint32_t subPhase = s.phase[0];
+	waveRun<false, false>(s.phase[0], incs.data(), sweeping, n, w, p.even, nullptr, 0.f, out);
+	if (folded) {
+		// A wavefolder: the wave read round a triangle, rounded by a cubic
+		const float fold = p.fold;
+		const float foldMix = p.foldMix;
+		for (int32_t i = 0; i < n; i++) {
+			const float x = out[i];
+			float f = triangle(static_cast<uint32_t>(static_cast<int32_t>(x * fold * 1073741824.f)));
 			f *= 1.5f - 0.5f * f * f;
-			x += p.foldMix * (f - x);
+			out[i] = x + foldMix * (f - x);
 		}
-		if (subbed) {
-			// The sub flips on every wrap of the main oscillator (0 below), every second or every fourth
-			wraps += static_cast<uint32_t>(s.phase[0] < last);
-			const uint32_t bit = (p.subShift == 0) ? (s.phase[0] >> 31) : (wraps >> (p.subShift - 1)) & 1u;
-			s.lp[1] += p.subLp * ((bit ? -1.f : 1.f) - s.lp[1]);
-			x += p.sub * s.lp[1];
+	}
+	if (subbed) {
+		// The sub flips on every wrap of the main oscillator (0 below), every second or every fourth
+		float lp = s.lp[1];
+		for (int32_t i = 0; i < n; i++) {
+			const uint32_t last = subPhase;
+			subPhase += sweeping ? incs[i >> 2] : inc;
+			wraps += static_cast<uint32_t>(subPhase < last);
+			const uint32_t bit = (p.subShift == 0) ? (subPhase >> 31) : (wraps >> (p.subShift - 1)) & 1u;
+			lp += p.subLp * ((bit ? -1.f : 1.f) - lp);
+			out[i] += p.sub * lp;
 		}
-		if (s.hold > 0) {
-			s.hold--;
-		}
-		else {
-			amp *= p.ampCoef;
-		}
-		x *= amp;
-		if (clicking) {
-			float c = p.pulse * s.click;
-			s.click *= p.pulseCoef;
+		s.lp[1] = lp;
+	}
+	const int32_t held = static_cast<int32_t>(std::min(s.hold, static_cast<uint32_t>(n)));
+	s.hold -= static_cast<uint32_t>(held);
+	for (int32_t i = 0; i < held; i++) {
+		out[i] *= amp;
+	}
+	const float ampCoef = p.ampCoef;
+	for (int32_t i = held; i < n; i++) {
+		amp *= ampCoef;
+		out[i] *= amp;
+	}
+	if (clicking) {
+		float click = s.click;
+		float lp = s.lp[0];
+		uint32_t rng = s.rng;
+		for (int32_t i = 0; i < n; i++) {
+			float c = p.pulse * click;
+			click *= p.pulseCoef;
 			if (clickNoisy) {
-				c += p.clickNoise * clickNoiseEnv * noise(s.rng);
+				c += p.clickNoise * clickNoiseEnv * noise(rng);
 				clickNoiseEnv *= p.clickNoiseCoef;
 			}
-			s.lp[0] += p.clickLp * (c - s.lp[0]);
-			x += s.lp[0];
+			lp += p.clickLp * (c - lp);
+			out[i] += lp;
 		}
-		out[i] = x;
+		s.click = click;
+		s.lp[0] = lp;
+		s.rng = rng;
 	}
 #endif
 	s.env[0] = amp;
@@ -944,6 +1018,7 @@ float renderSnare(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	const Voice::Wave w = p.wave;
 	uint32_t inc1 = static_cast<uint32_t>(std::min(p.inc1, p.maxInc));
 	uint32_t inc2 = static_cast<uint32_t>(std::min(p.inc2, p.maxInc));
+#ifdef TRIBE_VECTOR
 	for (int32_t g = 0; g < n; g += 4) {
 		// The heads, four samples at a time, their pitch moving every four
 		if (sweeping) {
@@ -952,7 +1027,6 @@ float renderSnare(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 			inc1 = static_cast<uint32_t>(std::min(p.inc1 * f, p.maxInc));
 			inc2 = static_cast<uint32_t>(std::min(p.inc2 * f, p.maxInc));
 		}
-#ifdef TRIBE_VECTOR
 		F4 body = vmulq_f32(shapedWave4(phases4(s.phase[0], inc1), w), vmulq_n_f32(vld1q_f32(p.c1x4.data()), s.env[0]));
 		s.env[0] *= p.c1x4[3];
 		if (upper) {
@@ -961,17 +1035,6 @@ float renderSnare(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 			s.env[1] *= p.c2x4[3];
 		}
 		vst1q_f32(out + g, vmlaq_n_f32(body, vmulq_f32(body, body), p.even));
-#else
-		for (int32_t k = 0; k < 4; k++) {
-			s.env[0] *= p.c1;
-			float body = s.env[0] * shapedWave(s.phase[0] + (k + 1) * inc1, w);
-			if (upper) {
-				s.env[1] *= p.c2;
-				body += p.a2 * s.env[1] * shapedWave(s.phase[1] + (k + 1) * inc2, w);
-			}
-			out[g + k] = body + p.even * body * body;
-		}
-#endif
 		s.phase[0] += 4 * inc1;
 		if (upper) {
 			s.phase[1] += 4 * inc2;
@@ -1018,6 +1081,105 @@ float renderSnare(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 			}
 		}
 	}
+#else
+	std::array<uint32_t, kChunk / 4> incs1;
+	std::array<uint32_t, kChunk / 4> incs2;
+	incs1[0] = inc1;
+	incs2[0] = inc2;
+	if (sweeping) {
+		for (int32_t g = 0; g < n >> 2; g++) {
+			const float f = 1.f + p.d * s.pitchFast;
+			s.pitchFast *= p.pc;
+			incs1[g] = static_cast<uint32_t>(std::min(p.inc1 * f, p.maxInc));
+			incs2[g] = static_cast<uint32_t>(std::min(p.inc2 * f, p.maxInc));
+		}
+	}
+	// The heads, one over the other
+	waveRun<true, false>(s.phase[0], incs1.data(), sweeping, n, w, 1.f, &s.env[0], p.c1, out);
+	if (upper) {
+		waveRun<true, true>(s.phase[1], incs2.data(), sweeping, n, w, p.a2, &s.env[1], p.c2, out);
+	}
+	const float even = p.even;
+	for (int32_t i = 0; i < n; i++) {
+		const float body = out[i];
+		out[i] = body + even * body * body;
+	}
+	if (!noisy && clicking) {
+		for (int32_t i = 0; i < n; i++) {
+			out[i] += p.pulse * s.click * (0.6f + 0.4f * noise(s.rng));
+			s.click *= p.pulseCoef;
+		}
+	}
+	else if (noisy) {
+		// The snappy at half the rate, high passed and then low passed by two poles (both machines fall away above
+		// 8 kHz). The stick draws from the same noise, four samples of it after each two of the snappy's.
+		std::array<float, kChunk / 2> half;
+		std::array<float, kChunk> stick;
+		uint32_t rng = s.rng;
+		for (int32_t j = 0; j < n >> 1; j++) {
+			half[j] = noise(rng);
+			if (clicking && (j & 1) != 0) {
+				for (int32_t k = 0; k < 4; k++) {
+					stick[2 * j - 2 + k] = noise(rng);
+				}
+			}
+		}
+		s.rng = rng;
+		Voice::Svf f = s.svf[0];
+		const SvfCoefs hp = p.noiseHp;
+		const float resBp = p.resBp;
+		for (int32_t j = 0; j < n >> 1; j++) {
+			const SvfOut o = svf(f, hp, half[j]);
+			half[j] = resonant ? o.hp + resBp * o.bp : o.hp;
+		}
+		s.svf[0] = f;
+		float lp1 = s.lp[0];
+		float lp2 = s.lp[2];
+		const float noiseLp = p.noiseLp;
+		for (int32_t j = 0; j < n >> 1; j++) {
+			lp1 += noiseLp * (half[j] - lp1);
+			lp2 += noiseLp * (lp1 - lp2);
+			half[j] = lp2;
+		}
+		s.lp[0] = lp1;
+		s.lp[2] = lp2;
+		// Its envelope: held (the 909's), then falling, through the VCA's turn-on. The samples between the half rate's
+		// are filled in along the line.
+		const float level = 1.4f * p.noise;
+		const float gate = p.gate;
+		const float gateNorm = p.gateNorm;
+		const float noiseCoef = p.noiseCoef;
+		float env = s.env[2];
+		float last = s.lp[1];
+		int32_t hold = s.toBurst;
+		for (int32_t j = 0; j < n >> 1; j++) {
+			float e[2];
+			for (float& now : e) {
+				if (hold > 0) {
+					hold--;
+					now = level * env;
+				}
+				else {
+					env *= noiseCoef;
+					now = level * (std::max(0.f, env - gate) * gateNorm);
+				}
+			}
+			const float here = half[j];
+			out[2 * j] += e[0] * 0.5f * (last + here);
+			out[2 * j + 1] += e[1] * here;
+			last = here;
+		}
+		s.env[2] = env;
+		s.lp[1] = last;
+		s.toBurst = hold;
+		if (clicking) {
+			for (int32_t i = 0; i < n; i++) {
+				out[i] += p.pulse * s.click * (0.6f + 0.4f * stick[i]);
+				s.click *= p.pulseCoef;
+			}
+		}
+	}
+#endif
 	return std::max({s.env[0], s.env[1] * p.a2, s.env[2] * p.noise, s.click * p.pulse});
 }
 
@@ -1107,36 +1269,79 @@ float renderTom(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	const bool noisy = s.env[1] != 0.f;
 	const bool overtone = s.env[2] != 0.f;
 	const bool shaped = p.shape != 0.f;
-	for (int32_t i = 0; i < n; i++) {
-		float inc = p.baseInc;
-		if (sweeping) {
-			inc *= (1.f + p.d * s.pitchFast) * bendMul;
-			s.pitchFast *= p.pc;
+	// Its pitch, a sample at a time while it moves, once it has settled a single step
+	const bool moving = sweeping && (s.pitchFast != 0.f || bendStep != 0.f);
+	std::array<float, kChunk> incs;
+	const float still = std::min(sweeping ? p.baseInc * bendMul : p.baseInc, p.maxInc);
+	if (moving) {
+		float fast = s.pitchFast;
+		const float d = p.d;
+		const float pc = p.pc;
+		const float base = p.baseInc;
+		const float most = p.maxInc;
+		for (int32_t i = 0; i < n; i++) {
+			incs[i] = std::min(base * ((1.f + d * fast) * bendMul), most);
+			fast *= pc;
 			bendMul += bendStep;
 		}
-		inc = std::min(inc, p.maxInc);
-		s.phase[0] += static_cast<uint32_t>(inc);
-		float x = s.env[0] * (shaped ? head(s.phase[0], p.shape) : sinef(s.phase[0]));
-		s.env[0] *= p.ampCoef;
-		if (overtone) {
-			s.phase[1] += static_cast<uint32_t>(std::min(inc * p.overtoneRatio, p.maxInc));
-			x += p.overtone * s.env[2] * sinef(s.phase[1]);
-			s.env[2] *= p.overtoneCoef;
+		s.pitchFast = fast;
+	}
+	{
+		uint32_t phase = s.phase[0];
+		float env = s.env[0];
+		const float coef = p.ampCoef;
+		const uint32_t step = static_cast<uint32_t>(still);
+		for (int32_t i = 0; i < n; i++) {
+			phase += moving ? static_cast<uint32_t>(incs[i]) : step;
+			out[i] = env * (shaped ? head(phase, p.shape) : sinef(phase));
+			env *= coef;
 		}
-		if (noisy || clicking) {
-			const float nz = noise(s.rng);
+		s.phase[0] = phase;
+		s.env[0] = env;
+	}
+	if (overtone) {
+		uint32_t phase = s.phase[1];
+		float env = s.env[2];
+		const float level = p.overtone;
+		const float ratio = p.overtoneRatio;
+		const float coef = p.overtoneCoef;
+		const float most = p.maxInc;
+		const uint32_t step = static_cast<uint32_t>(std::min(still * ratio, most));
+		for (int32_t i = 0; i < n; i++) {
+			phase += moving ? static_cast<uint32_t>(std::min(incs[i] * ratio, most)) : step;
+			out[i] += level * env * sinef(phase);
+			env *= coef;
+		}
+		s.phase[1] = phase;
+		s.env[2] = env;
+	}
+	if (noisy || clicking) {
+		uint32_t rng = s.rng;
+		float lp0 = s.lp[0];
+		float lp1 = s.lp[1];
+		float env = s.env[1];
+		float click = s.click;
+		const float level = 1.5f * p.noise;
+		for (int32_t i = 0; i < n; i++) {
+			const float nz = noise(rng);
+			float x = out[i];
 			if (noisy) {
-				s.lp[0] += p.noiseLp * (nz - s.lp[0]);
-				x += 1.5f * p.noise * s.env[1] * s.lp[0];
-				s.env[1] *= p.noiseCoef;
+				lp0 += p.noiseLp * (nz - lp0);
+				x += level * env * lp0;
+				env *= p.noiseCoef;
 			}
 			if (clicking) {
-				s.lp[1] += 0.5f * (nz - s.lp[1]);
-				x += p.pulse * s.click * (0.5f + 0.5f * s.lp[1]);
-				s.click *= p.pulseCoef;
+				lp1 += 0.5f * (nz - lp1);
+				x += p.pulse * click * (0.5f + 0.5f * lp1);
+				click *= p.pulseCoef;
 			}
+			out[i] = x;
 		}
-		out[i] = x;
+		s.rng = rng;
+		s.lp[0] = lp0;
+		s.lp[1] = lp1;
+		s.env[1] = env;
+		s.click = click;
 	}
 	s.bendMul = bendMul;
 	return std::max({s.env[0], s.env[1] * p.noise, s.env[2] * p.overtone, s.click * p.pulse});
@@ -1162,6 +1367,7 @@ float renderRim(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	const bool third = s.env[2] != 0.f;
 	const bool noisy = s.env[3] != 0.f;
 	constexpr Voice::Wave kSine{1.f, kSin1, kSin3, kSin5};
+#ifdef TRIBE_VECTOR
 	std::array<uint32_t, 3> inc = p.inc;
 	for (int32_t g = 0; g < n; g += 4) {
 		if (sweeping) {
@@ -1172,7 +1378,6 @@ float renderRim(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 			}
 		}
 		const int32_t modes = third ? 3 : 2;
-#ifdef TRIBE_VECTOR
 		F4 x = vdupq_n_f32(0.f);
 		for (int32_t j = 0; j < modes; j++) {
 			const F4 env = vmulq_n_f32(vld1q_f32(p.coefx4[j].data()), p.amp[j] * s.env[j]);
@@ -1192,51 +1397,165 @@ float renderRim(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 		}
 		// The 808's swing VCA clips the rim hard
 		vst1q_f32(out + g, softClip4(vmulq_n_f32(x, p.clipGain)));
-#else
-		for (int32_t k = 0; k < 4; k++) {
-			float x = 0.f;
-			for (int32_t j = 0; j < modes; j++) {
-				s.env[j] *= p.coef[j];
-				x += p.amp[j] * s.env[j] * shapedWave(s.phase[j] + (k + 1) * inc[j], kSine);
-			}
-			if (noisy && (k & 1) == 0) {
-				s.lp[1] = svf(s.svf[0], p.noiseHp, noise(s.rng)).hp;
-				s.lp[1] = svf(s.svf[0], p.noiseHp, noise(s.rng)).hp;
-			}
-			if (noisy) {
-				x += p.noise * s.env[3] * s.lp[1];
-			}
-			out[g + k] = softClip(x * p.clipGain);
-		}
-		if (noisy) {
-			s.env[3] *= p.noiseCoef4;
-		}
-		for (int32_t j = 0; j < modes; j++) {
-			s.phase[j] += 4 * inc[j];
-		}
-#endif
 		// Then a high pass takes the thump out
 		for (int32_t k = 0; k < 4; k++) {
 			s.lp[0] += p.hp * (out[g + k] - s.lp[0]);
 			out[g + k] = (out[g + k] - s.lp[0]) * p.level;
 		}
 	}
+#else
+	std::array<std::array<uint32_t, kChunk / 4>, 3> incs;
+	for (int32_t j = 0; j < 3; j++) {
+		incs[j][0] = p.inc[j];
+	}
+	if (sweeping) {
+		for (int32_t g = 0; g < n >> 2; g++) {
+			const float f = 1.f + p.d * s.pitchFast;
+			s.pitchFast *= p.pc;
+			for (int32_t j = 0; j < 3; j++) {
+				incs[j][g] = static_cast<uint32_t>(static_cast<float>(p.inc[j]) * f);
+			}
+		}
+	}
+	waveRun<true, false>(s.phase[0], incs[0].data(), sweeping, n, kSine, p.amp[0], &s.env[0], p.coef[0], out);
+	for (int32_t j = 1; j < (third ? 3 : 2); j++) {
+		waveRun<true, true>(s.phase[j], incs[j].data(), sweeping, n, kSine, p.amp[j], &s.env[j], p.coef[j], out);
+	}
+	if (noisy) {
+		Voice::Svf f = s.svf[0];
+		const SvfCoefs hp = p.noiseHp;
+		uint32_t rng = s.rng;
+		float now = s.lp[1];
+		for (int32_t i = 0; i < n; i += 2) {
+			svf(f, hp, noise(rng));
+			now = svf(f, hp, noise(rng)).hp;
+			const float x = p.noise * s.env[3] * now;
+			out[i] += x;
+			out[i + 1] += x;
+			if ((i & 2) != 0) {
+				s.env[3] *= p.noiseCoef4;
+			}
+		}
+		s.svf[0] = f;
+		s.rng = rng;
+		s.lp[1] = now;
+	}
+	// The 808's swing VCA clips the rim hard, then a high pass takes the thump out
+	const float clipGain = p.clipGain;
+	const float hp = p.hp;
+	const float level = p.level;
+	float lp = s.lp[0];
+	for (int32_t i = 0; i < n; i++) {
+		const float x = softClip(out[i] * clipGain);
+		lp += hp * (x - lp);
+		out[i] = (x - lp) * level;
+	}
+	s.lp[0] = lp;
+#endif
 	return std::max({s.env[0] * p.amp[0], s.env[1] * p.amp[1], s.env[2] * p.amp[2], s.env[3] * p.noise});
 }
 
-/// The six squares, summed (ring 0) or ring modulated in pairs (ring 1), -1 to 1
-[[gnu::always_inline]] inline float metalSource(const Voice::State& s, float ring) {
-	const int32_t s0 = squareSign(s.phase[0]);
-	const int32_t s1 = squareSign(s.phase[1]);
-	const int32_t s2 = squareSign(s.phase[2]);
-	const int32_t s3 = squareSign(s.phase[3]);
-	const int32_t s4 = squareSign(s.phase[4]);
-	const int32_t s5 = squareSign(s.phase[5]);
-	const int32_t sum = 6 + 2 * (s0 + s1 + s2 + s3 + s4 + s5);         // -6 to 6
-	const int32_t rings = 3 + 2 * ((s0 ^ s1) + (s2 ^ s3) + (s4 ^ s5)); // -3 to 3
-	return static_cast<float>(sum) * (1.f / 6.f) * (1.f - ring) + static_cast<float>(rings) * (1.f / 3.f) * ring;
+/// The six squares, summed (ring 0) or ring modulated in pairs (ring 1), -1 to 1. A bit of `low` per oscillator, set in
+/// the low half of its cycle.
+struct MetalSum {
+	int8_t sum;   ///< Of the six, -6 to 6
+	int8_t rings; ///< Of the three pairs, each multiplied, -3 to 3
+};
+constexpr std::array<MetalSum, 64> makeMetalSums() {
+	std::array<MetalSum, 64> t{};
+	for (int32_t i = 0; i < 64; i++) {
+		int32_t sum = 6;
+		int32_t rings = -3;
+		for (int32_t j = 0; j < 6; j++) {
+			sum -= 2 * ((i >> j) & 1);
+		}
+		for (int32_t j = 0; j < 6; j += 2) {
+			rings += 2 * (1 - (((i >> j) ^ (i >> (j + 1))) & 1));
+		}
+		t[i].sum = static_cast<int8_t>(sum);
+		t[i].rings = static_cast<int8_t>(rings);
+	}
+	return t;
+}
+constexpr std::array<MetalSum, 64> kMetalSums = makeMetalSums();
+[[gnu::always_inline]] inline float metalOf(uint32_t low, float ring) {
+	const MetalSum m = kMetalSums[low];
+	return static_cast<float>(m.sum) * (1.f / 6.f) * (1.f - ring) + static_cast<float>(m.rings) * (1.f / 3.f) * ring;
 }
 
+/// The bank, sample by sample: as its pitch moves, or where the squares turn over too often to be worth finding
+void metalBank(Voice::State& s, const Voice::MetalP& p, float* __restrict out, int32_t n, bool sweeping) {
+	for (int32_t i = 0; i < n; i++) {
+		float f = 1.f;
+		if (sweeping) {
+			f = 1.f + p.d * s.pitchFast;
+			s.pitchFast *= p.pc;
+		}
+		uint32_t low = 0;
+		for (int32_t j = 5; j >= 0; j--) {
+			s.phase[j] += sweeping ? static_cast<uint32_t>(static_cast<float>(p.inc[j]) * f) : p.inc[j];
+			low = low + low + (s.phase[j] >> 31);
+		}
+		out[i] = metalOf(low, p.ring);
+	}
+}
+
+/// The bank at a steady pitch: each square turns over once in tens of samples, so find where they do (a divide each)
+/// and hold the sum between. The same samples as metalBank(). (The FM-1 divides in hardware, the Deluge doesn't.)
+void metalBankSteady(Voice::State& s, const Voice::MetalP& p, float* __restrict out, int32_t n) {
+	std::array<uint8_t, kChunk> turns{};
+	uint32_t low = 0;
+	for (int32_t j = 0; j < 6; j++) {
+		const uint32_t inc = p.inc[j];
+		const uint32_t bit = 1u << j;
+		uint32_t left = ~s.phase[j] & 0x7FFFFFFFu; // the way to go before it turns over
+		low |= (s.phase[j] >> 31) << j;
+		uint32_t steps = left / inc;
+		for (uint32_t at = steps; at < static_cast<uint32_t>(n);) {
+			turns[at] ^= bit;
+			left = left - steps * inc + (0x80000000u - inc);
+			steps = left / inc;
+			at += steps + 1;
+		}
+		s.phase[j] += static_cast<uint32_t>(n) * inc;
+	}
+	const float ring = p.ring;
+	float metal = metalOf(low, ring);
+	for (int32_t i = 0; i < n; i++) {
+		const uint32_t turned = turns[i];
+		if (turned != 0) {
+			low ^= turned;
+			metal = metalOf(low, ring);
+		}
+		out[i] = metal;
+	}
+}
+
+/// The band pass of svf(), over x in place, its state held in registers, then a gain for each half of the wave
+template <bool kSwing>
+void bandPassed(Voice::Svf& s, const SvfCoefs& c, float* x, int32_t n, float pos, float neg) {
+	Voice::Svf f = s;
+	const SvfCoefs k = c;
+	for (int32_t i = 0; i < n; i++) {
+		float v = svf(f, k, x[i]).bp;
+		if (kSwing) {
+			v *= (v > 0.f) ? pos : neg;
+		}
+		x[i] = v;
+	}
+	s = f;
+}
+/// The high pass, the same way
+void highPassed(Voice::Svf& s, const SvfCoefs& c, float* x, int32_t n) {
+	Voice::Svf f = s;
+	const SvfCoefs k = c;
+	for (int32_t i = 0; i < n; i++) {
+		x[i] = svf(f, k, x[i]).hp;
+	}
+	s = f;
+}
+
+/// The hats and the cymbal, a layer at a time over the whole chunk, so each loop's numbers stay in registers
 float renderMetal(Voice& v, float* __restrict out, int32_t n, bool chunkStart, bool cymbal) {
 	auto& s = v.s_;
 	const auto& p = v.p_.v.metal;
@@ -1258,77 +1577,139 @@ float renderMetal(Voice& v, float* __restrict out, int32_t n, bool chunkStart, b
 	const bool clicking = s.click != 0.f;
 	const bool noisy = s.env[1] != 0.f;
 	const bool low = s.env[2] != 0.f;
-	const bool gritty = p.grit != 0.f;
 	const bool swinging = p.swingNeg != 1.f;
 	const bool gated = p.gate != 0.f;
-	for (int32_t i = 0; i < n; i++) {
-		if (sweeping) {
-			const float f = 1.f + p.d * s.pitchFast;
-			s.pitchFast *= p.pc;
-			for (int32_t j = 0; j < 6; j++) {
-				s.phase[j] += static_cast<uint32_t>(static_cast<float>(p.inc[j]) * f);
+
+	// The six squares
+	bool steady = !sweeping && n >= 16;
+	for (int32_t j = 0; j < 6; j++) {
+		steady = steady && p.inc[j] - 1u < 0x10000000u; // at least eight samples between turns (and never none)
+	}
+	if (steady) {
+		metalBankSteady(s, p, out, n);
+	}
+	else {
+		metalBank(s, p, out, n, sweeping);
+	}
+	if (p.grit != 0.f) {
+		// The 909's samples: 6 bits, held at 32 kHz
+		const float grit = p.grit;
+		const uint32_t inc = p.gritInc;
+		uint32_t phase = s.jitter;
+		float held = s.lp[2];
+		float was = 2.f; // (the metal never is)
+		float rounded = 0.f;
+		for (int32_t i = 0; i < n; i++) {
+			const float metal = out[i];
+			const uint32_t before = phase;
+			phase += inc;
+			if (phase < before) {
+				if (metal != was) {
+					was = metal;
+					rounded = roundFast(metal * 31.f) * (1.f / 31.f);
+				}
+				held = rounded;
 			}
+			out[i] = metal + grit * (held - metal);
 		}
-		else {
-			for (int32_t j = 0; j < 6; j++) {
-				s.phase[j] += p.inc[j];
-			}
-		}
-		float metal = metalSource(s, p.ring);
-		if (gritty) {
-			// The 909's samples: 6 bits, held at 32 kHz
-			const uint32_t before = s.jitter;
-			s.jitter += p.gritInc;
-			if (s.jitter < before) {
-				s.lp[2] = roundFast(metal * 31.f) * (1.f / 31.f);
-			}
-			metal += p.grit * (s.lp[2] - metal);
-		}
-		float nz = 0.f;
-		if (noisy || clicking) {
-			const float w = noise(s.rng);
-			s.lp[0] += p.noiseLp * (w - s.lp[0]);
-			nz = s.lp[0];
+		s.jitter = phase;
+		s.lp[2] = held;
+	}
+
+	// The strike and the noise. The hat's go through its VCA with the metal, the cymbal's ahead of its filters.
+	float env = s.env[0];
+	const float ampCoef = p.ampCoef;
+	const float gate = p.gate;
+	const float gateNorm = p.gateNorm;
+	const float noiseLevel = 2.f * p.noise;
+	if (noisy || clicking) {
+		uint32_t rng = s.rng;
+		float lp = s.lp[0];
+		float noiseEnv = s.env[1];
+		float click = s.click;
+		const float noiseLp = p.noiseLp;
+		const float noiseCoef = p.noiseCoef;
+		for (int32_t i = 0; i < n; i++) {
+			const float w = noise(rng);
+			lp += noiseLp * (w - lp);
+			float x = out[i];
 			if (clicking) {
-				metal += p.pulse * s.click * 4.f * w;
-				s.click *= p.pulseCoef;
+				x += p.pulse * click * 4.f * w;
+				click *= p.pulseCoef;
 			}
+			if (!cymbal) {
+				// The VCA: past its turn-on the level falls away to nothing
+				x *= gated ? std::max(0.f, env - gate) * gateNorm : env;
+				env *= ampCoef;
+				if (noisy) {
+					x += noiseLevel * noiseEnv * lp;
+				}
+			}
+			else if (noisy) {
+				x += noiseLevel * lp;
+			}
+			noiseEnv *= noiseCoef;
+			out[i] = x;
 		}
-		float x;
-		// The VCA: past its turn-on the level falls away to nothing
-		const float amp = gated ? std::max(0.f, s.env[0] - p.gate) * p.gateNorm : s.env[0];
-		if (!cymbal) {
-			const float src = metal * amp + (noisy ? 2.f * p.noise * s.env[1] * nz : 0.f);
-			float v = svf(s.svf[0], p.bp, src).bp;
-			if (swinging) {
-				v *= (v > 0.f) ? p.swingPos : p.swingNeg;
-			}
-			x = svf(s.svf[1], p.hp, v).hp;
-			s.env[0] *= p.ampCoef;
-			s.env[1] *= p.noiseCoef;
+		s.rng = rng;
+		s.lp[0] = lp;
+		s.env[1] = noiseEnv;
+		s.click = click;
+	}
+	else if (!cymbal) {
+		for (int32_t i = 0; i < n; i++) {
+			out[i] *= gated ? std::max(0.f, env - gate) * gateNorm : env;
+			env *= ampCoef;
+		}
+	}
+
+	if (!cymbal) {
+		if (swinging) {
+			bandPassed<true>(s.svf[0], p.bp, out, n, p.swingPos, p.swingNeg);
 		}
 		else {
-			const float src = metal + (noisy ? 2.f * p.noise * nz : 0.f);
-			float hi = amp * svf(s.svf[1], p.hp, src).hp;
+			bandPassed<false>(s.svf[0], p.bp, out, n, 1.f, 1.f);
+		}
+		highPassed(s.svf[1], p.hp, out, n);
+	}
+	else {
+		std::array<float, kChunk> band;
+		if (low) {
+			// The low band, then its own high pass (one pole, in the third filter's state)
+			std::copy(out, out + n, band.begin());
+			bandPassed<false>(s.svf[0], p.bp, band.data(), n, 1.f, 1.f);
+			float hp = s.svf[2].ic1;
+			float lowEnv = s.env[2];
+			const float coef = p.lowHp;
+			const float level = p.low;
+			const float lowCoef = p.lowCoef;
+			for (int32_t i = 0; i < n; i++) {
+				const float b = band[i];
+				hp += coef * (b - hp);
+				band[i] = level * lowEnv * (b - hp);
+				lowEnv *= lowCoef;
+			}
+			s.svf[2].ic1 = hp;
+			s.env[2] = lowEnv;
+		}
+		highPassed(s.svf[1], p.hp, out, n);
+		float dc = s.lp[1];
+		const float high = p.high;
+		for (int32_t i = 0; i < n; i++) {
+			float hi = (gated ? std::max(0.f, env - gate) * gateNorm : env) * out[i];
+			env *= ampCoef;
 			if (swinging) {
 				// The swing VCA, then a DC blocker for what its lopsided gain leaves behind
 				hi *= (hi > 0.f) ? p.swingPos : p.swingNeg;
-				s.lp[1] += 0.01f * (hi - s.lp[1]);
-				hi -= s.lp[1];
+				dc += 0.01f * (hi - dc);
+				hi -= dc;
 			}
-			x = p.high * hi;
-			if (low) {
-				// The low band, then its own high pass (one pole, in the third filter's state)
-				const float b = svf(s.svf[0], p.bp, src).bp;
-				s.svf[2].ic1 += p.lowHp * (b - s.svf[2].ic1);
-				x += p.low * s.env[2] * (b - s.svf[2].ic1);
-				s.env[2] *= p.lowCoef;
-			}
-			s.env[0] *= p.ampCoef;
-			s.env[1] *= p.noiseCoef;
+			const float x = high * hi;
+			out[i] = low ? x + band[i] : x;
 		}
-		out[i] = x;
+		s.lp[1] = dc;
 	}
+	s.env[0] = env;
 	// The high band (with the noise in it) at its level, the low band at its
 	return std::max({s.env[0] * (cymbal ? p.high : 1.f), s.env[1] * p.noise, s.env[2] * p.low, s.click * p.pulse});
 }
@@ -1348,32 +1729,69 @@ float renderBell(Voice& v, float* __restrict out, int32_t n, bool chunkStart) {
 	const bool clicking = s.click != 0.f;
 	const bool shaped = p.shape != 0.f;
 	const bool ringing = p.ring != 0.f;
-	for (int32_t i = 0; i < n; i++) {
-		float f = 1.f;
-		if (sweeping) {
-			f += p.d * s.pitchFast;
-			s.pitchFast *= p.pc;
+	std::array<float, kChunk> other;
+	const float fast0 = s.pitchFast;
+	for (int32_t j = 0; j < 2; j++) {
+		float* const to = (j == 0) ? out : other.data();
+		uint32_t phase = s.phase[j];
+		const uint32_t inc = p.inc[j];
+		const float dt = p.blep[j];
+		const float invDt = p.invInc[j];
+		// Further than a step (and the rounding to float) from either edge a square needs no smoothing
+		const uint32_t near = std::max<uint32_t>(inc, 4296u) + 512u;
+		const float shape = p.shape;
+		float fast = fast0;
+		for (int32_t i = 0; i < n; i++) {
+			if (sweeping) {
+				const float f = 1.f + p.d * fast;
+				fast *= p.pc;
+				phase += static_cast<uint32_t>(static_cast<float>(inc) * f);
+			}
+			else {
+				phase += inc;
+			}
+			float a = (phase < 0x80000000u) ? 1.f : -1.f;
+			if (((phase + near) & 0x7FFFFFFFu) < 2u * near) {
+				a = blepSquare(phase, dt, invDt);
+			}
+			if (shaped) {
+				a += shape * (triangle(phase) - a);
+			}
+			to[i] = a;
 		}
-		s.phase[0] += static_cast<uint32_t>(static_cast<float>(p.inc[0]) * f);
-		s.phase[1] += static_cast<uint32_t>(static_cast<float>(p.inc[1]) * f);
-		float a = blepSquare(s.phase[0], p.blep[0], p.invInc[0]);
-		float b = blepSquare(s.phase[1], p.blep[1], p.invInc[1]);
-		if (shaped) {
-			a += p.shape * (triangle(s.phase[0]) - a);
-			b += p.shape * (triangle(s.phase[1]) - b);
+		s.phase[j] = phase;
+		s.pitchFast = fast;
+	}
+	{
+		const float ring = p.ring;
+		const float fastLevel = p.fast;
+		const float slowLevel = 1.f - p.fast;
+		const float slowCoef = p.slowCoef;
+		const float fastCoef = p.fastCoef;
+		float slowEnv = s.env[0];
+		float fastEnv = s.env[1];
+		for (int32_t i = 0; i < n; i++) {
+			const float a = out[i];
+			const float b = other[i];
+			float x = 0.5f * (a + b);
+			if (ringing) {
+				x += ring * (a * b - x);
+			}
+			if (clicking) {
+				x += p.pulse * s.click * 3.f * noise(s.rng);
+				s.click *= p.pulseCoef;
+			}
+			out[i] = x;
 		}
-		float x = 0.5f * (a + b);
-		if (ringing) {
-			x += p.ring * (a * b - x);
+		bandPassed<false>(s.svf[0], p.bp, out, n, 1.f, 1.f);
+		for (int32_t i = 0; i < n; i++) {
+			const float env = fastLevel * fastEnv + slowLevel * slowEnv;
+			slowEnv *= slowCoef;
+			fastEnv *= fastCoef;
+			out[i] = env * out[i];
 		}
-		if (clicking) {
-			x += p.pulse * s.click * 3.f * noise(s.rng);
-			s.click *= p.pulseCoef;
-		}
-		const float env = p.fast * s.env[1] + (1.f - p.fast) * s.env[0];
-		s.env[0] *= p.slowCoef;
-		s.env[1] *= p.fastCoef;
-		out[i] = env * svf(s.svf[0], p.bp, x).bp;
+		s.env[0] = slowEnv;
+		s.env[1] = fastEnv;
 	}
 	return std::max(p.fast * s.env[1] + (1.f - p.fast) * s.env[0], s.click * p.pulse);
 }
@@ -1427,17 +1845,30 @@ void output(const float* __restrict in, int32_t* __restrict out, int32_t n, OutS
 }
 #else
 void output(const float* __restrict in, int32_t* __restrict out, int32_t n, OutStage& o) {
+	const float trim = o.trim;
+#ifndef TRIBE_HARNESS_PEAK
+	if (!o.punching && !o.driven) {
+		for (int32_t i = 0; i < n; i++) {
+			out[i] = static_cast<int32_t>(std::clamp(in[i] * trim, -1.f, 1.f) * kFullScale);
+		}
+		return;
+	}
+#endif
+	const float gain = o.gain;
+	float drive = 1.f;
+	float whole = 1.f;
 	for (int32_t i = 0; i < n; i++) {
-		float x = in[i] * o.trim;
+		float x = in[i] * trim;
 		if (o.punching) {
-			const float drive = 1.f + 2.f * o.punchEnv;
-			x = softClip(x * drive) / softClip(drive);
-			if ((i & 3) == 3) {
+			if ((i & 3) == 0) {
+				drive = 1.f + 2.f * o.punchEnv;
+				whole = softClip(drive);
 				o.punchEnv *= o.punchCoef4;
 			}
+			x = softClip(x * drive) / whole;
 		}
 		if (o.driven) {
-			x = softClip(x * o.gain);
+			x = softClip(x * gain);
 		}
 #ifdef TRIBE_HARNESS_PEAK
 		harnessPeak = std::max(harnessPeak, std::abs(x));
@@ -1714,14 +2145,18 @@ void Voice::renderGroups(Kind kind, const Settings& settings, uint32_t phaseIncr
 
 		if (p_.crushing) {
 			// Held for a number of samples, and its bits cut
+			uint32_t phase = s_.crushPhase;
+			float held = s_.crushHeld;
 			for (int32_t i = 0; i < n; i++) {
-				const uint32_t before = s_.crushPhase;
-				s_.crushPhase += p_.crushInc;
-				if (s_.crushPhase < before) {
-					s_.crushHeld = roundFast(buf[i] * p_.crushInvStep) * p_.crushStep;
+				const uint32_t before = phase;
+				phase += p_.crushInc;
+				if (phase < before) {
+					held = roundFast(buf[i] * p_.crushInvStep) * p_.crushStep;
 				}
-				buf[i] = s_.crushHeld;
+				buf[i] = held;
 			}
+			s_.crushPhase = phase;
+			s_.crushHeld = held;
 		}
 		if (ending_) {
 			for (int32_t i = 0; i < n; i++) {
