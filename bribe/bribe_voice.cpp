@@ -412,6 +412,7 @@ template <bool kTribe, int kSlotsN, int kOscsN> struct Snd {
 	uint32_t held[4];
 	uint8_t lastVelocity;
 	bool loaded;
+	bool leaving; ///< A kit row the Deluge took back: its notes ring out, then it's unloaded
 	uint8_t loadedGeneration;
 	Voice voices[kSlots];
 	OscT oscs[kOscs];
@@ -966,6 +967,16 @@ void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
 		}
 		letGo(v);
 	}
+}
+/// Every note let go, as their note offs would (a kit row going back to the Deluge: its tails stay ours)
+void letRing() {
+	for (Voice& v : voices)
+		if (v.used && v.started)
+			letGo(v);
+		else
+			v.used = false;
+	for (uint32_t& h : held)
+		h = 0;
 }
 void silence() {
 	for (Voice& v : voices)
@@ -1923,13 +1934,21 @@ static void kCopy(uint8_t* to, uint32_t at, uint32_t n) {
 	while (n--)
 		*to++ = kring[at++ & (kRing - 1)];
 }
-/// ROW: the row (127 every one), then its settings as SETUP; nothing more, it has no row there any more
+/// ROW: the row (127 every one), then its settings as SETUP; nothing more, it has no row there any more. One row going
+/// back (a knob moved past what we can play) keeps its tails until they end, so the change is never a gap; all of them
+/// go at once (the kit going)
 static void rowSetup(const uint8_t* b, int32_t length) {
 	if (length < 1)
 		return;
 	for (int k = 0; k < kRows; k++) {
 		if (b[0] != 127 && b[0] != k)
 			continue;
+		if (length == 1 && b[0] != 127 && rows[k].loaded) {
+			rows[k].letRing();
+			rows[k].leaving = true;
+			continue;
+		}
+		rows[k].leaving = false;
 		if (length == 1)
 			rows[k].setup(b, 0);
 		else if (rows[k].setup(b + 1, length - 1))
@@ -2025,6 +2044,10 @@ extern "C" void bribe_kit_job(uint32_t n) {
 			const int k = (kitFirst + i) & (kRows - 1);
 			Row& row = rows[k];
 			row.glide(until);
+			if (row.leaving && !row.count()) { // its tails are over
+				row.leaving = false;
+				row.setup(body, 0);
+			}
 			if (!row.loaded || !row.count())
 				continue;
 			for (uint32_t j = 0; j < until; j++)
