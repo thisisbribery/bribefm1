@@ -194,6 +194,43 @@ static void con_uac(void)                              /* USB audio input: strea
 }
 #endif
 
+#if BRIBE_KIT && !defined(TRIBE_BENCH)
+/* The Deluge's kit rows on the second core (audio.c kit_run): their job's time a half, kitclear to begin again */
+extern volatile uint32_t kit_job_most, kit_job_sum, kit_job_halves, kit_half_most, kit_lost, kit_wait_most;
+static void con_kitstat(void)
+{
+    con_kv("kit_halves", (int32_t)kit_job_halves);
+    con_kv("kit_job_mean_us", kit_job_halves ? (int32_t)(kit_job_sum / kit_job_halves / 24u) : 0);
+    con_kv("kit_job_most_us", (int32_t)(kit_job_most / 24u));
+    con_kv("kit_wait_most_us", (int32_t)(kit_wait_most / 24u));
+    con_kv("kit_half_most_us", (int32_t)kit_half_most);
+    con_kv("kit_lost", (int32_t)kit_lost);
+    con_kv("kit_late_notes", (int32_t)bribe_kit_late());
+    con_kv("kit_voices", bribe_kit_voices());
+    {
+        extern uint32_t bribe_kit_worst[5];
+        con_kv("worst_job_us", (int32_t)(bribe_kit_worst[0] / 24u));
+        con_kv("worst_starts", (int32_t)bribe_kit_worst[1]);
+        con_kv("worst_prepares", (int32_t)bribe_kit_worst[2]);
+        con_kv("worst_voices", (int32_t)bribe_kit_worst[3]);
+        con_kv("worst_row_blocks", (int32_t)bribe_kit_worst[4]);
+    }
+    con_kv("audio_late", (int32_t)felucca_dbg.late);
+#if FELUCCA_CPU2
+    con_kv("cpu2_stack", (int32_t)fm1_cpu1_stack_used());
+#endif
+}
+static void con_kitclear(void)
+{
+    kit_job_most = kit_job_sum = kit_job_halves = kit_half_most = kit_wait_most = 0;
+    {
+        extern uint32_t bribe_kit_worst[5];
+        bribe_kit_worst[0] = bribe_kit_worst[1] = bribe_kit_worst[2] = bribe_kit_worst[3] = bribe_kit_worst[4] = 0;
+    }
+    con_puts("ok\r\n");
+}
+#endif
+
 static void con_status(void)
 {
     const engine_t *e = ENGINES[TSEL->eng_req % NENGINES];
@@ -465,6 +502,12 @@ static void con_exec(const char *p)
         con_status();
     else if (con_word(&p, "bench"))
         con_bench();
+#if BRIBE_KIT && !defined(TRIBE_BENCH)
+    else if (con_word(&p, "kitstat"))
+        con_kitstat();
+    else if (con_word(&p, "kitclear"))
+        con_kitclear();
+#endif
 #ifdef TRIBE_BENCH
     else if (con_word(&p, "tribebench"))
         con_tribebench(p);

@@ -19,11 +19,11 @@ fm1_c1_entry:
 	reti = fm1_c1_main
 	rti
 
-	.section .bss.c1stack,"aw",@nobits
+	.section .pool.c1stack,"aw",@nobits	/* (the pool: the same SRAM, and RAM keeps its 4 KB of headroom) */
 	.balign 8
 	.globl _c1_ustack
 _c1_ustack:			/* after rti the core runs on this one: the render's (filled with a mark at start) */
-	.space 4096		/* FM1_C1_STACK_WORDS (fm1_cpu1.h) */
+	.space 6144		/* FM1_C1_STACK_WORDS (fm1_cpu1.h); 6 KB: the Deluge's kit rows (TRIBE metal settings, ~4.3 KB) */
 _c1_ustack_top:
 _c1_sstack:			/* exceptions only (no interrupts on this core) */
 	.space 256

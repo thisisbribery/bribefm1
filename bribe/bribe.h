@@ -7,10 +7,10 @@
 extern "C" {
 #endif
 /* Messages: F0 00 21 7B 01 02 60 <kind> ... F7, as share_link.cpp in the Deluge firmware sends them */
-enum { BRIBE_MSG_TRACKS = 1, BRIBE_MSG_PRESET = 2, BRIBE_MSG_EVENTS = 3, BRIBE_MSG_SYNC = 4, BRIBE_MSG_SETUP = 5 };
+enum { BRIBE_MSG_TRACKS = 1, BRIBE_MSG_PRESET = 2, BRIBE_MSG_EVENTS = 3, BRIBE_MSG_SYNC = 4, BRIBE_MSG_SETUP = 5, BRIBE_MSG_ROW = 6 };
 enum {
     BRIBE_TIME, BRIBE_NOTE_ON, BRIBE_NOTE_OFF, BRIBE_ALL_OFF, BRIBE_PATCHED, BRIBE_UNPATCHED, BRIBE_CABLE,
-    BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_SETUP = 15
+    BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_CHOKE, BRIBE_SETUP = 15
 };
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
@@ -20,6 +20,10 @@ enum {
 #define BRIBE_PORTAMENTO 30     /* the Deluge's UNPATCHED_PORTAMENTO */
 #define BRIBE_MARGIN 160        /* samples: an event arrives up to a half buffer (128) after the best one */
 #define BRIBE_MARGIN_MOST 700
+#define BRIBE_HALF 128          /* frames: the FM-1's half buffer */
+#ifndef BRIBE_KIT
+#define BRIBE_KIT 0             /* 1: a TRIBE kit's rows too, on the second core (bribe_kit_job) */
+#endif
 
 int bribe_rx(uint8_t b);                   /* every SysEx byte, F0 and F7 included (USB interrupt). Whether it was ours */
 int bribe_room(void);                      /* whether another USB packet's bytes fit */
@@ -34,6 +38,14 @@ uint32_t bribe_late(uint32_t *worst);
 int32_t bribe_margin(void);
 uint32_t bribe_ticks(void);                /* TIMER4, 24 MHz (bribe_fm1.c) */
 uint32_t bribe_spent(int k);
+#if BRIBE_KIT
+extern int32_t bribe_kit_out[2][3][BRIBE_HALF];
+void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: it makes bribe_kit_out[back] */
+void bribe_kit_job(uint32_t n);            /* either core: the kit's half into bribe_kit_out[back] */
+uint32_t bribe_kit_generation(void);       /* the rows' settings that are in, 0 none */
+int bribe_kit_voices(void);
+uint32_t bribe_kit_late(void);
+#endif
 #ifdef __cplusplus
 }
 #endif

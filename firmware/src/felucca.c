@@ -111,6 +111,9 @@
 #if FELUCCA_UAC_STEMS
 #include "../../bribe/bribe.h"   /* Bribe Link: a Deluge synth track's voices (bribe_voice.cpp) */
 #include "../../bribe/bribe_fm1.c"
+#if BRIBE_KIT && !defined(TRIBE_BENCH)
+static volatile uint8_t kit_on, kit_front;                    /* the Deluge's kit rows are here: their channels carry them */
+#endif
 #ifdef TRIBE_BENCH
 int tribe_kits(void);
 const char *tribe_name(int kit);

@@ -103,7 +103,7 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #endif
 #define UAC_MAXP (UA_MAXF * 4u)
 #if FELUCCA_UAC_STEMS
-#ifdef TRIBE_BENCH
+#if defined(TRIBE_BENCH) || BRIBE_KIT
 #define UAC_NCH 7u               /* part 1 .. part 4, then a TRIBE kit: left, right, reverb send */
 #define UAC_SSZ 3u
 #else
@@ -1469,6 +1469,10 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
         for (p = 0; p < 3u; p++)
             for (i = 0; i < n; i++)
                 ua_stem[p + 3u][(w + i) & (UA_N - 1u)] = tribe_on ? (uint32_t)tribe_out[p][bribe_at + i] : 0u;
+#elif BRIBE_KIT && !defined(FELUCCA_LOADER)
+        for (p = 0; p < 3u; p++)                        /* the Deluge's kit rows: left, right, reverb send, as its own */
+            for (i = 0; i < n; i++)                     /* int32 (the top 24 bits go) */
+                ua_stem[p + 3u][(w + i) & (UA_N - 1u)] = kit_on ? (uint32_t)bribe_kit_out[kit_front][p][bribe_at + i] : 0u;
 #endif
     }
     (void)out;
@@ -1517,7 +1521,7 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
-#if FELUCCA_UAC_STEMS && defined(TRIBE_BENCH)
+#if FELUCCA_UAC_STEMS && (defined(TRIBE_BENCH) || BRIBE_KIT)
     {                                                   /* frames of seven 24-bit samples */
         uint8_t *o = (uint8_t *)d;
         uint32_t c;
@@ -1571,7 +1575,7 @@ static uint32_t uac_packet(uint32_t *d)
  * next one as soon as the last has gone (TxPktRdy clear). Not paced on SOF-pending (see usb_poll).
  * The ring is fed only while the host reads: it often selects alt 1 long before its first IN token,
  * and a recorder may stop reading without going back to alt 0 (a packet waiting > 20 ms). */
-#ifdef TRIBE_BENCH
+#if defined(TRIBE_BENCH) || BRIBE_KIT
 static uint8_t uac_quick;                               /* a look between the 2 kHz polls: a 966-byte packet leaves the bus
                                                          * free for a third of the frame only, less than a poll's period */
 #else

@@ -18,7 +18,13 @@ static void bribe_service(void)
     }
     if (ever && fm1_ms - heard_at < 500u && fm1_ms - sent_at >= 100u) {
         uint32_t load = song.cpu_q8 * 100u / 256u;
-        uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(), 0,
+        uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(),
+#if BRIBE_KIT && !defined(TRIBE_BENCH)
+                       (uint8_t)(bribe_kit_generation() & 0x7Fu), /* the kit rows' settings that are in */
+#else
+                       0,
+#endif
+                       
                        BRIBE_SETUP_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(), 0xF7};
         sent_at = fm1_ms;
         ota_wire_send(b, sizeof b);

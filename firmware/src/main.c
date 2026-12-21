@@ -50,7 +50,7 @@ void fm1_timer5_irq(void)
 #if FELUCCA_UAC
         if (usb_due)
             uac_service();
-#ifdef TRIBE_BENCH
+#if defined(TRIBE_BENCH) || BRIBE_KIT
         else {
             uac_quick = 1;
             uac_service();
@@ -66,7 +66,7 @@ void fm1_timer5_irq(void)
     }
     if (owed & 1u)
         usb_poll();
-#ifdef TRIBE_BENCH
+#if defined(TRIBE_BENCH) || BRIBE_KIT
     else {
         uac_quick = 1;
         uac_service();

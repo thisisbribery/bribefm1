@@ -214,6 +214,8 @@ def build_app():
             flags.append(f"-D{flag}={v}")
     if os.environ.get("TRIBE_BENCH") == "1":
         flags.append("-DTRIBE_BENCH=1")
+    kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
+    flags.append(f"-DBRIBE_KIT={int(kit)}")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
     if v in ("0", "1", "2", "3"):
         flags.append(f"-DFELUCCA_USB_LAYOUT={v}")
@@ -249,11 +251,20 @@ def build_app():
     cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
            "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
            "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c")
-    tc_all(("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
+    # with the kit rows: TRIBE's own shims (a superset), and its sources (bench/src_tribe)
+    kflags = ([("-Ibench/shim_tribe" if f == "-Ibench/shim" else f) for f in cxx] + ["-Ibench/src_tribe", "-DBRIBE_KIT=1"]
+              if kit else cxx)
+    tc_all(("pi32v2/bin/clang++", *kflags, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
            ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
             OUT / "bruno106_osc.o"))
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
-    if os.environ.get("TRIBE_BENCH") == "1":
+    if kit:
+        tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
+                  for f in cxx]
+        tribe = [OUT / "tribe.o"]
+        tc("pi32v2/bin/clang++", *tflags, SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp", "-o",
+           tribe[0])
+    elif os.environ.get("TRIBE_BENCH") == "1":
         tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
                   for f in cxx]
         tribe = [OUT / "bench_tribe.o", OUT / "tribe.o"]
