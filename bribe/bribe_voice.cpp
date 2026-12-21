@@ -371,7 +371,7 @@ struct Glide {
 } // namespace
 #include "dsp/drum_synth/tribe.h"
 #if BRIBE_FILT
-#include "dsp/filter/filter_set.h" // the Deluge's row filters, as is (bench/src_filter, tools/sync_deluge_filters.sh)
+#include "bribe_float_filter.h" // the Deluge's row filters (bench/src_filter), their sample loops in float
 #endif
 namespace {
 namespace tribe = deluge::dsp::drum_synth::tribe;
@@ -382,6 +382,9 @@ struct TribeOsc {
 	bool trigger, playing;
 #if BRIBE_FILT
 	deluge::dsp::filter::FilterSet filters; ///< (all zeroes is its reset state)
+	bribe_filter::State floatFilter;        ///< the float loops' memory
+	int32_t filterKey[8];                   ///< the settings filters has: set again only when they change
+	bool filterSet;
 #endif
 };
 constexpr float kRate = 24000000.f / 544.f; ///< Our sample rate
@@ -1040,20 +1043,51 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	BIG static int32_t out[kBlock]; // (off the stack: the second core's is small, and TRIBE's settings take 3 KB of it)
 	o.v.render((tribe::Kind)P.kind, set, inc, asDeluge ? 44100.f : kRate, out, n);
 #if BRIBE_FILT
+	BIG static float filtered[kBlock], scratch[kBlock], dry[kBlock];
+	const bool useFloat = bribe_filter_test[0] >= 0 && bribe_filter_test[8];
 	if (bribe_filter_test[0] >= 0) { // console kitfilt: every row through these filters, for timing (not the sound yet)
 		using namespace deluge::dsp::filter;
-		q31_t amplitude = ONE_Q31 >> 4;
-		o.filters.setConfig(bribe_filter_test[1], bribe_filter_test[2], (FilterMode)bribe_filter_test[0],
-		                    bribe_filter_test[7], bribe_filter_test[4], bribe_filter_test[5],
-		                    bribe_filter_test[3] ? FilterMode::HPLADDER : FilterMode::OFF, 0, ONE_Q31 >> 1,
-		                    (FilterRoute)bribe_filter_test[6], false, &amplitude);
-		o.filters.renderLong(out, out + n, n);
+		bool same = o.filterSet && !bribe_filter_test[9]; // ([9]: set them up every block, as a moving knob does)
+		for (int k = 0; k < 8 && same; k++)
+			same = o.filterKey[k] == bribe_filter_test[k];
+		if (!same) {
+			q31_t amplitude = ONE_Q31 >> 4;
+			o.filters.setConfig(bribe_filter_test[1], bribe_filter_test[2], (FilterMode)bribe_filter_test[0],
+			                    bribe_filter_test[7], bribe_filter_test[4], bribe_filter_test[5],
+			                    bribe_filter_test[3] ? FilterMode::HPLADDER : FilterMode::OFF, 0, ONE_Q31 >> 1,
+			                    (FilterRoute)bribe_filter_test[6], false, &amplitude);
+			for (int k = 0; k < 8; k++)
+				o.filterKey[k] = bribe_filter_test[k];
+			o.filterSet = true;
+		}
+		if (useFloat && bribe_filter::coldLadderFits(o.filters)) { // the lean ladder, with the level ramp in it
+			ended = o.v.finished();
+			bribe_filter::leanLadder(o.filters, o.floatFilter, out, oscOut, n, (float)v.oscLevel, (float)oscStep,
+			                         1.f / 536870912.f);
+			return true;
+		}
+		if (useFloat) {
+			for (int32_t i = 0; i < n; i++)
+				filtered[i] = (float)out[i];
+			bribe_filter::render(o.filters, o.floatFilter, filtered, n, scratch, dry);
+		}
+		else
+			o.filters.renderLong(out, out + n, n);
 	}
 #endif
 	ended = o.v.finished();
 	float amp = (float)v.oscLevel;
 	const float step = (float)oscStep;
 	constexpr float kQ = 1.f / 536870912.f;
+#if BRIBE_FILT
+	if (useFloat) {
+		for (int32_t i = 0; i < n; i++) {
+			amp += step;
+			oscOut[i] = filtered[i] * amp * kQ;
+		}
+		return true;
+	}
+#endif
 	for (int32_t i = 0; i < n; i++) {
 		amp += step;
 		oscOut[i] = (float)out[i] * amp * kQ;
@@ -2009,7 +2043,85 @@ extern "C" void bribe_kit_start(uint32_t back) {
 }
 /// n frames of the kit into bribe_kit_out (either core)
 #if BRIBE_FILT
-extern "C" { volatile int32_t bribe_filter_test[8] = {-1, 0, 0, 0, 0, 0, 0, 0}; }
+extern "C" { volatile int32_t bribe_filter_test[10] = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0}; }
+extern "C" uint32_t bribe_ticks(void);
+/// console lanebench: a bare float 4-pole ladder (feedback, 4 stages) over L voices side by side in one loop, to see
+/// whether the float unit overlaps independent work. Ticks for 64 x 64 samples of each voice, the fastest block x 64
+BIG static float laneX[8][kBlock];
+template <int L> static uint32_t laneBench() {
+	float(*x)[kBlock] = laneX;
+	float s[L][4] = {}, m[L], fb[L];
+	for (int l = 0; l < L; l++) {
+		m[l] = 0.05f + 0.01f * l, fb[l] = 0.3f;
+		for (int i = 0; i < kBlock; i++)
+			x[l][i] = (float)((i * 37 + l * 11) % 64 - 32);
+	}
+	uint32_t best = ~0u;
+	for (int b = 0; b < 64; b++) {
+		const uint32_t t0 = bribe_ticks();
+		for (int i = 0; i < kBlock; i++) {
+#pragma clang loop unroll(full)
+			for (int l = 0; l < L; l++) {
+				float t = x[l][i] - (s[l][0] + s[l][1] + s[l][2] + s[l][3]) * fb[l];
+				for (int k = 0; k < 4; k++) {
+					const float a = (t - s[l][k]) * m[l];
+					const float o = a + s[l][k];
+					s[l][k] = o + a;
+					t = o;
+				}
+				x[l][i] = t;
+			}
+		}
+		const uint32_t d = bribe_ticks() - t0;
+		best = d < best ? d : best;
+	}
+	return best * 64u;
+}
+extern "C" uint32_t bribe_lane_bench(int lanes) {
+	return lanes == 1 ? laneBench<1>() : lanes == 2 ? laneBench<2>() : lanes == 4 ? laneBench<4>() : laneBench<8>();
+}
+/// console filtbench: one voice's filter alone, 64 blocks of a saw, with kitfilt's settings; float or the Deluge's.
+/// Ticks (1/24 us), the fastest of 4 tries
+extern "C" uint32_t bribe_filter_bench(int useFloat) {
+	using namespace deluge::dsp::filter;
+	BIG static FilterSet fs;
+	BIG static bribe_filter::State st;
+	BIG static int32_t q[kBlock];
+	BIG static float f[kBlock], s1[kBlock], s2[kBlock];
+	if (bribe_filter_test[0] < 0)
+		return 0;
+	BIG static uint32_t blockBest[64];
+	for (int b = 0; b < 64; b++)
+		blockBest[b] = ~0u;
+	for (int tries = 0; tries < 6; tries++) { // (each block's fastest try: the audio interrupt lands in some)
+		fs.reset();
+		st = {};
+		for (int b = 0; b < 64; b++) {
+			for (int i = 0; i < kBlock; i++)
+				q[i] = (int32_t)((uint32_t)(b * kBlock + i) * 0x01000000u) >> 4, f[i] = (float)q[i];
+			const uint32_t t0 = bribe_ticks();
+			if (b == 0 || bribe_filter_test[9]) {
+				q31_t amplitude = ONE_Q31 >> 4;
+				fs.setConfig(bribe_filter_test[1], bribe_filter_test[2], (FilterMode)bribe_filter_test[0],
+				             bribe_filter_test[7], bribe_filter_test[4], bribe_filter_test[5],
+				             bribe_filter_test[3] ? FilterMode::HPLADDER : FilterMode::OFF, 0, ONE_Q31 >> 1,
+				             (FilterRoute)bribe_filter_test[6], false, &amplitude);
+			}
+			if (useFloat && bribe_filter::coldLadderFits(fs))
+				bribe_filter::leanLadder(fs, st, q, s1, kBlock, 1.f, 0.f, 1.f);
+			else if (useFloat)
+				bribe_filter::render(fs, st, f, kBlock, s1, s2);
+			else
+				fs.renderLong(q, q + kBlock, kBlock);
+			const uint32_t d = bribe_ticks() - t0;
+			blockBest[b] = d < blockBest[b] ? d : blockBest[b];
+		}
+	}
+	uint32_t best = 0;
+	for (int b = 0; b < 64; b++)
+		best += blockBest[b];
+	return best;
+}
 #endif
 extern "C" void bribe_kit_job(uint32_t n) {
 	BIG static uint8_t body[BRIBE_SETUP_MOST + 4];
