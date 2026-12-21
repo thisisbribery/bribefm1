@@ -2,11 +2,32 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* The few libc routines the compiler may call implicitly (struct copies,
  * zeroing). Freestanding: no other libc. */
+/* Words where the pointers allow (a byte loop costs ~12 ns a byte: the voices' buffer clears and struct copies) */
+typedef unsigned libc_word __attribute__((may_alias));
+
 void *memset(void *d, int c, unsigned n)
 {
     unsigned char *p = d;
+    const unsigned char b = (unsigned char)c;
+    while (n && ((unsigned)p & 3u)) {
+        *p++ = b;
+        n--;
+    }
+    if (n >= 4) {
+        const unsigned w = b * 0x01010101u;
+        libc_word *q = (libc_word *)p;
+        for (; n >= 16; n -= 16, q += 4) {
+            q[0] = w;
+            q[1] = w;
+            q[2] = w;
+            q[3] = w;
+        }
+        for (; n >= 4; n -= 4)
+            *q++ = w;
+        p = (unsigned char *)q;
+    }
     while (n--)
-        *p++ = (unsigned char)c;
+        *p++ = b;
     return d;
 }
 
@@ -14,6 +35,25 @@ void *memcpy(void *d, const void *s, unsigned n)
 {
     unsigned char *p = d;
     const unsigned char *q = s;
+    if (!(((unsigned)p ^ (unsigned)q) & 3u)) {  /* the same alignment: bytes to a word boundary, then words */
+        while (n && ((unsigned)p & 3u)) {
+            *p++ = *q++;
+            n--;
+        }
+        libc_word *pw = (libc_word *)p;
+        const libc_word *qw = (const libc_word *)q;
+        for (; n >= 16; n -= 16, pw += 4, qw += 4) {
+            const unsigned a0 = qw[0], a1 = qw[1], a2 = qw[2], a3 = qw[3];
+            pw[0] = a0;
+            pw[1] = a1;
+            pw[2] = a2;
+            pw[3] = a3;
+        }
+        for (; n >= 4; n -= 4)
+            *pw++ = *qw++;
+        p = (unsigned char *)pw;
+        q = (const unsigned char *)qw;
+    }
     while (n--)
         *p++ = *q++;
     return d;

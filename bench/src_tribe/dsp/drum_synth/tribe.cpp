@@ -1529,7 +1529,21 @@ void Voice::reset() {
 	level_ = 0.f;
 }
 
+#ifdef TRIBE_PROF
+} // namespace deluge::dsp::drum_synth::tribe
+extern "C" uint32_t bribe_ticks(void);
+extern "C" uint32_t tribe_prof_prepare[2]; ///< (FM-1 speed work) ticks in prepare, and how many
+uint32_t tribe_prof_prepare[2];
+namespace deluge::dsp::drum_synth::tribe {
+struct PrepareTimer {
+	uint32_t at = bribe_ticks();
+	~PrepareTimer() { tribe_prof_prepare[0] += bribe_ticks() - at, tribe_prof_prepare[1]++; }
+};
+#endif
 void Voice::prepare(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate) {
+#ifdef TRIBE_PROF
+	const PrepareTimer timer;
+#endif
 	p_.settings = settings;
 	p_.phaseIncrement = phaseIncrement;
 	p_.sampleRate = sampleRate;

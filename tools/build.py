@@ -216,6 +216,8 @@ def build_app():
         flags.append("-DTRIBE_BENCH=1")
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
+    if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
+        flags.append("-DTRIBE_PROF=1")
     if kit and os.environ.get("BRIBE_WIDE") == "1":   # the Deluge stream as 11 channels of 16 bits (usb.c)
         flags.append("-DBRIBE_WIDE=1")
     filt = kit and os.environ.get("BRIBE_FILT") == "1"   # the filter speed test: the Deluge's row filters (console kitfilt)
@@ -255,7 +257,8 @@ def build_app():
     # Bribe Link (bribe/): the Deluge's BRUNO106 voice, C++ for the float unit
     cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
            "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
-           "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c")
+           "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c",
+           *(("-DTRIBE_PROF=1",) if os.environ.get("TRIBE_PROF") == "1" else ()))
     # with the kit rows: TRIBE's own shims (a superset), and its sources (bench/src_tribe)
     kflags = ([("-Ibench/shim_tribe" if f == "-Ibench/shim" else f) for f in cxx]
               + ["-Ibench/src_tribe", "-Ibench/shim_filter", "-Ibench/src_filter", "-DBRIBE_KIT=1"]

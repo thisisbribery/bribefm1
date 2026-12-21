@@ -24,6 +24,24 @@ extern "C" void* memset(void*, int, __SIZE_TYPE__);
 #endif
 #define INLINE __attribute__((always_inline)) inline
 
+#ifdef TRIBE_PROF // (FM-1 speed work) where a running kit's time goes: console tribeprof
+extern "C" uint32_t bribe_ticks(void);
+extern "C" uint32_t tribe_prof_prepare[2];
+extern "C" uint32_t tribe_prof[8][2], tribe_prof_block[2], tribe_prof_sound[2], tribe_prof_mix;
+extern "C" uint32_t tribe_prof_event[3][3]; ///< note on, note off, other: ticks, count, most
+uint32_t tribe_prof_event[3][3];
+extern "C" uint32_t tribe_prof_voice; ///< renderVoice, whole
+uint32_t tribe_prof_voice;
+extern "C" uint32_t tribe_prof_upkeep[2]; ///< the rows' upkeep loop, the zeroing
+uint32_t tribe_prof_upkeep[2];
+extern "C" uint32_t tribe_prof_on[6]; ///< note on parts: start, lfos, patchAll, envs, setPitch, the rest
+uint32_t tribe_prof_on[6];
+extern "C" uint32_t tribe_prof_knob[3]; ///< knob conversion: first pass, warm second pass, count
+uint32_t tribe_prof_knob[3];
+extern "C" uint32_t tribe_prof_loop[3]; ///< the event loops, the row loops, the job's start
+uint32_t tribe_prof_loop[3];
+uint32_t tribe_prof[8][2], tribe_prof_block[2], tribe_prof_sound[2], tribe_prof_mix;
+#endif
 namespace {
 
 constexpr int32_t kMin = -2147483647 - 1, kMax = 2147483647;
@@ -36,6 +54,14 @@ constexpr int kCables = 32;
 // --- The Deluge's fixed point ----------------------------------------------------------------------------------------
 
 INLINE int32_t mul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
+/// A kit row's sound straight into the kit (bribe_kit_job()): what renderVoice()'s out loop, renderSound()'s right copy
+/// and pan and rowMix() do to it, in one pass with the same sums. Set up by the kit job (the row's levels) and
+/// renderSound() (its pan); used says the voice took it
+struct KitSink {
+	int32_t *l, *r, *s;
+	int32_t vol, volStep, sendVol, panL, panR;
+	bool pan, used;
+};
 INLINE int32_t mulR(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b + 0x80000000ll) >> 32); }
 INLINE int32_t addSat(int32_t a, int32_t b) {
 	const int64_t s = (int64_t)a + b;
@@ -211,6 +237,7 @@ struct Patch {
 	bool panCabled, cutoffCabled;
 	uint8_t kind, crush; ///< A kit row's TRIBE voice, and its crush
 	bool punch;
+	int8_t drumGroup[12]; ///< A kit row: the cable group each TRIBE knob's param has, or -1 (control())
 };
 
 uint32_t tickInverse;
@@ -354,6 +381,11 @@ extern "C" uint32_t bribe_ticks(void);
 uint32_t spent[6], laps, mostEvent, mostHalf;
 #define LAP_START uint32_t lapAt = bribe_ticks()
 #define LAP(k) do { const uint32_t t_ = bribe_ticks(); spent[k] += t_ - lapAt; lapAt = t_; } while (0)
+#elif defined(BRIBE_FM1) && defined(TRIBE_PROF) // (the kit's rows only: tribe_lap, console tribeprof)
+extern "C" uint32_t tribe_lap[6];
+uint32_t tribe_lap[6];
+#define LAP_START uint32_t lapAt = kTribe ? bribe_ticks() : 0
+#define LAP(k) do { if constexpr (kTribe) { const uint32_t t_ = bribe_ticks(); tribe_lap[k] += t_ - lapAt; lapAt = t_; } } while (0)
 #else
 #define LAP_START
 #define LAP(k)
@@ -380,6 +412,9 @@ struct TribeOsc {
 	tribe::Voice v;
 	uint32_t increment;
 	bool trigger, playing;
+	bool knobsKnown;     ///< knobWas holds rawWas's knobs
+	int32_t rawWas[12];  ///< The knobs' params with their cables, last block
+	float knobWas[12];   ///< As TRIBE takes them: 0 to 1
 #if BRIBE_FILT
 	deluge::dsp::filter::FilterSet filters; ///< (all zeroes is its reset state)
 	bribe_filter::State floatFilter;        ///< the float loops' memory
@@ -421,6 +456,7 @@ template <bool kTribe, int kSlotsN, int kOscsN> struct Snd {
 	uint32_t held[4];
 	uint8_t lastVelocity;
 	bool loaded;
+	bool plainKnown; ///< A kit row: its one voice's uncabled finals are current (knobTo() keeps them; setup(), reset() not)
 	bool leaving; ///< A kit row the Deluge took back: its notes ring out, then it's unloaded
 	uint8_t loadedGeneration;
 	Voice voices[kSlots];
@@ -489,15 +525,19 @@ static INLINE bool unread(int p) {
 	       || (p >= B_PITCH && p <= HPF_FREQ);
 }
 void patchAll(Voice& v) {
-	for (int p = 0; p < LOCALS; p++)
-		if (!unread(p))
-			v.final[p] = finalOf(p, combine(v, p, nullptr));
+	// A kit row's one voice has its uncabled params from knobTo() already (a hit needs only its cables worked out again)
+	if (!(kTribe && plainKnown))
+		for (int p = 0; p < LOCALS; p++)
+			if (!unread(p))
+				v.final[p] = finalOf(p, combine(v, p, nullptr));
 	rangesFor(v);
 	for (int i = P.ranges; i < P.groups; i++) {
 		const int p = group[i].to & 0xFF;
 		if (!unread(p))
 			v.final[p] = finalOf(p, combine(v, p, &group[i]));
 	}
+	if constexpr (kTribe)
+		plainKnown = true;
 }
 void patch(Voice& v, uint32_t changed) {
 	changed &= P.sourcesUsed;
@@ -512,15 +552,16 @@ void patch(Voice& v, uint32_t changed) {
 	}
 }
 /// A control the BRUNO engine reads straight from its param, with any cables to it
+int32_t controlIn(const Voice& v, int i, int p) { ///< (control(), its cables in group i)
+	int64_t total = value[p];
+	for (int c = group[i].first; c < group[i].end; c++)
+		total += (int64_t)ranged(cable[c], mul(polar(cable[c], v.source[cable[c].from]), cable[c].amount)) << 2;
+	return clamp64(total);
+}
 int32_t control(const Voice& v, int p) {
-	for (int i = P.ranges; i < P.groups; i++) {
-		if ((int)(group[i].to & 0xFF) != p)
-			continue;
-		int64_t total = value[p];
-		for (int c = group[i].first; c < group[i].end; c++)
-			total += (int64_t)ranged(cable[c], mul(polar(cable[c], v.source[cable[c].from]), cable[c].amount)) << 2;
-		return clamp64(total);
-	}
+	for (int i = P.ranges; i < P.groups; i++)
+		if ((int)(group[i].to & 0xFF) == p)
+			return controlIn(v, i, p);
 	return value[p];
 }
 static int32_t toKnob(int32_t raw) {
@@ -786,7 +827,15 @@ bool sustains(int e) { // envelopeHasSustainCurrently()
 }
 int32_t expressionNow(int i) { return shlSat(monoExpression[i] >> 1, 1); }
 
+#if defined(TRIBE_PROF)
+#define ON_LAP(k) if constexpr (kTribe) { const uint32_t t = bribe_ticks(); tribe_prof_on[k] += t - onAt; onAt = t; }
+#else
+#define ON_LAP(k)
+#endif
 void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
+#if defined(TRIBE_PROF)
+	uint32_t onAt = kTribe ? bribe_ticks() : 0;
+#endif
 	v.note = (uint8_t)note;
 	v.noteCode = (int16_t)note;
 	v.order = orderCount++;
@@ -797,6 +846,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		v.lfo[i].phase = lfoStart(wave);
 		v.source[LFO_L1 + i] = lfoRender(v.lfo[i], wave, 0, 0);
 	}
+	ON_LAP(1)
 	v.source[VELOCITY] = (velocity - 64) * 33554432;
 	v.source[RANDOM] = noise();
 	for (int i = 0; i < 3; i++)
@@ -813,9 +863,12 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		v.portaPos = 0xFFFFFFFFu;
 	for (int i = 0; i < 3; i++)
 		v.source[i] = globalSource[i];
+	ON_LAP(0)
 	patchAll(v);
+	ON_LAP(2)
 	for (int e = 0; e < 4; e++)
 		v.source[ENV_0 + e] = v.env[e].on(v.final[ENV_ATTACK + e] > 245632, v.final[ENV_SUSTAIN + e]);
+	ON_LAP(3)
 	for (int u = 0; u < P.unison; u++) {
 #if BRIBE_KIT
 		if constexpr (kTribe) { // a hit always starts from silence: the Deluge's row gives back its drum voice and
@@ -831,6 +884,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		oscs[slot * P.unison + u].trigger = true;
 	}
 	setPitch(v, slot);
+	ON_LAP(4)
 	v.ignoredOff = false;
 	v.smoothing = 0;
 	v.gainWas = 0;
@@ -922,7 +976,13 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 	else {
 		const int s = acquire();
 		Voice& v = voices[s];
-		memset(&v, 0, sizeof v);
+		if (kTribe && plainKnown) { // (its finals kept: see patchAll())
+			const size_t at = (size_t)((char*)v.final - (char*)&v), after = at + sizeof v.final;
+			memset(&v, 0, at);
+			memset((char*)&v + after, 0, sizeof v - after);
+		}
+		else
+			memset(&v, 0, sizeof v);
 		v.used = true;
 		v.spreadPan = (P.spread && P.polyphony == POLY) ? placeInStereo(note) : 0;
 		for (int u = 0; u < P.unison; u++) {
@@ -1016,7 +1076,8 @@ static INLINE bool bend(uint32_t& increment, int32_t by) {
 #if BRIBE_KIT
 /// A kit row's drum voice: a block into oscOut at the voice's level, as the Deluge's drum synth adds it (q30, << 2).
 /// False if it made nothing
-bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool& ended) {
+bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool& ended, uint32_t changed,
+               KitSink* sink, float level, float levelStep) {
 	TribeOsc& o = oscs[slot];
 	uint32_t inc = o.increment;
 	if (value[OSC_A_VOLUME] == kMin || !o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
@@ -1024,8 +1085,27 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	if (!asDeluge)
 		inc = (uint32_t)(((uint64_t)inc * 4293249309u) >> 32); // in tune, and its times the same, at our rate
 	tribe::Settings set;
-	for (int k = 0; k < tribe::NUM_KNOBS; k++) // the controls with their cables (modulatedDrumControls() there)
-		set.knob[k] = (float)std::clamp<int32_t>(toKnob(control(v, kDrumParams[k])), 0, 0x7F00) / (float)0x7F00;
+#ifdef TRIBE_PROF
+	const uint32_t knobAt = bribe_ticks();
+#endif
+	// The controls with their cables (modulatedDrumControls() there): each knob worked out again only when its param or
+	// its cables' sum has moved (the same value gives the same knob). A cabled one's sum moves only with its sources
+	// (changed: as patch() has it, knob moves and cable depths included) or a new note's velocity, note and random
+	const bool fresh = o.trigger || !o.knobsKnown;
+	for (int k = 0; k < tribe::NUM_KNOBS; k++) {
+		const int g = P.drumGroup[k];
+		const int p = kDrumParams[k];
+		const int32_t raw = g < 0 ? value[p] : fresh || (group[g].sources & changed) ? controlIn(v, g, p) : o.rawWas[k];
+		if (!o.knobsKnown || raw != o.rawWas[k]) {
+			o.rawWas[k] = raw;
+			o.knobWas[k] = (float)std::clamp<int32_t>(toKnob(raw), 0, 0x7F00) / (float)0x7F00;
+		}
+		set.knob[k] = o.knobWas[k];
+	}
+	o.knobsKnown = true;
+#ifdef TRIBE_PROF
+	tribe_prof_knob[0] += bribe_ticks() - knobAt, tribe_prof_knob[2]++;
+#endif
 	set.crush = (float)P.crush / 127.f;
 	set.punch = P.punch;
 	if (o.trigger) { // a hit always gets its own settings (the accent moves its attack)
@@ -1041,7 +1121,17 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 			set = o.v.p_.settings;
 	}
 	BIG static int32_t out[kBlock]; // (off the stack: the second core's is small, and TRIBE's settings take 3 KB of it)
+#ifdef TRIBE_PROF
+	const uint32_t profAt = bribe_ticks(), prepWas = tribe_prof_prepare[0];
+#endif
 	o.v.render((tribe::Kind)P.kind, set, inc, asDeluge ? 44100.f : kRate, out, n);
+#ifdef TRIBE_PROF
+	{ // render ticks without prepare, its samples, per kind
+		const uint32_t k = (uint32_t)P.kind & 7;
+		tribe_prof[k][0] += bribe_ticks() - profAt - (tribe_prof_prepare[0] - prepWas);
+		tribe_prof[k][1] += (uint32_t)n;
+	}
+#endif
 #if BRIBE_FILT
 	BIG static float filtered[kBlock], scratch[kBlock], dry[kBlock];
 	const bool useFloat = bribe_filter_test[0] >= 0 && bribe_filter_test[8];
@@ -1088,15 +1178,59 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 		return true;
 	}
 #endif
+	if (sink) { // (the one pass, as the passes below and in renderVoice(), renderSound(), rowMix() do it)
+		sink->used = true;
+		if (sink->pan)
+			sink->sendVol ? sinkBlock<true, true>(*sink, out, n, amp, step, level, levelStep)
+			              : sinkBlock<true, false>(*sink, out, n, amp, step, level, levelStep);
+		else
+			sink->sendVol ? sinkBlock<false, true>(*sink, out, n, amp, step, level, levelStep)
+			              : sinkBlock<false, false>(*sink, out, n, amp, step, level, levelStep);
+		return true;
+	}
 	for (int32_t i = 0; i < n; i++) {
 		amp += step;
 		oscOut[i] = (float)out[i] * amp * kQ;
 	}
 	return true;
 }
+template <bool kPan, bool kSend, bool kFromOsc = false>
+static void sinkBlock(KitSink& k, const int32_t* out, int32_t n, float amp, float step, float level, float levelStep,
+                      const float* oscIn = nullptr) {
+	constexpr float kQ = 1.f / 536870912.f;
+	int32_t vol = k.vol;
+	for (int32_t i = 0; i < n; i++) {
+		float osc;
+		if (kFromOsc) // (renderVoice()'s out loop after a filter: oscOut as it is)
+			osc = oscIn[i];
+		else {
+			amp += step;
+			osc = (float)out[i] * amp * kQ; // drumBlock(): oscOut
+		}
+		level += levelStep;
+		const int32_t x = (int32_t)(osc * level); // renderVoice(): the row's left, and its right a copy
+		int32_t xl = x, xr = x;
+		if (kPan) { // renderSound(): the row's pan
+			xl = (int32_t)((uint32_t)mul(x, k.panL) << 2);
+			xr = (int32_t)((uint32_t)mul(x, k.panR) << 2);
+		}
+		if (kSend) // rowMix()
+			k.s[i] += (int32_t)((uint32_t)mul((int32_t)((uint32_t)xl + (uint32_t)xr), k.sendVol) << 1);
+		vol += k.volStep;
+		if (kPan) {
+			k.l[i] += (int32_t)((uint32_t)mul(xl, vol) << 5);
+			k.r[i] += (int32_t)((uint32_t)mul(xr, vol) << 5);
+		}
+		else {
+			const int32_t y = (int32_t)((uint32_t)mul(x, vol) << 5);
+			k.l[i] += y;
+			k.r[i] += y;
+		}
+	}
+}
 #endif
 /// Adds n frames of a voice. False once it's over
-bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bool stereo) {
+bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bool stereo, KitSink* sink = nullptr) {
 	if (asDeluge && !v.created) {
 		v.created = true;
 		return true;
@@ -1155,7 +1289,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 
 	const bool startAtLevel = !v.started && v.final[ENV_ATTACK] > 245632;
 	const int32_t level = shlSat(mul(v.final[VOLUME], (v.source[ENV_0] >> 1) + 1073741824), 2);
-	const bool lpf = P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin);
+	const bool lpf = lpfOn();
 	if (lpf) {
 		if (!v.filtersWere) { // as FilterSet and Filter::reset() start it: from a note's beginning at once, else faded in
 			const bool fade = v.filter.wasOff;
@@ -1183,9 +1317,28 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	LAP(1); // levels, filter settings
 	bool first = true; ///< Nothing in oscOut yet
 	bool ended = false; ///< Its drum voice has died away
+	KitSink* tail = nullptr; ///< A kit row's voice into the kit from oscOut (KitSink), after its filters
 #if BRIBE_KIT
 	if constexpr (kTribe) {
-		first = !drumBlock(v, slot, pitch, oscStep, n, ended);
+#ifdef TRIBE_PROF
+		const uint32_t blockAt = bribe_ticks();
+#endif
+		constexpr float kUnit = 1.f / 2147483648.f;
+		tail = sink && !wide && !stereo ? sink : nullptr;         // (renderVoice's out loop on into the kit)
+		KitSink* const direct = tail && !lpf ? tail : nullptr; // (drumBlock's last pass too, when no row filter)
+		first = !drumBlock(v, slot, pitch, oscStep, n, ended, changed, direct, (float)v.level * kUnit, (float)step * kUnit);
+		if (direct && (direct->used || first)) { // (first: nothing from it this block, nothing to add)
+#ifdef TRIBE_PROF
+			tribe_prof_block[0] += bribe_ticks() - blockAt, tribe_prof_block[1] += (uint32_t)n;
+#endif
+			direct->used = true;
+			v.oscLevel = oscLevel;
+			v.level = level;
+			return !over && !ended;
+		}
+#ifdef TRIBE_PROF
+		tribe_prof_block[0] += bribe_ticks() - blockAt, tribe_prof_block[1] += (uint32_t)n;
+#endif
 	}
 	else
 #endif
@@ -1252,6 +1405,20 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	constexpr float kUnit = 1.f / 2147483648.f;
 	float amp = (float)v.level * kUnit;
 	const float ampStep = (float)step * kUnit;
+#if BRIBE_KIT
+	if (tail) { // (wide and pan are off: tail asks for neither)
+		tail->used = true;
+		if (tail->pan)
+			tail->sendVol ? sinkBlock<true, true, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut)
+			              : sinkBlock<true, false, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut);
+		else
+			tail->sendVol ? sinkBlock<false, true, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut)
+			              : sinkBlock<false, false, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut);
+		v.level = level;
+		LAP(5);
+		return !over && !ended;
+	}
+#endif
 	if (!wide && !pan) {
 		for (int32_t i = 0; i < n; i++) {
 			amp += ampStep;
@@ -1277,8 +1444,14 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	return !over && !ended;
 }
 
+bool lpfOn() const { return P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin); }
+/// A kit row whose voice will go straight into the kit (KitSink: renderVoice()'s tail), so it needs no clear buffers
+bool goesDirect() const {
+	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
+	return kTribe && kSlots == 1 && !asDeluge && !voicePan && !(P.unisonSpread && P.unison > 1);
+}
 /// Adds n (up to kBlock) frames of every voice
-void renderSound(int32_t* outL, int32_t* outR, int32_t n) {
+void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullptr) {
 	for (int i = 0; i < 2; i++) {
 		if (!(P.sourcesUsed & (1u << i)))
 			continue;
@@ -1290,6 +1463,15 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n) {
 	}
 	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
 	const bool stereo = voicePan || (P.unisonSpread && P.unison > 1);
+	if (sink) { // (a kit row: its one voice can go straight into the kit, with the pan below)
+		const int32_t pan = value[PAN] >> 1;
+		sink->used = false;
+		sink->pan = !voicePan && pan;
+		if (sink->pan)
+			panTo(pan, sink->panL, sink->panR);
+		if (kSlots != 1)
+			sink = nullptr;
+	}
 	bool any = false;
 	uint32_t after = 0; // (in the order they were played, as the Deluge has them)
 	for (;;) {
@@ -1301,12 +1483,19 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n) {
 			break;
 		after = voices[next].order + 1;
 		any = true;
-		if (!renderVoice(voices[next], next, outL, outR, n, stereo))
+#ifdef TRIBE_PROF
+		const uint32_t voiceAt = kTribe ? bribe_ticks() : 0;
+#endif
+		if (!renderVoice(voices[next], next, outL, outR, n, stereo, sink))
 			voices[next].used = false;
+#ifdef TRIBE_PROF
+		if constexpr (kTribe)
+			tribe_prof_voice += bribe_ticks() - voiceAt;
+#endif
 	}
 	globalChanged = 0;
 	expressionChanged = 0;
-	if (!any)
+	if (!any || (sink && sink->used))
 		return;
 	if (!stereo)
 		for (int32_t i = 0; i < n; i++)
@@ -1439,8 +1628,18 @@ bool setup(const uint8_t* b, int32_t length) {
 				group[j].sources |= group[i].sources;
 	}
 	rangeNow[kCables] = kOne;
+#if BRIBE_KIT
+	if constexpr (kTribe)
+		for (int k = 0; k < 12; k++) {
+			q.drumGroup[k] = -1;
+			for (int i = q.ranges; i < q.groups && q.drumGroup[k] < 0; i++)
+				if ((int)(group[i].to & 0xFF) == kDrumParams[k])
+					q.drumGroup[k] = (int8_t)i;
+		}
+#endif
 	P = q;
 	commonStale = true;
+	plainKnown = false;
 	loaded = true;
 	loadedGeneration = b[0];
 	for (Voice& v : voices) {
@@ -1580,6 +1779,7 @@ void glide(uint32_t n) {
 void reset() {
 	silence();
 	loaded = false;
+	plainKnown = false;
 	loadedGeneration = 0;
 	P.unison = 1;
 	for (int32_t& v : value)
@@ -2013,6 +2213,20 @@ static void rowEvent(uint8_t type, const uint8_t* b) {
 			rows[k].run(type & 15, b + 1);
 		}
 }
+/// rowMix()'s levels for a row's one pass (KitSink). False if it's not here yet
+static bool rowSink(int k, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS, KitSink& sink) {
+	const Row& row = rows[k];
+	const int32_t postFX = row.value[LOCALS], postReverb = row.value[LOCALS + 1], send = row.value[LOCALS + 2];
+	if (postFX == kMin || postReverb == kMin)
+		return false;
+	if (postReverbWas[k] == 0)
+		postReverbWas[k] = postReverb;
+	sink.l = outL, sink.r = outR, sink.s = outS;
+	sink.sendVol = (send > 0) ? (int32_t)((uint32_t)mul(postFX, send) << 5) : 0;
+	sink.vol = (int32_t)((uint32_t)mul(postReverb, postFX) << 5);
+	sink.volStep = (int32_t)((uint32_t)mul(postFX, (postReverb - postReverbWas[k]) / n) << 5);
+	return true;
+}
 /// A row's sound into the kit: Sound::render()'s processReverbSendAndVolume() there, as it is
 static void rowMix(int k, const int32_t* l, const int32_t* r, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS) {
 	const Row& row = rows[k];
@@ -2140,6 +2354,10 @@ extern "C" void bribe_kit_job(uint32_t n) {
 #endif
 	kitFirst = (kitFirst + 1) & (kRows - 1);
 	uint32_t done = 0;
+#ifdef TRIBE_PROF
+	uint32_t loopAt = bribe_ticks();
+	tribe_prof_loop[2] += loopAt - jobAt;
+#endif
 	while (done < n) {
 		uint32_t until = std::min<uint32_t>(n - done, kBlock);
 		while (kFrom != to) {
@@ -2161,6 +2379,9 @@ extern "C" void bribe_kit_job(uint32_t n) {
 			}
 			if (note && wait < -16 && wait > -22050)
 				kitLate++;
+#ifdef TRIBE_PROF
+			const uint32_t eventAt = bribe_ticks();
+#endif
 			if ((type & 15) == BRIBE_SETUP) {
 				kCopy(body, at + 3, length - 3);
 				rowSetup(body, (int32_t)length - 3);
@@ -2169,9 +2390,28 @@ extern "C" void bribe_kit_job(uint32_t n) {
 				kCopy(body, at + 1, length - 1);
 				rowEvent(type, body);
 			}
+#ifdef TRIBE_PROF
+			{
+				const uint32_t d = bribe_ticks() - eventAt;
+				const int kind = (type & 15) == BRIBE_NOTE_ON ? 0 : (type & 15) == BRIBE_NOTE_OFF ? 1 : 2;
+				tribe_prof_event[kind][0] += d, tribe_prof_event[kind][1]++;
+				if (d > tribe_prof_event[kind][2])
+					tribe_prof_event[kind][2] = d;
+			}
+#endif
 			BARRIER();
 			kFrom = at + length;
 		}
+#ifdef TRIBE_PROF
+		const uint32_t rowsAt = bribe_ticks();
+		tribe_prof_loop[0] += rowsAt - loopAt;
+#endif
+		// Every row's upkeep first, in one tight loop (it stays in the code cache), then the rows that play. (Each row's
+		// own: the same as doing both row by row)
+#ifdef TRIBE_PROF
+		const uint32_t upkeepAt = bribe_ticks();
+#endif
+		int playing[kRows], plays = 0;
 		for (int i = 0; i < kRows; i++) {
 			const int k = (kitFirst + i) & (kRows - 1);
 			Row& row = rows[k];
@@ -2180,19 +2420,59 @@ extern "C" void bribe_kit_job(uint32_t n) {
 				row.leaving = false;
 				row.setup(body, 0);
 			}
-			if (!row.loaded || !row.count())
-				continue;
-			for (uint32_t j = 0; j < until; j++)
-				l[j] = r[j] = 0;
+			if (row.loaded && row.count())
+				playing[plays++] = k;
+		}
+#ifdef TRIBE_PROF
+		tribe_prof_upkeep[0] += bribe_ticks() - upkeepAt;
+#endif
+		for (int i = 0; i < plays; i++) {
+			const int k = playing[i];
+			Row& row = rows[k];
+			KitSink sink;
+			bool direct = rowSink(k, (int32_t)until, outL + done, outR + done, outS + done, sink);
+#ifndef BRIBE_FM1
+			direct = direct && !bribe_kit_tap;
+#endif
+#ifdef TRIBE_PROF
+			const uint32_t zeroAt = bribe_ticks();
+#endif
+			if (!direct || !row.goesDirect()) // (a voice going straight into the kit leaves l and r alone)
+				for (uint32_t j = 0; j < until; j++)
+					l[j] = r[j] = 0;
 			kitBlocks++;
-			row.renderSound(l, r, (int32_t)until);
+#ifdef TRIBE_PROF
+			tribe_prof_upkeep[1] += bribe_ticks() - zeroAt;
+#endif
+#ifdef TRIBE_PROF
+			const uint32_t soundAt = bribe_ticks();
+#endif
+			row.renderSound(l, r, (int32_t)until, direct ? &sink : nullptr);
+			if (direct && (sink.used || row.goesDirect())) { // (it went straight into the kit, or made nothing)
+				postReverbWas[k] = row.value[LOCALS + 1];
+#ifdef TRIBE_PROF
+				tribe_prof_sound[0] += bribe_ticks() - soundAt, tribe_prof_sound[1]++;
+#endif
+				continue;
+			}
+#ifdef TRIBE_PROF
+			const uint32_t mixAt = bribe_ticks();
+			tribe_prof_sound[0] += mixAt - soundAt, tribe_prof_sound[1]++;
+#endif
 #ifndef BRIBE_FM1
 			if (bribe_kit_tap) // (harness/fm1voice: the rows' voices before their levels)
 				for (uint32_t j = 0; j < until; j++)
 					bribe_kit_tap[2 * (done + j)] += l[j], bribe_kit_tap[2 * (done + j) + 1] += r[j];
 #endif
 			rowMix(k, l, r, (int32_t)until, outL + done, outR + done, outS + done);
+#ifdef TRIBE_PROF
+			tribe_prof_mix += bribe_ticks() - mixAt;
+#endif
 		}
+#ifdef TRIBE_PROF
+		loopAt = bribe_ticks();
+		tribe_prof_loop[1] += loopAt - rowsAt;
+#endif
 		done += until;
 	}
 #ifdef BRIBE_FM1

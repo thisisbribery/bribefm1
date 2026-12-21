@@ -559,6 +559,72 @@ static void con_exec(const char *p)
         con_kv("widetest", uac_widetest);
     }
 #endif
+#ifdef TRIBE_PROF
+    else if (con_word(&p, "tribeprof")) {   /* where a running kit's time goes: render per kind, prepare, whole block (us, samples) */
+        extern uint32_t tribe_prof[8][2], tribe_prof_prepare[2], tribe_prof_block[2], tribe_prof_sound[2], tribe_prof_mix;
+        static const char* const ku[8] = {"kick_us", "snare_us", "clap_us", "tom_us", "rim_us", "hat_us", "cymbal_us", "bell_us"};
+        static const char* const ks[8] = {"kick_n", "snare_n", "clap_n", "tom_n", "rim_n", "hat_n", "cymbal_n", "bell_n"};
+        for (int k = 0; k < 8; k++) {
+            if (!tribe_prof[k][1])
+                continue;
+            con_kv(ku[k], (int32_t)(tribe_prof[k][0] / 24u));
+            con_kv(ks[k], (int32_t)tribe_prof[k][1]);
+            tribe_prof[k][0] = tribe_prof[k][1] = 0;
+        }
+        {   /* what one timer read costs (the laps carry it) */
+            extern uint32_t bribe_ticks(void);
+            uint32_t t0 = bribe_ticks(), t1;
+            for (int k = 0; k < 100; k++)
+                (void)bribe_ticks();
+            t1 = bribe_ticks();
+            con_kv("ticks_read_ns", (int32_t)((t1 - t0) * 125u / 3u / 101u));
+        }
+        con_kv("prepare_us", (int32_t)(tribe_prof_prepare[0] / 24u));
+        con_kv("prepares", (int32_t)tribe_prof_prepare[1]);
+        con_kv("block_us", (int32_t)(tribe_prof_block[0] / 24u));
+        con_kv("block_samples", (int32_t)tribe_prof_block[1]);
+        con_kv("kit_job_us", (int32_t)(kit_job_sum / 24u));
+        con_kv("kit_halves", (int32_t)kit_job_halves);
+        con_kv("sound_us", (int32_t)(tribe_prof_sound[0] / 24u));
+        con_kv("row_blocks", (int32_t)tribe_prof_sound[1]);
+        con_kv("mix_us", (int32_t)(tribe_prof_mix / 24u));
+        {
+            extern uint32_t tribe_lap[6];
+            static const char* const kl[6] = {"lap_env_us", "lap_levels_us", "lap_osc_us", "lap_osclevel_us", "lap_filter_us", "lap_out_us"};
+            for (int k = 0; k < 6; k++)
+                con_kv(kl[k], (int32_t)(tribe_lap[k] / 24u)), tribe_lap[k] = 0;
+        }
+        {
+            extern uint32_t tribe_prof_event[3][3];
+            static const char* const ke[3][3] = {{"on_us", "ons", "on_most_us"}, {"off_us", "offs", "off_most_us"}, {"other_us", "others", "other_most_us"}};
+            for (int k = 0; k < 3; k++) {
+                con_kv(ke[k][0], (int32_t)(tribe_prof_event[k][0] / 24u));
+                con_kv(ke[k][1], (int32_t)tribe_prof_event[k][1]);
+                con_kv(ke[k][2], (int32_t)(tribe_prof_event[k][2] / 24u));
+                tribe_prof_event[k][0] = tribe_prof_event[k][1] = tribe_prof_event[k][2] = 0;
+            }
+        }
+        {
+            extern uint32_t tribe_prof_loop[3];
+            con_kv("loop_events_us", (int32_t)(tribe_prof_loop[0] / 24u));
+            con_kv("loop_rows_us", (int32_t)(tribe_prof_loop[1] / 24u));
+            con_kv("loop_start_us", (int32_t)(tribe_prof_loop[2] / 24u));
+            tribe_prof_loop[0] = tribe_prof_loop[1] = tribe_prof_loop[2] = 0;
+        }
+        {
+            extern uint32_t tribe_prof_knob[3];
+            con_kv("knob_cold_ns", tribe_prof_knob[2] ? (int32_t)(tribe_prof_knob[0] * 125u / 3u / tribe_prof_knob[2]) : 0);
+            con_kv("knob_warm_ns", tribe_prof_knob[2] ? (int32_t)(tribe_prof_knob[1] * 125u / 3u / tribe_prof_knob[2]) : 0);
+            tribe_prof_knob[0] = tribe_prof_knob[1] = tribe_prof_knob[2] = 0;
+        }
+        { extern uint32_t tribe_prof_on[6]; static const char *const kn[5] = {"on_pre_ns", "on_lfo_ns", "on_patch_ns", "on_env_ns", "on_pitch_ns"};
+          for (int i = 0; i < 5; i++) { con_kv(kn[i], (int32_t)(tribe_prof_on[i] * 125u / 3u)); tribe_prof_on[i] = 0; } }
+        { extern uint32_t tribe_prof_upkeep[2]; con_kv("upkeep_us", (int32_t)(tribe_prof_upkeep[0] / 24u)); con_kv("zero_us", (int32_t)(tribe_prof_upkeep[1] / 24u)); tribe_prof_upkeep[0] = tribe_prof_upkeep[1] = 0; }
+        { extern uint32_t tribe_prof_voice; con_kv("voice_us", (int32_t)(tribe_prof_voice / 24u)); tribe_prof_voice = 0; }
+        tribe_prof_sound[0] = tribe_prof_sound[1] = tribe_prof_mix = 0;
+        tribe_prof_prepare[0] = tribe_prof_prepare[1] = tribe_prof_block[0] = tribe_prof_block[1] = 0;
+    }
+#endif
 #ifdef TRIBE_BENCH
     else if (con_word(&p, "tribebench"))
         con_tribebench(p);
