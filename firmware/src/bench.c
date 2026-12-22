@@ -111,6 +111,8 @@ static void con_tribeclear(void)                         /* the counts from here
     fm1_irq_off();
     tribe_stat_clear();
     tribe_wait_most = tribe_lost = 0;
+    uac.fill_lo = 0xFFFFFFFFu;
+    uac.fill_hi = 0;
     felucca_dbg.max_us = 0;
     fm1_irq_on();
     tb_late = felucca_dbg.late;
@@ -142,6 +144,8 @@ static void con_tribestat(void)
     con_kv("t_late", (int32_t)(felucca_dbg.late - tb_late));
     con_kv("t_shed", (int32_t)(shed_count - tb_shed));
     con_kv("t_under", (int32_t)(uac.underruns + uac.missed - tb_under));
+    con_kv("fill_lo", (int32_t)uac.fill_lo);
+    con_kv("fill_hi", (int32_t)uac.fill_hi);
     con_kv("t_lost", (int32_t)tribe_lost);
 #if FELUCCA_CPU2
     con_kv("t_core1", fm1_c1_on);

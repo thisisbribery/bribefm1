@@ -233,6 +233,12 @@ static void con_kitstat(void)
     con_kv("kit_halves", (int32_t)kit_job_halves);
     con_kv("kit_job_mean_us", kit_job_halves ? (int32_t)(kit_job_sum / kit_job_halves / 24u) : 0);
     con_kv("kit_job_most_us", (int32_t)(kit_job_most / 24u));
+    con_kv("syn_job_mean_us", kit_job_halves ? (int32_t)(syn_job_sum / kit_job_halves / 24u) : 0);
+    con_kv("syn_job_most_us", (int32_t)(syn_job_most / 24u));
+    con_kv("half_most_us", (int32_t)felucca_dbg.max_us);
+    con_kv("slips", (int32_t)(uac.underruns + uac.missed + uac.overruns));
+    con_kv("fill_lo", (int32_t)uac.fill_lo);
+    con_kv("fill_hi", (int32_t)uac.fill_hi);
     con_kv("kit_wait_most_us", (int32_t)(kit_wait_most / 24u));
     con_kv("kit_half_most_us", (int32_t)kit_half_most);
     con_kv("kit_lost", (int32_t)kit_lost);
@@ -253,6 +259,11 @@ static void con_kitstat(void)
 }
 static void con_kitclear(void)
 {
+    syn_job_sum = syn_job_most = 0;
+    uac.fill_lo = 0xFFFFFFFFu;
+    uac.fill_hi = 0;
+    uac.underruns = uac.missed = uac.overruns = 0;
+    felucca_dbg.max_us = 0;
     kit_job_most = kit_job_sum = kit_job_halves = kit_half_most = kit_wait_most = 0;
     {
         extern uint32_t bribe_kit_worst[5];

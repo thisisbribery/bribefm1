@@ -48,7 +48,12 @@ void fm1_timer5_irq(void)
 #endif
     if (++sub == 10u)
         sub = 0;
+#if BRIBE_ONLY                                  /* nothing the render reads changes under it (bribe_voice.cpp's rings have one
+                                                 * writer and one reader): notes and knobs come in while it runs */
+    if (0) {
+#else
     if (felucca_dbg.in_audio) {
+#endif
         felucca_dbg.nested++;
 #if FELUCCA_UAC
         if (usb_due)
@@ -81,6 +86,12 @@ void fm1_timer5_irq(void)
         uart_midi_poll();
 #endif
     owed = 0;
+#if BRIBE_ONLY
+    if (felucca_dbg.in_audio) {
+        felucca_dbg.nested++;
+        t5_nested_ticks += fm1_ticks() - t0;
+    }
+#endif
 }
 extern void isr_timer5(void);
 

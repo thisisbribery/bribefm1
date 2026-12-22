@@ -86,9 +86,18 @@ static struct {
  * 48..119 with no glitch; one render was once seen 29 frames under the floor: a packet (46) must
  * still be in hand then. */
 #define UA_N 512u                /* ring, frames (16-bit L | R << 16); a power of two */
+#if BRIBE_ONLY
+/* The Deluge's voices are made a half ahead (audio.c bribe_halves), so a whole half enters the ring at the start of the
+ * interrupt, whatever the render costs: the fill measured there is what was left at the emptiest, and it only has to
+ * cover the interrupt starting late (24 frames: 540 us) */
+#define UA_PRIME 48u
+#define UA_LO 24u
+#define UA_HI 72u
+#else
 #define UA_PRIME 104u            /* silence ahead of the first rendered frame */
 #define UA_LO 80u                /* a render may start late: keep a packet and more in hand */
 #define UA_HI 128u
+#endif
 #define UAC_RATE 44100u
 #if FELUCCA_UAC_48K
 /* 48 kHz: the same times in 48 kHz frames (x 160 / 147); a render of HALF_FRAMES gives 139..140 frames */
@@ -1431,6 +1440,7 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 }
 #endif
 
+#if !BRIBE_ONLY || defined(FELUCCA_LOADER)
 static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   /* audio ISR: one block (Q15) */
 {
     uint32_t w = ua_w, i;
@@ -1498,6 +1508,41 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
     RING_PUBLISH();
     ua_w = w + n;
 }
+
+#endif
+#if BRIBE_ONLY && !defined(FELUCCA_LOADER)
+/* audio ISR: a finished half, HALF_FRAMES of each channel (0: silence), all at once */
+static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch)
+{
+    uint32_t w = ua_w, c, i;
+    if (!uac.feed)
+        return;
+    if (UA_N - (w - ua_r) < HALF_FRAMES) {
+        uac.overruns++;
+        return;
+    }
+    for (c = 0; c < UA_STEMS_KEPT; c++) {
+        uint32_t *d = c ? ua_stem[c - 1u] : ua_ring;
+        const uint32_t *s = (const uint32_t *)ch[c];
+        uint32_t at = w & (UA_N - 1u), n = HALF_FRAMES;
+        while (n) {                                     /* (in two runs where the ring wraps) */
+            uint32_t k = UA_N - at < n ? UA_N - at : n;
+            uint32_t *t = d + at;
+            if (s) {
+                for (i = 0; i < k; i++)
+                    t[i] = s[i];
+                s += k;
+            } else
+                for (i = 0; i < k; i++)
+                    t[i] = 0;
+            at = 0;
+            n -= k;
+        }
+    }
+    RING_PUBLISH();
+    ua_w = w + HALF_FRAMES;
+}
+#endif
 
 /* the next packet into d: 44 / 45 frames (+-1 to hold the ring's fill), from the ring or, until it is
  * primed, silence. An empty ring repeats the last frame. Returns the frame count. */

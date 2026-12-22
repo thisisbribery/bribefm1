@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Bribe Link on the FM-1: what the firmware's own C needs around bribe_voice.cpp (included by felucca.c) */
+#if !BRIBE_ONLY
 static int32_t bribe_out[2][HALF_FRAMES] __attribute__((section(".pool")));  /* the half being sent, left and right */
+#endif
 static uint8_t bribe_on;                                /* a track is here: parts 3 and 4 are its left and right */
 static uint32_t bribe_at;                               /* how far into the half (audio.c) */
 

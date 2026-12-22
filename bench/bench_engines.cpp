@@ -235,7 +235,9 @@ constexpr int kCfg = 12;
 static uint32_t cfg[kCfg], at[2], spent[2], spentMost[2], count[2];
 BIG static int32_t chunk[2][kHalf];
 BIG static float mix[2][3][kHalf];
-extern "C" { BIG int32_t tribe_out[3][kHalf]; BIG int32_t eng_out0[2][kHalf]; }
+extern "C" { BIG int32_t tribe_out[2][3][kHalf]; BIG int32_t eng_out0[2][2][kHalf]; }
+static uint32_t outBack;
+extern "C" void eng_buffers(uint32_t back) { outBack = back; }
 static const uint8_t kBusy[16] = {0x85, 0x00, 0x09, 0x10, 0x47, 0x00, 0x09, 0x20, 0x05, 0x01, 0x09, 0x10, 0x47, 0x00, 0x09, 0x24};
 static const uint8_t kChord[8] = {0, 3, 7, 10, 12, 15, 19, 22};
 extern "C" void eng_start(const uint32_t* c) {
@@ -322,7 +324,7 @@ extern "C" void eng_job(uint32_t core) {
 		add(core, x, 0.f, 0.5f, 0.f);
 	}
 	for (int c = 0; c < (core ? 3 : 2); c++) {
-		int32_t* o = core ? tribe_out[c] : eng_out0[c];
+		int32_t* o = core ? tribe_out[outBack][c] : eng_out0[outBack][c];
 		for (int i = 0; i < kHalf; i++) {
 			const float lim = 2147483392.f, v = mix[core][c][i];
 			o[i] = (int32_t)(v > lim ? lim : v < -lim ? -lim : v);

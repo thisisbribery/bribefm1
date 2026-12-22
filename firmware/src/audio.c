@@ -28,7 +28,8 @@ static uint32_t audio_cpu_rem;                         /* keep the fractional II
 static void audio_block(int32_t *out, uint32_t n)       /* the USB stream; our own output stays silent */
 {
     mi_r = mi_w;                                        /* (MIDI notes in: nobody plays them, and a full ring stops EP1) */
-    uac_tap(out, n);
+    (void)out;
+    (void)n;                                            /* (the stream had the whole half at its start: bribe_halves) */
 }
 #else
 static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15 -> 24 bit */
@@ -112,7 +113,7 @@ static void shed_voice(void)
 
 #endif
 
-#if FELUCCA_UAC_STEMS
+#if FELUCCA_UAC_STEMS && !BRIBE_ONLY
 static uint8_t bribe_turn;
 /* Bribe Link: the next half of the Deluge's track (bribe/bribe_voice.cpp), while its audio is being read */
 static __attribute__((noinline)) void bribe_half(uint8_t feed)
@@ -129,10 +130,14 @@ static __attribute__((noinline)) void bribe_half(uint8_t feed)
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
 /* Bribe Link: the Deluge's kit rows (bribe_kit_job), on the second core while this one plays its track. Not while the
  * host isn't reading: bribe_half() may clear everything then */
-static uint8_t kit_other, kit_job, kit_back, kit_made;
+static uint8_t kit_other, kit_job, kit_back;
+#if !BRIBE_ONLY
+static uint8_t kit_made;
+#endif
 volatile uint32_t kit_lost, kit_wait_most;
 /* console kitstat: the job's own time (ticks of 1/24 us), its sum and halves for the mean, the worst; kitclear */
 volatile uint32_t kit_job_most, kit_job_sum, kit_job_halves, kit_half_most;
+volatile uint32_t syn_job_sum, syn_job_most;            /* the same for the synth tracks, on this core */
 static void kit_run(uint32_t n)
 {
     const uint32_t t = fm1_ticks();
@@ -142,6 +147,49 @@ static void kit_run(uint32_t n)
     kit_job_halves++;
     kit_job_most = d > kit_job_most ? d : kit_job_most;
 }
+#if BRIBE_ONLY
+/* Every voice runs a half ahead: what both cores made last half goes into the USB stream now, at a steady moment however
+ * long this half's render is (usb.c UA_LO), and this half's work has the whole half on both cores. */
+static __attribute__((noinline)) void bribe_halves(void)
+{
+    const int32_t *ch[7];
+    uint32_t c, t;
+#if FELUCCA_CPU2
+    if (kit_other) {                                /* last half's job: done by now */
+        t = fm1_ticks();
+        if (C1_WAIT())
+            kit_lost++;
+        t = fm1_ticks() - t;
+        kit_wait_most = t > kit_wait_most ? t : kit_wait_most;
+    }
+#endif
+    kit_other = 0;
+    for (c = 0; c < 7u; c++)
+        ch[c] = !kit_job ? 0 : c < 4u ? bribe_out[kit_back][c] : bribe_kit_out[kit_back][c - 4u];
+    kit_back ^= 1u;
+    kit_job = uac.feed != 0;
+    if (!kit_job) {                                 /* nobody reads: forget everything (the other core is idle) */
+        if (bribe_on || bribe_generation() || bribe_kit_generation())
+            bribe_reset(0);
+        bribe_on = 0;
+        return;
+    }
+    bribe_kit_start(kit_back);
+#if FELUCCA_CPU2
+    if (C1_RUN(kit_run, HALF_FRAMES))
+        kit_other = 1;
+#endif
+    uac_tap_half(ch);
+    bribe_on = 1;
+    t = fm1_ticks();
+    bribe_render(bribe_out[kit_back][2], bribe_out[kit_back][3], HALF_FRAMES);
+    t = fm1_ticks() - t;
+    syn_job_sum += t;
+    syn_job_most = t > syn_job_most ? t : syn_job_most;
+    if (!kit_other)
+        kit_run(HALF_FRAMES);
+}
+#else
 /* The kit runs a half ahead: the job started here has the whole half on the other core, and goes out in the next one
  * (the Deluge waits 128 frames more for it). This core never waits for it but at the start of the next half. */
 static void kit_half_start(void)
@@ -172,20 +220,32 @@ static void kit_half_start(void)
         kit_run(HALF_FRAMES);
 }
 #endif
+#endif
 #ifdef TRIBE_BENCH
 /* Speed test: a TRIBE kit in every half, on this core or the other */
 static uint8_t tribe_other;                         /* the second core has it */
 static uint32_t tribe_wait, tribe_wait_most, tribe_whole, tribe_whole_most;
 #ifdef ENGINE_BENCH
-/* The five engines: each core its own parts, side by side */
+/* The five engines: each core its own parts, side by side, a half ahead (as bribe_halves()) */
+static uint8_t eng_back, eng_made;
 static void tribe_half_start(void)
 {
+    const int32_t *ch[7];
+    uint32_t c;
+    if (tribe_other && C1_WAIT())
+        tribe_lost++;
+    for (c = 0; c < 7u; c++)
+        ch[c] = !eng_made || c < 2u ? 0 : c < 4u ? eng_out0[eng_back][c - 2u] : tribe_out[eng_back][c - 4u];
+    uac_tap_half(ch);
+    eng_back ^= 1u;
+    eng_buffers(eng_back);
     if (tribe_set) {
         tribe_set = 0;
         tribe_on = eng_cfg[1] || eng_cfg[3] || eng_cfg[7] || eng_cfg[9];
         eng_start((const uint32_t *)eng_cfg);
     }
     tribe_other = 0;
+    eng_made = tribe_on;
     if (!tribe_on)
         return;
     if (C1_RUN(eng_job, 1))
@@ -215,7 +275,7 @@ static void tribe_half_start(void)
 #endif
 static void tribe_half_end(void)
 {
-#if FELUCCA_CPU2
+#if FELUCCA_CPU2 && !defined(ENGINE_BENCH)
     if (tribe_other) {
         uint32_t t = fm1_ticks();
         if (C1_WAIT())
@@ -259,8 +319,12 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
 #if FELUCCA_UAC_STEMS
 #ifdef TRIBE_BENCH
         tribe_half_start();
+#if !BRIBE_ONLY
         bribe_half(uac.feed);
+#endif
         tribe_half_end();
+#elif BRIBE_ONLY
+        bribe_halves();
 #elif BRIBE_KIT
         kit_half_start();
         bribe_half(kit_job);                            /* (as the kit saw it: never a reset under its job) */

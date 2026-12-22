@@ -2157,6 +2157,9 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 #if defined(BRIBE_FM1) && !BRIBE_PROFILE
 extern "C" uint32_t bribe_ticks(void);
 #endif
+#ifdef BRIBE_FM1
+extern "C" { BIG int32_t bribe_out[2][4][BRIBE_HALF]; }
+#endif
 extern "C" {
 int32_t bribe_kit_out[2][3][BRIBE_HALF]; ///< Left, right, reverb send: the half being made, the one going out (RAM: the pool is full)
 uint32_t bribe_kit_worst[5];              ///< The slowest half: its ticks, hits started, settings worked out, voices, blocks

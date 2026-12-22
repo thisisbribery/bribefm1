@@ -125,7 +125,12 @@ void tribe_start(uint32_t kit, uint32_t pattern, uint32_t moving);
 void tribe_job(uint32_t arg);
 uint32_t tribe_stat(int k);
 void tribe_stat_clear(void);
+#ifndef ENGINE_BENCH
 extern int32_t tribe_out[3][128];
+#else
+extern int32_t tribe_out[2][3][128], eng_out0[2][2][128];
+void eng_buffers(uint32_t back);
+#endif
 #ifdef ENGINE_BENCH          /* the five-engine speed test (bench/bench_engines.cpp) */
 int eng_count(int set);
 const char *eng_name(int set, int i);

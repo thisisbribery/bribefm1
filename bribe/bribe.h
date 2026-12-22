@@ -39,6 +39,7 @@ int32_t bribe_margin(void);
 uint32_t bribe_ticks(void);                /* TIMER4, 24 MHz (bribe_fm1.c) */
 uint32_t bribe_spent(int k);
 #if BRIBE_KIT
+extern int32_t bribe_out[2][4][BRIBE_HALF];  /* as the stream's channels: the mono synth, the 303, the synth's left, right */
 extern int32_t bribe_kit_out[2][3][BRIBE_HALF];
 void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: it makes bribe_kit_out[back] */
 void bribe_kit_job(uint32_t n);
