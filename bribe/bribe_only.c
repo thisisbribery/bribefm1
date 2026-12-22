@@ -43,6 +43,7 @@ static void fm1_main(void)
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
     }
+    bribe_reset(0);                                     /* (C++ initialisers don't run: the voice limits are set here) */
     audio_init();
     usb_start();
     timer5_start();

@@ -7,9 +7,9 @@ template <class T> static uint32_t bits(T x) { uint32_t u = 0; memcpy(&u, &x, si
 int main() {
 	printf("// Made by bench/eng/gen303.cpp. Do not edit.\n#pragma once\n");
 	wavetables::ensureBuilt();
-	printf("static const uint32_t k303Tables[2 * %d * %d] = {\n", wavetables::kNumTables, wavetables::kLength + 4);
+	printf("constexpr int k303Sounding = 10; // (the two highest tables of each wave are silence: tb303_silence)\nstatic const uint32_t k303Tables[2 * k303Sounding * %d] = {\n", wavetables::kLength + 4);
 	int n = 0;
-	for (int w = 0; w < 2; w++) for (int t = 0; t < wavetables::kNumTables; t++) { const float* p = wavetables::get((wavetables::Wave)w, t);
+	for (int w = 0; w < 2; w++) for (int t = 0; t < 10; t++) { const float* p = wavetables::get((wavetables::Wave)w, t);
 		for (int i = 0; i < wavetables::kLength + 4; i++) printf("0x%x,%s", bits(p[i]), ++n % 16 ? "" : "\n"); }
 	printf("};\nstruct Eng303 { const char* name; uint32_t f[13]; uint8_t mode, sweep, accentSweep, hi, fish, muffler, over, moving; };\nstatic const Eng303 k303[] = {\n");
 	int count = 0;

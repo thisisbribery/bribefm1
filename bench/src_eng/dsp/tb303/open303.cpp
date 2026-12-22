@@ -38,6 +38,7 @@
 
 #ifdef BRIBE_FM1
 extern const float* tb303_tables_at; ///< the wave tables: in the flash, or a copy in RAM
+extern float tb303_silence[];
 #endif
 namespace deluge::dsp::tb303 {
 
@@ -91,7 +92,7 @@ SweepCoeffs sweepCoeffs{};
 namespace wavetables {
 namespace {
 #ifdef BRIBE_FM1
-struct Row { int32_t w; const float* operator[](int32_t t) const { return tb303_tables_at + (w * kNumTables + t) * (kLength + 4); } };
+struct Row { int32_t w; const float* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {

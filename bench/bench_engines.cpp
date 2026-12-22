@@ -30,6 +30,7 @@ constexpr int kWords303 = 2 * tb303::wavetables::kNumTables * (tb303::wavetables
 #ifndef ENG_HOST
 BIG static uint32_t tables303[kWords303];
 const float* tb303_tables_at = (const float*)k303Tables;
+BIG float tb303_silence[2052];
 #endif
 
 // ---- one synth voice or drum row

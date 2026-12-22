@@ -31,8 +31,11 @@ static void bribe_service(void)
 #else
                        0,
 #endif
-                       
-                       BRIBE_SETUP_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(), 0xF7};
+                       BRIBE_SETUP_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(),
+#if BRIBE_KIT && !defined(TRIBE_BENCH)
+                       (uint8_t)bribe_second_generation(), (uint8_t)bribe_303_generation(), /* the mono track, the 303 */
+#endif
+                       0xF7};
         sent_at = fm1_ms;
         ota_wire_send(b, sizeof b);
     }

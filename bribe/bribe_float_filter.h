@@ -109,7 +109,7 @@ inline void ladder(LpLadderFilter& f, State& st, float* x, int32_t n) {
 }
 
 /// The cold ladders (12 / 24 dB, no saturation: resonance <= 510000000 and no morph, which is nearly always), fused
-/// with the voice's input and its level ramp: in (the oscillator, q31) -> out = filtered * (amp += step) * scale.
+/// with the voice's level ramp on its input: in (the oscillator, q31) * (amp += step) -> out.
 /// The analog noise on the cutoff moves every 8 samples here, by 1/16 of a noise scaled to 0.349: the same depth
 /// (variance) and the same speed (128 samples) as the Deluge's every-sample 1/128, so the same drift; only its
 /// sample-to-sample fine grain (which the lowpass removes) differs. Returns false when it can't (then use ladder())
@@ -134,8 +134,7 @@ inline const float* tanhTable2() {
 }
 
 template <bool k24, bool kSat, bool kMorph>
-inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* out, int32_t n, float amp, float step,
-                       float scale) {
+inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* out, int32_t n, float amp, float step) {
 	const float* tt = tanhTable2();
 	const float morph2 = (float)f.morph * (2.f * k2m32);
 	const float m = (float)f.moveability * k2m31;
@@ -147,8 +146,6 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 	float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
 	float drift = (float)st.noise * k2m32; // (the noise as a fraction, here)
 	uint32_t j = jcong;
-	amp *= 2.f * scale; // (the ladder's << 1 and the caller's scale, in the level ramp)
-	step *= 2.f * scale;
 	const int32_t* const inEnd = in + n;
 	while (in < inEnd) {
 		j = 69069u * j + 1234567u;
@@ -156,7 +153,8 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 		const float nm = m + m * drift;
 		const int32_t* const groupEnd = inEnd - in > 8 ? in + 8 : inEnd;
 		do {
-			const float x = (float)*in++;
+			amp += step;
+			const float x = (float)*in++ * amp;
 			float t;
 			if (k24)
 				t = (x - (s0 * f1 + s1 * f2 + s2 * f3 + s3 * f4)) * dtm;
@@ -180,8 +178,7 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 				s2 = a + b;
 				o = b * 2.f - o;
 			}
-			amp += step;
-			*out++ = o * amp;
+			*out++ = o * 2.f; // (the ladder's << 1)
 		} while (in < groupEnd);
 	}
 	jcong = j;
@@ -196,18 +193,17 @@ inline bool coldLadderFits(const FilterSet& fs) {
 	       && fs.lpfilter.ladder.dryFade < 0.001f;
 }
 /// coldLadder() for this set (coldLadderFits)
-inline void leanLadder(FilterSet& fs, State& st, const int32_t* in, float* out, int32_t n, float amp, float step,
-                       float scale) {
+inline void leanLadder(FilterSet& fs, State& st, const int32_t* in, float* out, int32_t n, float amp, float step) {
 	LpLadderFilter& f = fs.lpfilter.ladder;
 	const bool morph = f.morph > 0, sat = morph || f.processedResonance > 510000000;
 	if (fs.lpfMode_ == FilterMode::TRANSISTOR_24DB)
-		morph ? coldLadder<true, true, true>(f, st, in, out, n, amp, step, scale)
-		: sat ? coldLadder<true, true, false>(f, st, in, out, n, amp, step, scale)
-		      : coldLadder<true, false, false>(f, st, in, out, n, amp, step, scale);
+		morph ? coldLadder<true, true, true>(f, st, in, out, n, amp, step)
+		: sat ? coldLadder<true, true, false>(f, st, in, out, n, amp, step)
+		      : coldLadder<true, false, false>(f, st, in, out, n, amp, step);
 	else
-		morph ? coldLadder<false, true, true>(f, st, in, out, n, amp, step, scale)
-		: sat ? coldLadder<false, true, false>(f, st, in, out, n, amp, step, scale)
-		      : coldLadder<false, false, false>(f, st, in, out, n, amp, step, scale);
+		morph ? coldLadder<false, true, true>(f, st, in, out, n, amp, step)
+		: sat ? coldLadder<false, true, false>(f, st, in, out, n, amp, step)
+		      : coldLadder<false, false, false>(f, st, in, out, n, amp, step);
 }
 
 /// The SVF (band / notch: the morph's mix of low, band and high)

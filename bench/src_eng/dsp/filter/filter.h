@@ -59,7 +59,7 @@ public:
 	 * @param extraSaturation extra saturation value
 	 */
 	[[gnu::hot]] void filterMono(q31_t* startSample, q31_t* endSample, int32_t sampleIncrememt = 1) {
-		if (dryFade < 0.001) {
+		if (dryFade < 0.001f) {
 			static_cast<T*>(this)->doFilter(startSample, endSample, sampleIncrememt);
 		}
 		else {
@@ -85,7 +85,7 @@ public:
 	 * @param extraSaturation extra saturation value
 	 */
 	[[gnu::hot]] void filterStereo(q31_t* startSample, q31_t* endSample) {
-		if (dryFade < 0.001) {
+		if (dryFade < 0.001f) {
 			static_cast<T*>(this)->doFilterStereo(startSample, endSample);
 		}
 		else {
@@ -133,7 +133,7 @@ public:
 
 	inline void updateBlend() {
 		// fades over around 500 samples
-		dryFade = dryFade * 0.99;
+		dryFade = dryFade * 0.99f;
 		wetLevel = (q31_t)(ONE_Q31 * (1 - dryFade));
 	}
 
@@ -147,7 +147,7 @@ public:
 
 		// this is 1q31*1q16/(1q16+tan(f)/2)
 		// tan(f) is q17
-		divideBy1PlusTannedFrequency = (q31_t)(288230376151711744.0 / (double)(ONE_Q16 + (tannedFrequency >> 1)));
+		divideBy1PlusTannedFrequency = (q31_t)((1ull << 58) / (uint32_t)(ONE_Q16 + (tannedFrequency >> 1)));
 		fc = multiply_32x32_rshift32_rounded(tannedFrequency, divideBy1PlusTannedFrequency) << 4;
 	}
 	q31_t fc;

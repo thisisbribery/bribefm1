@@ -201,33 +201,6 @@ static void con_uac(void)                              /* USB audio input: strea
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
 /* The Deluge's kit rows on the second core (audio.c kit_run): their job's time a half, kitclear to begin again */
 extern volatile uint32_t kit_job_most, kit_job_sum, kit_job_halves, kit_half_most, kit_lost, kit_wait_most;
-#if BRIBE_FILT
-static void con_kitfilt(const char *p)   /* kitfilt MODE FREQ RES HPF HFREQ HRES ROUTE MORPH FLOAT EVERYBLOCK */
-{
-    int32_t i, v[10] = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    for (i = 0; i < 10; i++) {
-        int32_t s = 1, x = 0;
-        while (*p == ' ')
-            p++;
-        if (*p == '-')
-            s = -1, p++;
-        if (*p < '0' || *p > '9')
-            break;
-        while (*p >= '0' && *p <= '9')
-            x = x * 10 + (*p++ - '0');
-        v[i] = s * x;
-    }
-    for (i = 9; i >= 0; i--)
-        bribe_filter_test[i] = v[i];
-    con_kv("kitfilt", v[0]);
-}
-static void con_filtbench(void)   /* one voice's filter alone, kitfilt's settings: ns a sample, the Deluge's and float */
-{
-    uint32_t a = bribe_filter_bench(0), b = bribe_filter_bench(1);
-    con_kv("filt_int_ns", (int32_t)(a * 1000u / 24u / (64u * 64u)));
-    con_kv("filt_float_ns", (int32_t)(b * 1000u / 24u / (64u * 64u)));
-}
-#endif
 static void con_kitstat(void)
 {
     con_kv("kit_halves", (int32_t)kit_job_halves);
@@ -252,6 +225,17 @@ static void con_kitstat(void)
         con_kv("worst_voices", (int32_t)bribe_kit_worst[3]);
         con_kv("worst_row_blocks", (int32_t)bribe_kit_worst[4]);
     }
+#if BRIBE_ONLY
+    {
+        extern uint32_t bribe_syn_worst[6];
+        con_kv("syn_worst_us", (int32_t)(bribe_syn_worst[0] / 24u));
+        con_kv("syn_worst_events_us", (int32_t)(bribe_syn_worst[1] / 24u));
+        con_kv("syn_worst_starts", (int32_t)bribe_syn_worst[2]);
+        con_kv("syn_worst_voice_blocks", (int32_t)bribe_syn_worst[3]);
+        con_kv("syn_worst_second_us", (int32_t)(bribe_syn_worst[4] / 24u));
+        con_kv("syn_worst_voices", (int32_t)bribe_syn_worst[5]);
+    }
+#endif
     con_kv("audio_late", (int32_t)felucca_dbg.late);
 #if FELUCCA_CPU2
     con_kv("cpu2_stack", (int32_t)fm1_cpu1_stack_used());
@@ -267,6 +251,10 @@ static void con_kitclear(void)
     kit_job_most = kit_job_sum = kit_job_halves = kit_half_most = kit_wait_most = 0;
     {
         extern uint32_t bribe_kit_worst[5];
+#if BRIBE_ONLY
+        extern uint32_t bribe_syn_worst[6];
+        bribe_syn_worst[0] = 0;
+#endif
         bribe_kit_worst[0] = bribe_kit_worst[1] = bribe_kit_worst[2] = bribe_kit_worst[3] = bribe_kit_worst[4] = 0;
     }
     con_puts("ok\r\n");
@@ -558,18 +546,6 @@ static void con_exec(const char *p)
         con_kitstat();
     else if (con_word(&p, "kitclear"))
         con_kitclear();
-#if BRIBE_FILT
-    else if (con_word(&p, "kitfilt"))
-        con_kitfilt(p);
-    else if (con_word(&p, "filtbench"))
-        con_filtbench();
-    else if (con_word(&p, "lanebench")) {   /* ns per voice-sample of a bare float ladder, 1 2 4 8 voices side by side */
-        con_kv("lane1_ns", (int32_t)(bribe_lane_bench(1) * 1000u / 24u / 4096u));
-        con_kv("lane2_ns", (int32_t)(bribe_lane_bench(2) * 1000u / 24u / 4096u / 2u));
-        con_kv("lane4_ns", (int32_t)(bribe_lane_bench(4) * 1000u / 24u / 4096u / 4u));
-        con_kv("lane8_ns", (int32_t)(bribe_lane_bench(8) * 1000u / 24u / 4096u / 8u));
-    }
-#endif
 #endif
 #if BRIBE_WIDE
     else if (con_word(&p, "widetest")) {   /* widetest 1: the 4 spare channels carry a frame count (a bit-exact check) */

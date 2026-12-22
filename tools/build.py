@@ -198,11 +198,15 @@ def build_loader():
 
 # ---- app
 
+HOT = ONLY and os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_HOT") != "0"   # the synths run from RAM (bribe/app_bribe.ld)
+APP_LD = SRC / "bribe" / "app_bribe.ld" if HOT else FW / "app.ld"
+
+
 def ld_regions():
-    """firmware/app.ld's MEMORY regions: name -> (origin, length)"""
+    """APP_LD's MEMORY regions: name -> (origin, length)"""
     regs = {}
     for m in re.finditer(r"^\s*(\w+)\s*\([rwx]+\)\s*:\s*ORIGIN\s*=\s*(\w+),\s*LENGTH\s*=\s*(\w+)",
-                         (FW / "app.ld").read_text(), re.M):
+                         APP_LD.read_text(), re.M):
         n = m.group(3)
         regs[m.group(1)] = (int(m.group(2), 0), int(n[:-1], 0) * 1024 if n.endswith("K") else int(n, 0))
     return regs
@@ -218,7 +222,7 @@ def build_app():
         if v in ("0", "1"):
             flags.append(f"-D{flag}={v}")
     if ONLY:
-        flags += ["-DBRIBE_ONLY=1", "-fdata-sections"]
+        flags += ["-DBRIBE_ONLY=1", "-fdata-sections", *(["-DBRIBE_HOT=1"] if HOT else [])]
     if os.environ.get("TRIBE_BENCH") == "1":
         flags.append("-DTRIBE_BENCH=1")
     eng = os.environ.get("ENGINE_BENCH") == "1"      # the five engines' speed test (with BRIBE_ONLY=1 TRIBE_BENCH=1)
@@ -230,9 +234,6 @@ def build_app():
         flags.append("-DTRIBE_PROF=1")
     if kit and os.environ.get("BRIBE_WIDE") == "1":   # the Deluge stream as 11 channels of 16 bits (usb.c)
         flags.append("-DBRIBE_WIDE=1")
-    filt = kit and os.environ.get("BRIBE_FILT") == "1"   # the filter speed test: the Deluge's row filters (console kitfilt)
-    if filt:
-        flags.append("-DBRIBE_FILT=1")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
     if v in ("0", "1", "2", "3"):
         flags.append(f"-DFELUCCA_USB_LAYOUT={v}")
@@ -257,7 +258,7 @@ def build_app():
         tc("cc", *[f for f in flags if not f.startswith(("-I", "-D", "-W"))], "-c",
            OUT / "felucca_size.ll", "-o", OUT / "felucca.o")
     elf = OUT / "felucca.elf"
-    ld = FW / "app.ld"
+    ld = APP_LD
     if APP_SLOT != 0x8DFBC:          # another board's app slot (SMK-37 Pro): the same script, its XIP length
         txt = ld.read_text()
         if txt.count("LENGTH = 0x8DFBC") != 1:
@@ -269,29 +270,31 @@ def build_app():
            "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
            "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c",
            *(("-DTRIBE_PROF=1",) if os.environ.get("TRIBE_PROF") == "1" else ()))
-    # with the kit rows: TRIBE's own shims (a superset), and its sources (bench/src_tribe)
-    kflags = ([("-Ibench/shim_tribe" if f == "-Ibench/shim" else f) for f in cxx]
-              + ["-Ibench/src_tribe", "-Ibench/shim_filter", "-Ibench/src_filter", "-DBRIBE_KIT=1"]
-              + (["-DBRIBE_FILT=1"] if filt else []) if kit else cxx)
-    tc_all(("pi32v2/bin/clang++", *kflags, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o"),
-           ("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o",
-            OUT / "bruno106_osc.o"))
+    # with the kit rows, the synths and the 303: the Deluge's engines (tools/sync_engines.sh) and filters as well
+    if kit and not ONLY:
+        raise SystemExit("the Deluge's kit, synths and 303 need BRIBE_ONLY=1 (BRIBE_KIT=0: BRUNO106 alone, beside our own)")
+    kflags = [x for f in cxx for x in (["-Ibench/shim_eng", "-Ibench/src_eng", "-Ibench/shim_filter", "-Ibench/src_filter",
+                                        "-Ibench", "-DBRIBE_KIT=1", "-fdata-sections"] if f == "-Ibench/shim"
+                                       else [] if f == "-Ibench/src" else [f])] if kit else cxx
+    voice = [(SRC / "bribe" / "bribe_voice.cpp", OUT / "bribe_voice.o")] if kit else []
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
     if kit:
-        tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
-                  for f in cxx]
-        tribe = [OUT / "tribe.o"]
-        tc("pi32v2/bin/clang++", *tflags, SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp", "-o",
-           tribe[0])
-        # the Deluge's row filters, as is (tools/sync_deluge_filters.sh)
-        fflags = [*tflags, "-Ibench/shim_filter", "-Ibench/src_filter"]
-        fsrc = [SRC / "bench" / "src_filter" / "dsp" / "filter" / (f + ".cpp")
-                for f in ("filter_set", "lpladder", "hpladder", "svf")] + [SRC / "bench" / "shim_filter" / "filter_tables.cpp"]
-        if not filt:
-            fsrc = []
-        tribe += [OUT / ("filt_" + f.stem + ".o") for f in fsrc]
-        if fsrc:
-            tc_all(*[("pi32v2/bin/clang++", *fflags, f, "-o", OUT / ("filt_" + f.stem + ".o")) for f in fsrc])
+        ed, fd = SRC / "bench" / "src_eng" / "dsp", SRC / "bench" / "src_filter" / "dsp" / "filter"
+        voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
+            SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
+            SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
+            *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog", "brash101")],
+            *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp",
+            *[fd / (f + ".cpp") for f in ("filter_set", "lpladder", "hpladder", "svf")])]
+        tribe = [o for _, o in voice[1:]] + [OUT / "eng_transients.o"]
+        tc_all(*[("pi32v2/bin/clang++", *kflags, f, "-o", o) for f, o in voice],
+               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
+                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"))
+    else:
+        tc("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o")
+    tc("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o", OUT / "bruno106_osc.o")
+    if kit:
+        pass
     elif os.environ.get("TRIBE_BENCH") == "1":
         tflags = [("-Ibench/shim_tribe" if f == "-Ibench/shim" else "-Ibench/src_tribe" if f == "-Ibench/src" else f)
                   for f in cxx]
@@ -305,7 +308,7 @@ def build_app():
         eflags.insert(-1, "-fdata-sections")
         ed = SRC / "bench" / "src_eng" / "dsp"
         esrc = [SRC / "bench" / "bench_engines.cpp", SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
-                *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog")],
+                *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog", "brash101")],
                 *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp"]
         objs = [OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o") for f in esrc]
         tc_all(*[("pi32v2/bin/clang++", *eflags, f, "-o", o) for f, o in zip(esrc, objs)],
@@ -314,15 +317,16 @@ def build_app():
         tribe = [OUT / "tribe.o", *objs, OUT / "eng_transients.o"]
     tc("pi32v2/bin/ld", *(("--gc-sections", "-e", "_start") if ONLY else ()), "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
        *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o", *tribe,
-       *(("/opt/jieli/pi32v2/lib/r3/libm.a",) if eng or os.environ.get("HWMATH") == "1" else ()),   # exp, log, pow on the float unit (r3)
+       *(("/opt/jieli/pi32v2/lib/r3/libm.a",) if eng or kit or os.environ.get("HWMATH") == "1" else ()),   # exp, log, pow on the float unit (r3)
        "/opt/jieli/pi32v2/lib/libm.a", "/opt/jieli/pi32v2/lib/libcompiler-rt.a", "-o", elf)
-    for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
+    for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin", "hot.bin", "start.bin"):
         (OUT / sect).unlink(missing_ok=True)
     *_, syms, dis, rt = tc_all(("common/bin/objcopy", "-O", "binary", "-j", ".text", elf, OUT / "text.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".data", elf, OUT / "data.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".ram_text", elf, OUT / "ramtext.bin"),
                                *([("common/bin/objcopy", "-O", "binary", "-j", ".c1_text", elf, OUT / "c1text.bin")]
                                  if CPU2 else []),
+                               *([("common/bin/objcopy", "-O", "binary", "-j", sec, elf, OUT / f) for sec, f in ((".hot_text", "hot.bin"), (".start", "start.bin"))] if HOT else []),
                                ("common/bin/objdump", "-t", elf),
                                ("common/bin/objdump", "-d", elf),
                                ("common/bin/objdump", "-d", "-j", ".ram_text", *(("-j", ".c1_text") if CPU2 else ()),
@@ -331,9 +335,10 @@ def build_app():
 
     def symv(name):
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
-    img = bytearray((OUT / "text.bin").read_bytes())
+    img = bytearray((OUT / ("start.bin" if HOT else "text.bin")).read_bytes())
     # .ram_text, .c1_text and .data follow .text at their load addresses; crt0 / main copy them by words
-    for sect, lname in (("ramtext.bin", "_rt_load"), ("c1text.bin", "_c1_load"), ("data.bin", "_data_load")):
+    for sect, lname in (*((("hot.bin", "_hot_load"), ("text.bin", "_text_load")) if HOT else ()), ("ramtext.bin", "_rt_load"),
+                        ("c1text.bin", "_c1_load"), ("data.bin", "_data_load")):
         load = symv(lname)
         if load % 4:
             raise SystemExit(f"{lname} {load:#x} is not word aligned")
@@ -403,6 +408,8 @@ def check(img, syms, dis, rt):
     def sym(name):
         mm = re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M)
         return int(mm.group(1), 16) if mm else 0
+    if HOT:
+        notes.append(f"synth code in RAM: {sym('_hot_end') - sym('_hot_start')} B of {ld_regions()['HOT'][1]}")
     region = ld_regions()
     ram_org, ram_len = region["RAM"]
     pool_len = region["POOL"][1]
