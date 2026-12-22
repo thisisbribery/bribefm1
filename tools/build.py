@@ -69,6 +69,11 @@ STEM = "fmini-1-fm1"                # output stem: fmini-1-fm1-<version> (set by
 # stacks (firmware/hal/fm1_cpu1.S) linked and its waiting loop (.c1_text) checked; MENU > SYSTEM > 2ND CORE starts it
 # (OFF by default: one core, as 1.6). FELUCCA_CPU2=0: none of it is built (1.6's one-core code and RAM)
 CPU2 = os.environ.get("FELUCCA_CPU2") != "0"
+# BRIBE_ONLY=1: the Deluge's voices and nothing of the FM-1's own (bribe/bribe_only.c); the linker drops the rest
+ONLY = os.environ.get("BRIBE_ONLY") == "1"
+if ONLY:
+    os.environ.setdefault("FELUCCA_UAC_STEMS", "1")
+    os.environ.setdefault("FELUCCA_UART", "0")          # (no notes of its own to play: no TRS MIDI IN)
 
 
 def toolchain():
@@ -212,8 +217,13 @@ def build_app():
         v = os.environ.get(flag)    # unset: the default in firmware/src/felucca.c
         if v in ("0", "1"):
             flags.append(f"-D{flag}={v}")
+    if ONLY:
+        flags += ["-DBRIBE_ONLY=1", "-fdata-sections"]
     if os.environ.get("TRIBE_BENCH") == "1":
         flags.append("-DTRIBE_BENCH=1")
+    eng = os.environ.get("ENGINE_BENCH") == "1"      # the five engines' speed test (with BRIBE_ONLY=1 TRIBE_BENCH=1)
+    if eng:
+        flags.append("-DENGINE_BENCH=1")
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
     if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
@@ -289,8 +299,22 @@ def build_app():
         tc_all(("pi32v2/bin/clang++", *tflags, SRC / "bench" / "bench_tribe.cpp", "-o", tribe[0]),
                ("pi32v2/bin/clang++", *tflags, SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp", "-o",
                 tribe[1]))
-    tc("pi32v2/bin/ld", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
+    if eng:                          # bench/bench_engines.cpp, the Deluge's sources as synced by tools/sync_engines.sh
+        eflags = [x for f in cxx for x in (["-Ibench/shim_eng", "-Ibench/src_eng", "-Ibench/shim_filter"] if f == "-Ibench/shim"
+                                           else [] if f == "-Ibench/src" else ["-Ibench"] if f == "-Ibribe" else [f])]
+        eflags.insert(-1, "-fdata-sections")
+        ed = SRC / "bench" / "src_eng" / "dsp"
+        esrc = [SRC / "bench" / "bench_engines.cpp", SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
+                *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog")],
+                *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp"]
+        objs = [OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o") for f in esrc]
+        tc_all(*[("pi32v2/bin/clang++", *eflags, f, "-o", o) for f, o in zip(esrc, objs)],
+               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
+                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"))
+        tribe = [OUT / "tribe.o", *objs, OUT / "eng_transients.o"]
+    tc("pi32v2/bin/ld", *(("--gc-sections", "-e", "_start") if ONLY else ()), "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
        *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o", *tribe,
+       *(("/opt/jieli/pi32v2/lib/r3/libm.a",) if eng or os.environ.get("HWMATH") == "1" else ()),   # exp, log, pow on the float unit (r3)
        "/opt/jieli/pi32v2/lib/libm.a", "/opt/jieli/pi32v2/lib/libcompiler-rt.a", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)
@@ -371,7 +395,7 @@ def check(img, syms, dis, rt):
             continue
         for v in re.findall(r"= (-?\d+) <|call -?\d+ <[^:>]*: ([0-9a-f]+) >", mm.group(3)):
             val = (int(v[0]) & 0xFFFFFFFF) if v[0] else int(v[1], 16) & 0xFFFFFFFF
-            if 0xFFC00000 <= val < 0xFFD00000:
+            if 0xFFC00000 <= val < 0xFFD00000 and val != 0xFFCF5C30:   # (libm logf: 0x35c288 - ix, a number)
                 errors.append(f"reference to ROM address {val:#010x}")
     if len(img) > APP_SLOT:
         errors.append(f"image {len(img)} B exceeds the app slot")

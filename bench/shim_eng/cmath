@@ -1,0 +1,10 @@
+#pragma once
+extern "C" { float expf(float); float tanhf(float); float tanf(float); float fabsf(float); float sqrtf(float); float logf(float); float powf(float, float); float sinf(float); float exp2f(float); }
+namespace std { inline float fabs(float x) { return fabsf(x); } inline float exp(float x) { return expf(x); } inline float tanh(float x) { return tanhf(x); } inline float tan(float x) { return tanf(x); } }
+extern "C" { float cosf(float); float floorf(float); float log2f(float); float roundf(float); }
+namespace std { inline float abs(float x) { return __builtin_fabsf(x); } inline float sqrt(float x) { return sqrtf(x); } inline float round(float x) { return roundf(x); } inline float pow(float a, float b) { return powf(a, b); } inline float sin(float x) { return sinf(x); } inline float cos(float x) { return cosf(x); } inline float log(float x) { return logf(x); } inline float floor(float x) { return floorf(x); } inline float exp2(float x) { return powf(2.f, x); } inline float log2(float x) { return logf(x) * 1.442695041f; } }
+extern "C" { double sin(double); double cos(double); double exp(double); double log(double); double sinh(double); double tanh(double); double pow(double, double); float ceilf(float); float fmodf(float, float); float ldexpf(float, int); }
+namespace std { using ::sin; using ::cos; using ::exp; using ::log; using ::sinh; using ::tanh; using ::pow; inline float ceil(float x) { return ceilf(x); } inline float fmod(float a, float b) { return fmodf(a, b); } inline float ldexp(float a, int e) { return ldexpf(a, e); } inline int lround(float x) { return (int)roundf(x); } inline int abs(int x) { return x < 0 ? -x : x; } inline float fmin(float a, float b) { return a < b ? a : b; } inline float fmax(float a, float b) { return a > b ? a : b; } inline float trunc(float x) { return (float)(int)x; } }
+#ifndef INFINITY
+#define INFINITY __builtin_inff()
+#endif

@@ -49,6 +49,9 @@
 #define FELUCCA_ID "FM-1_900"    /* package identity (build.py: the .fwsc marker string) */
 #endif
 #endif
+#ifndef BRIBE_ONLY
+#define BRIBE_ONLY 0             /* 1: the Deluge's voices and nothing of our own (bribe/bribe_only.c) */
+#endif
 #ifndef FELUCCA_CPU2
 #define FELUCCA_CPU2 1           /* 1 (1.6.1): the second core is built in and renders some parts when MENU > SYSTEM >
                                   * 2ND CORE is ON (BETA; OFF by default: one core, as 1.6; hal/fm1_cpu1.h, fx.c
@@ -123,6 +126,20 @@ void tribe_job(uint32_t arg);
 uint32_t tribe_stat(int k);
 void tribe_stat_clear(void);
 extern int32_t tribe_out[3][128];
+#ifdef ENGINE_BENCH          /* the five-engine speed test (bench/bench_engines.cpp) */
+int eng_count(int set);
+const char *eng_name(int set, int i);
+void eng_time(int set, int i, int halves, int moving, uint32_t *out, void (*feed)(void));
+const int32_t *eng_sound(int set, int i, int h);
+void eng_tables(int ram);
+void eng_set_alt(uint32_t a);
+uint32_t eng_size(int k);
+void eng_start(const uint32_t *c);
+void eng_job(uint32_t core);
+uint32_t eng_stat(int core, int k);
+void eng_stat_clear(void);
+static volatile uint32_t eng_cfg[12];
+#endif
 static volatile uint8_t tribe_set, tribe_on;
 static volatile uint32_t tribe_cfg[4];              /* kit, pattern, core, rows with a knob moving */
 static uint32_t tribe_lost;
@@ -171,5 +188,7 @@ static uint32_t tribe_lost;
 #include "../../bribe/bribe_face.c"   /* the acid smiley while a Deluge is linked (fmini_app.c fa_draw) */
 #define BRIBE_FACE 1
 #endif
+#if !BRIBE_ONLY
 #include "fmini_app.c"
+#endif
 #include "main.c"

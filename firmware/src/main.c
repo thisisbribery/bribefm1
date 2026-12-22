@@ -24,6 +24,9 @@ void fm1_timer5_irq(void)
     uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
     fm1_timer5_ack();
     felucca_dbg.timer_irqs++;
+#if BRIBE_ONLY
+    if (!sub)                                   /* 1 kHz: OCT- + OCT+ held is all anyone reads */
+#endif
     fm1_input_tick();
 #if BOARD_SMK37
     smk_trs_tick();                             /* the TRS MIDI OUT: one byte when the last has gone (smk_midi_out.c) */
@@ -211,6 +214,9 @@ static void fm1_fault(const fm1_crash_t *c)
     fm1_reboot();
 }
 
+#if BRIBE_ONLY
+#include "../../bribe/bribe_only.c"       /* fm1_main */
+#else
 /* power-on: the parts with their default sounds (TRK_DEF); the sequencers empty */
 #if FELUCCA_FMINI_ONLY
 #define UI_INPUT fa_input
@@ -479,6 +485,8 @@ static void fm1_main(void)
         }
     }
 }
+
+#endif                                         /* BRIBE_ONLY */
 
 void fm1_cstart(void)
 {

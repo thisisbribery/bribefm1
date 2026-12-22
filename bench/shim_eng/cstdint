@@ -1,0 +1,4 @@
+#pragma once
+#include <stdint.h>
+typedef unsigned int size_t;
+namespace std { using ::size_t; }

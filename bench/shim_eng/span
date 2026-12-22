@@ -1,0 +1,5 @@
+#pragma once
+#include <cmath>
+#include <type_traits>
+#include <cstdint>
+namespace std { template <class T> struct span { T* p; __SIZE_TYPE__ n; constexpr span() : p(nullptr), n(0) {} constexpr span(T* a, __SIZE_TYPE__ b) : p(a), n(b) {} T* begin() const { return p; } T* end() const { return p + n; } T* data() const { return p; } __SIZE_TYPE__ size() const { return n; } bool empty() const { return !n; } T& operator[](__SIZE_TYPE__ i) const { return p[i]; } span subspan(__SIZE_TYPE__ o, __SIZE_TYPE__ c) const { return span(p + o, c); } }; }

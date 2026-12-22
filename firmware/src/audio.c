@@ -24,6 +24,13 @@ static volatile uint32_t audio_halves, audio_max_us;
 static volatile uint32_t t5_nested_ticks;              /* TIMER4 ticks TIMER5 spent nested in this ISR (main.c) */
 static uint32_t audio_cpu_rem;                         /* keep the fractional IIR step: no low-load bias */
 
+#if BRIBE_ONLY
+static void audio_block(int32_t *out, uint32_t n)       /* the USB stream; our own output stays silent */
+{
+    mi_r = mi_w;                                        /* (MIDI notes in: nobody plays them, and a full ring stops EP1) */
+    uac_tap(out, n);
+}
+#else
 static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15 -> 24 bit */
 {
     uint32_t i;
@@ -46,6 +53,8 @@ static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15 
     }
 }
 
+#endif
+
 /* Overload: two halves in a row above 93 % (the render plus TIMER5 nested in it), fade one voice over the
  * next block, and one more each half while it lasts. Keep each part's
  * lowest POLY note and MONO / LEGATO / UNISON lead, as the shared budget does. */
@@ -67,6 +76,7 @@ static __attribute__((noinline)) uint32_t shed_check(uint32_t all)
     return (all - t5_nested_ticks) / FM1_TICKS_PER_US;
 }
 
+#if !BRIBE_ONLY
 static void shed_voice(void)
 {
     uint32_t p, i;
@@ -99,6 +109,8 @@ static void shed_voice(void)
         shed_count++;
     }
 }
+
+#endif
 
 #if FELUCCA_UAC_STEMS
 static uint8_t bribe_turn;
@@ -164,6 +176,25 @@ static void kit_half_start(void)
 /* Speed test: a TRIBE kit in every half, on this core or the other */
 static uint8_t tribe_other;                         /* the second core has it */
 static uint32_t tribe_wait, tribe_wait_most, tribe_whole, tribe_whole_most;
+#ifdef ENGINE_BENCH
+/* The five engines: each core its own parts, side by side */
+static void tribe_half_start(void)
+{
+    if (tribe_set) {
+        tribe_set = 0;
+        tribe_on = eng_cfg[1] || eng_cfg[3] || eng_cfg[7] || eng_cfg[9];
+        eng_start((const uint32_t *)eng_cfg);
+    }
+    tribe_other = 0;
+    if (!tribe_on)
+        return;
+    if (C1_RUN(eng_job, 1))
+        tribe_other = 1;
+    else
+        tribe_lost++;
+    eng_job(0);
+}
+#else
 static void tribe_half_start(void)
 {
     if (tribe_set) {                                /* from the console: begin again */
@@ -181,6 +212,7 @@ static void tribe_half_start(void)
 #endif
         tribe_job(0);
 }
+#endif
 static void tribe_half_end(void)
 {
 #if FELUCCA_CPU2
@@ -209,11 +241,17 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
         if (shed_req) {
             shed_req = 0;
 #if FELUCCA_UAC_STEMS
+#if BRIBE_ONLY
+            bribe_shed();
+#else
             if (bribe_voices() > 1 && (bribe_turn ^= 1u))
                 bribe_shed();                           /* take turns: the Deluge's track, our own voices */
             else
 #endif
+#endif
+#if !BRIBE_ONLY
             shed_voice();
+#endif
         }
 #if FELUCCA_UAC
         uac_render_start();

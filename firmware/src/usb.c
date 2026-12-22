@@ -1472,7 +1472,11 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
             }
 #endif
             for (i = 0; i < n; i++)
+#if BRIBE_ONLY
+                d[(w + i) & (UA_N - 1u)] = 0;            /* no parts of our own */
+#else
                 d[(w + i) & (UA_N - 1u)] = (uint32_t)clamp(stem[p][i], -(1 << 18), (1 << 18) - 1) << STEM_SHIFT;
+#endif
         }
 #if defined(TRIBE_BENCH) && !defined(FELUCCA_LOADER)
         for (p = 0; p < 3u; p++)

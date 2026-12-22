@@ -1,0 +1,7 @@
+#pragma once
+namespace std { template <class T, unsigned N> struct array { T v[N]; constexpr T& operator[](unsigned i) { return v[i]; } constexpr const T& operator[](unsigned i) const { return v[i]; }
+ constexpr T* begin() { return v; } constexpr T* end() { return v + N; } constexpr const T* begin() const { return v; } constexpr const T* end() const { return v + N; } constexpr T* data() { return v; } constexpr const T* data() const { return v; } constexpr unsigned size() const { return N; }
+ constexpr bool empty() const { return N == 0; } T& front() { return v[0]; } T& back() { return v[N - 1]; } constexpr const T& front() const { return v[0]; } constexpr const T& back() const { return v[N - 1]; }
+ void fill(const T& x) { for (T& a : v) a = x; } }; 
+ template <class T, unsigned N> bool operator==(const array<T,N>& a, const array<T,N>& b) { for (unsigned i = 0; i < N; i++) if (!(a[i] == b[i])) return false; return true; } }
+ namespace std { template <class T, unsigned N> bool operator!=(const array<T,N>& a, const array<T,N>& b) { return !(a == b); } }

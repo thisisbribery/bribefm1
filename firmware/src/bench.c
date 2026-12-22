@@ -168,4 +168,74 @@ static void con_tribebench(const char *p)
         }
     con_puts("bench done\r\n");
 }
+#ifdef ENGINE_BENCH
+/* engt SET FROM TO HALVES MOVING: per voice, ns a sample: first half, mean, worst after it, the engine alone, halves
+ * engs SET I HALF: that half's 128 samples; engram 0|1: the 303's tables; eng (12 numbers): a layout; engstat, engclear */
+static void eng_feed(void) { fm1_wdt_feed(); }
+static uint32_t eng_ns(uint32_t t) { return (uint32_t)((uint64_t)t * 125000u / 3u / 128u); }   /* ps a sample */
+static int con_eng(const char **pp)
+{
+    const char *p = *pp;
+    int ok = 1;
+    uint32_t v[12], i, k, o[5];
+    if (con_word(&p, "engt")) {
+        for (i = 0; i < 5u; i++)
+            v[i] = con_num(&p, &ok);
+        for (i = v[1]; i < v[2] && i < (uint32_t)eng_count((int)v[0]); i++) {
+            eng_time((int)v[0], (int)i, (int)v[3], (int)v[4], o, eng_feed);
+            con_puts("e "); con_puts(eng_name((int)v[0], (int)i));
+            for (k = 0; k < 4u; k++) {
+                con_puts(" "); con_dec((int32_t)eng_ns(o[k]));
+            }
+            con_puts(" "); con_dec((int32_t)o[4]);
+            con_puts("\r\n");
+        }
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "engs")) {
+        const int32_t *x;
+        for (i = 0; i < 3u; i++)
+            v[i] = con_num(&p, &ok);
+        x = eng_sound((int)v[0], (int)v[1], (int)v[2]);
+        con_puts("s ");
+        for (i = 0; i < 128u; i++)
+            con_hex((uint32_t)x[i], 8);
+        con_puts("\r\nbench done\r\n");
+    } else if (con_word(&p, "engram")) {
+        eng_tables((int)con_num(&p, &ok));
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "engalt")) {
+        eng_set_alt((uint32_t)con_num(&p, &ok));
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "engsize")) {
+        for (i = 0; i < 3u; i++)
+            con_kv("size", (int32_t)eng_size((int)i));
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "engstat")) {
+        for (i = 0; i < 2u; i++) {
+            con_kv(i ? "e1_halves" : "e0_halves", (int32_t)eng_stat((int)i, 0));
+            con_kv(i ? "e1_us" : "e0_us", (int32_t)(eng_stat((int)i, 1) / 24u));
+            con_kv(i ? "e1_most_us" : "e0_most_us", (int32_t)(eng_stat((int)i, 2) / 24u));
+        }
+        con_tribestat();
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "engclear")) {
+        fm1_irq_off();
+        eng_stat_clear();
+        fm1_irq_on();
+        con_tribeclear();
+        con_puts("bench done\r\n");
+    } else if (con_word(&p, "eng")) {
+        for (i = 0; i < 12u; i++)
+            v[i] = con_num(&p, &ok);
+        fm1_irq_off();
+        for (i = 0; i < 12u; i++)
+            eng_cfg[i] = v[i];
+        tribe_set = 1;
+        fm1_irq_on();
+        con_puts(ok ? "eng set\r\nbench done\r\n" : "eng ?\r\nbench done\r\n");
+    } else
+        return 0;
+    return 1;
+}
+#endif
 #endif

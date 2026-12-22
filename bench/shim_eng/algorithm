@@ -1,0 +1,12 @@
+#pragma once
+namespace std {
+template <class T> constexpr const T& min(const T& a, const T& b) { return b < a ? b : a; }
+template <class T> constexpr const T& max(const T& a, const T& b) { return a < b ? b : a; }
+template <class T> constexpr const T& clamp(const T& v, const T& lo, const T& hi) { return v < lo ? lo : hi < v ? hi : v; }
+}
+#pragma once
+namespace std { template <class I, class V> void fill(I a, I b, const V& v) { for (; a != b; ++a) *a = v; } template <class I, class O> O copy(I a, I b, O o) { for (; a != b; ++a, ++o) *o = *a; return o; } }
+#include <cstdint>
+namespace std { template <class E> class initializer_list { const E* b; __SIZE_TYPE__ n; constexpr initializer_list(const E* x, __SIZE_TYPE__ y) : b(x), n(y) {} public: constexpr initializer_list() : b(nullptr), n(0) {} constexpr const E* begin() const { return b; } constexpr const E* end() const { return b + n; } };
+template <class T> inline T max(initializer_list<T> l) { const T* p = l.begin(); T m = *p; for (++p; p != l.end(); ++p) m = m < *p ? *p : m; return m; } }
+namespace std { template <class T> inline void swap(T& a, T& b) { T t = a; a = b; b = t; } template <class I, class N, class V> inline I fill_n(I a, N n, const V& v) { for (; n > 0; --n, ++a) *a = v; return a; } template <class I, class N, class O> inline O copy_n(I a, N n, O o) { for (; n > 0; --n, ++a, ++o) *o = *a; return o; } template <class T> inline T min(initializer_list<T> l) { const T* p = l.begin(); T m = *p; for (++p; p != l.end(); ++p) m = *p < m ? *p : m; return m; } }

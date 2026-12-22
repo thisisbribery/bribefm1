@@ -264,7 +264,9 @@ static void con_kitclear(void)
 
 static void con_status(void)
 {
+#if !BRIBE_ONLY
     const engine_t *e = ENGINES[TSEL->eng_req % NENGINES];
+#endif
     con_puts("felucca ");
     con_puts(FELUCCA_VERSION);
     con_puts("\r\n");
@@ -278,10 +280,13 @@ static void con_status(void)
     con_kv("cpu2", fm1_c1_on);                          /* the second core renders parts (hal/fm1_cpu1.h) */
     con_kv("cpu2_gave_up", fm1_c1_gave_up);             /* 1: it misread a job, 2: one timed out (then one core) */
     con_kv("cpu2_bad", (int32_t)fm1_c1_mb.bad);
+#if !BRIBE_ONLY
     con_kv("cpu2_blocks", (int32_t)c1_blocks);          /* blocks it took parts of (fx.c mix_block) */
+#endif
     con_kv("cpu2_wait_max_us", (int32_t)(fm1_c1_wait_max / 24u));
     con_kv("cpu2_stack", (int32_t)fm1_cpu1_stack_used());
 #endif
+#if !BRIBE_ONLY
     con_kv("voices_given_up", (int32_t)voice_kills);
     con_kv("track", (int32_t)song.sel + 1);
     con_kv("batt_raw", song.batt_raw);
@@ -293,6 +298,7 @@ static void con_status(void)
     con_puts("\r\n");
     con_kv("bpm", song.g[G_BPM]);
     con_kv("playing", song.playing);
+#endif
     con_kv("boots", (int32_t)felucca_dbg.boots);
     con_kv("usb_resets", (int32_t)usb.resets);
     con_kv("usb_sof", (int32_t)usb.sof_seen);
@@ -520,6 +526,9 @@ static void con_tribebench(const char *p);
 static void con_tribestat(void);
 static void con_tribeclear(void);
 static void con_tribe(const char *p);
+#ifdef ENGINE_BENCH
+static int con_eng(const char **p);
+#endif
 #endif
 static void con_poly(void);
 static void con_cpu2(int on);
@@ -626,6 +635,10 @@ static void con_exec(const char *p)
     }
 #endif
 #ifdef TRIBE_BENCH
+#ifdef ENGINE_BENCH
+    else if (con_eng(&p))
+        ;
+#endif
     else if (con_word(&p, "tribebench"))
         con_tribebench(p);
     else if (con_word(&p, "tribestat"))
@@ -635,6 +648,7 @@ static void con_exec(const char *p)
     else if (con_word(&p, "tribe"))
         con_tribe(p);
 #endif
+#if !BRIBE_ONLY
     else if (con_word(&p, "poly"))
         con_poly();
     else if (con_word(&p, "cpu2on"))
@@ -643,6 +657,7 @@ static void con_exec(const char *p)
         con_cpu2(0);
     else if (con_word(&p, "dual"))
         con_dual();
+#endif
     else if (con_word(&p, "reboot"))
         con_reboot();
     else if (con_word(&p, "dbg"))
@@ -651,8 +666,10 @@ static void con_exec(const char *p)
         con_crash();
     else if (con_word(&p, "inp"))
         con_inp();
+#if !BRIBE_ONLY
     else if (con_word(&p, "params"))
         con_params();
+#endif
 #if BOARD_SMK37
     else if (con_word(&p, "smk"))
         con_smk();
