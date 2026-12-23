@@ -29,7 +29,9 @@ extern "C" void eng_set_alt(uint32_t a) { eng_alt = a; }
 constexpr int kWords303 = 2 * tb303::wavetables::kNumTables * (tb303::wavetables::kLength + 4);
 #ifndef ENG_HOST
 BIG static uint32_t tables303[kWords303];
-const float* tb303_tables_at = (const float*)k303Tables;
+extern const float tb303_scale;
+const float tb303_scale = k303Scale;
+const int16_t* tb303_tables_at = k303Tables;
 BIG float tb303_silence[2052];
 #endif
 
@@ -223,7 +225,7 @@ extern "C" void eng_tables(int ram) {
 	if (ram)
 		for (int i = 0; i < kWords303; i++)
 			tables303[i] = k303Tables[i];
-	tb303_tables_at = ram ? (const float*)tables303 : (const float*)k303Tables;
+	tb303_tables_at = ram ? (const int16_t*)tables303 : k303Tables;
 #endif
 }
 extern "C" uint32_t eng_size(int k) { return k == 0 ? sizeof(drum_synth::Voice) : k == 1 ? sizeof(Slot) : k == 2 ? sizeof(tb303::Open303) : 0; }

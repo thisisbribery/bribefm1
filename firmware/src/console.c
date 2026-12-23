@@ -320,6 +320,7 @@ static void con_status(void)
         con_kv("bribe_late", (int32_t)bribe_late(&worst));
         con_kv("bribe_late_worst", (int32_t)worst);
         con_kv("bribe_margin", bribe_margin());
+        con_kv("bribe_cut", (int32_t)bribe_cut());
         con_kv("bribe_most_voices", bribe_most());
 #if BRIBE_PROFILE
         con_kv("most_event_ns", (int32_t)bribe_spent(6));
@@ -559,6 +560,14 @@ static void con_padtest(void)
 #endif
 
 static void con_bench(void);
+#ifdef OSC_BENCH             /* BRIBERSAW and the DX7, a speed test (bench/osc) */
+int osc_count(void);
+const char *osc_name(int i);
+void osc_boot(void);
+void osc_time(int i, uint32_t *out, void (*feed)(void));
+const int32_t *osc_sound(int i, int h);
+static int con_osc(const char **p);
+#endif
 #ifdef TRIBE_BENCH
 static void con_tribebench(const char *p);
 static void con_tribestat(void);
@@ -659,6 +668,10 @@ static void con_exec(const char *p)
         tribe_prof_sound[0] = tribe_prof_sound[1] = tribe_prof_mix = 0;
         tribe_prof_prepare[0] = tribe_prof_prepare[1] = tribe_prof_block[0] = tribe_prof_block[1] = 0;
     }
+#endif
+#ifdef OSC_BENCH
+    else if (con_osc(&p))
+        ;
 #endif
 #ifdef TRIBE_BENCH
 #ifdef ENGINE_BENCH

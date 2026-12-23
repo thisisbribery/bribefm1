@@ -70,6 +70,9 @@ struct Settings {
 	DriveType driveType = DriveType::WARM;
 	Click clickType = Click::THUD;
 
+	bool operator==(const Settings& o) const {
+		return sweep == o.sweep && sweepTime == o.sweepTime && punch == o.punch && fold == o.fold && grit == o.grit && drive == o.drive && click == o.click && clickTone == o.clickTone && bend == o.bend && bendTime == o.bendTime && decay == o.decay && hold == o.hold && sub == o.sub && crush == o.crush && snap == o.snap && wave == o.wave && driveType == o.driveType && clickType == o.clickType;
+	}
 };
 
 /// How long the amp decay takes to fall 60 dB at a decay setting (0 to 1), in seconds. 1000 s where it holds.

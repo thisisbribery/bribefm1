@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// What drum_synth.cpp hooks in that this speed test leaves out (GIN, ULTRAKIK, RINGS, TIA/IIA), and the
+// What drum_synth.cpp hooks in that this speed test leaves out (RINGS, the Deluge's own kits and presets), and the
 // Deluge's lookup tables that the engines and filters read.
 #include <cstdint>
 extern "C" {
-void _ZN6deluge3dsp10drum_synth3xia5resetERNS2_8TiaStateE() {}
 void _ZN6deluge3dsp10drum_synth5rings6renderERNS2_5VoiceERKNS2_8SettingsEjPii() {}
 void _ZN6deluge3dsp10drum_synth5rings5levelERKNS2_5VoiceE() {}
-void _ZN6deluge3dsp10drum_synth8ultrakik11holdSecondsEf() {}
-void _ZN6deluge3dsp10drum_synth8ultrakik15ampDecaySecondsEf() {}
-void _ZN6deluge3dsp10drum_synth3gin5Voice6renderERKNS2_8SettingsEjPii() {}
-void _ZN6deluge3dsp10drum_synth3xia6renderERNS2_8TiaStateERKNS2_11TiaSettingsEbbPi() {}
-void _ZNK6deluge3dsp10drum_synth3gin5Voice5quietEv() {}
-void _ZN6deluge3dsp10drum_synth8ultrakik5Voice6renderERKNS2_8SettingsEjfPii() {}
-void _ZN6deluge3dsp10drum_synth3xia6renderERNS2_8IiaStateERKNS2_11IiaSettingsEbbPi() {}
 void _ZN6deluge3dsp10drum_synth5rings5resetERNS2_5VoiceE() {}
-void _ZN6deluge3dsp10drum_synth3xia5resetERNS2_8IiaStateE() {}
-void _ZN6deluge3dsp10drum_synth3xia14phaseIncrementEi() {}
-void _ZN6deluge3dsp10drum_synth8ultrakik5Voice5resetEv() {}
-void _ZN6deluge3dsp10drum_synth3gin9levelGainEf() {}
 void _ZN6deluge3dsp10drum_synth5rings7triggerERNS2_5VoiceE() {}
-void _ZN6deluge3dsp10drum_synth3gin5Voice5resetEv() {}
 extern const uint32_t _ZN6deluge3dsp10drum_synth13kNumTribeKitsE[4]; const uint32_t _ZN6deluge3dsp10drum_synth13kNumTribeKitsE[4] = {0};
 extern const uint32_t _ZN6deluge3dsp10drum_synth3gin5kKitsE[4]; const uint32_t _ZN6deluge3dsp10drum_synth3gin5kKitsE[4] = {0};
 extern const uint32_t _ZN6deluge3dsp10drum_synth8ultrakik8kPresetsE[4]; const uint32_t _ZN6deluge3dsp10drum_synth8ultrakik8kPresetsE[4] = {0};

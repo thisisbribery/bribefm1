@@ -228,6 +228,8 @@ def build_app():
     eng = os.environ.get("ENGINE_BENCH") == "1"      # the five engines' speed test (with BRIBE_ONLY=1 TRIBE_BENCH=1)
     if eng:
         flags.append("-DENGINE_BENCH=1")
+    if os.environ.get("OSC_BENCH") == "1":
+        flags.append("-DOSC_BENCH=1")
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
     if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
@@ -283,13 +285,19 @@ def build_app():
         voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
             SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
             SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
-            *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog", "brash101")],
+            *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "gin", "ultrakik", "xia", "brophet", "broog", "brash101")],
             *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp",
             *[fd / (f + ".cpp") for f in ("filter_set", "lpladder", "hpladder", "svf")])]
-        tribe = [o for _, o in voice[1:]] + [OUT / "eng_transients.o"]
-        tc_all(*[("pi32v2/bin/clang++", *kflags, f, "-o", o) for f, o in voice],
+        if os.environ.get("OSC_BENCH") == "1":   # BRIBERSAW and the DX7: a speed test (bench/osc)
+            dx = SRC / "bench" / "src_dx"
+            voice += [(f, OUT / ("osc_" + f.stem + ".o")) for f in (SRC / "bench" / "osc" / "osc_bench.cpp", SRC / "bench" / "osc" / "saws.cpp",
+                      *[dx / (n + ".cpp") for n in ("EngineMkI", "fm_core", "fm_op_kernel", "env", "pitchenv", "dx7note", "math_lut")])]
+        tribe = [o for _, o in voice[1:]] + [OUT / "eng_transients.o", OUT / "eng_xia_tables.o"]
+        tc_all(*[("pi32v2/bin/clang++", *(["-Ibench/src_dx"] if o.name.startswith("osc_") else []), *kflags, f, "-o", o) for f, o in voice],
                ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
-                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"))
+                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"),
+               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
+                ed / "drum_synth" / "xia_tables.c", "-o", OUT / "eng_xia_tables.o"))
     else:
         tc("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o")
     tc("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o", OUT / "bruno106_osc.o")
@@ -308,13 +316,15 @@ def build_app():
         eflags.insert(-1, "-fdata-sections")
         ed = SRC / "bench" / "src_eng" / "dsp"
         esrc = [SRC / "bench" / "bench_engines.cpp", SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
-                *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "brophet", "broog", "brash101")],
+                *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "gin", "ultrakik", "xia", "brophet", "broog", "brash101")],
                 *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp"]
         objs = [OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o") for f in esrc]
         tc_all(*[("pi32v2/bin/clang++", *eflags, f, "-o", o) for f, o in zip(esrc, objs)],
                ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
-                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"))
-        tribe = [OUT / "tribe.o", *objs, OUT / "eng_transients.o"]
+                ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"),
+               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
+                ed / "drum_synth" / "xia_tables.c", "-o", OUT / "eng_xia_tables.o"))
+        tribe = [OUT / "tribe.o", *objs, OUT / "eng_transients.o", OUT / "eng_xia_tables.o"]
     tc("pi32v2/bin/ld", *(("--gc-sections", "-e", "_start") if ONLY else ()), "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o", OUT / "fm1_isr.o",
        *([OUT / "fm1_cpu1.o"] if CPU2 else []), OUT / "felucca.o", OUT / "bribe_voice.o", OUT / "bruno106_osc.o", *tribe,
        *(("/opt/jieli/pi32v2/lib/r3/libm.a",) if eng or kit or os.environ.get("HWMATH") == "1" else ()),   # exp, log, pow on the float unit (r3)

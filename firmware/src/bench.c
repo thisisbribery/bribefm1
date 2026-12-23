@@ -104,6 +104,46 @@ static void con_reboot(void)
     fm1_reboot();
 }
 
+#ifdef OSC_BENCH
+/* osct FROM TO: BRIBERSAW and the DX7 (bench/osc): ns the note's start, ps a sample the mean and the worst half; oscs I HALF: the sound */
+static void osc_feed(void) { fm1_wdt_feed(); }
+static int con_osc(const char **pp)
+{
+    const char *p = *pp;
+    int ok = 1;
+    uint32_t i, to, k, o[3];
+    static int booted;
+    if (con_word(&p, "osct")) {
+        if (!booted)
+            osc_boot(), booted = 1;
+        i = con_num(&p, &ok);
+        to = con_num(&p, &ok);
+        for (; i < to && i < (uint32_t)osc_count(); i++) {
+            osc_time((int)i, o, osc_feed);
+            con_puts("o "); con_dec((int32_t)i); con_puts(" "); con_puts(osc_name((int)i));
+            con_puts(" "); con_dec((int32_t)(o[0] * 125u / 3u));
+            for (k = 1; k < 3u; k++) {
+                con_puts(" "); con_dec((int32_t)((uint64_t)o[k] * 125000u / 3u / 64u));
+            }
+            con_puts("\r\n");
+        }
+    } else if (con_word(&p, "oscs")) {
+        const int32_t *x;
+        if (!booted)
+            osc_boot(), booted = 1;
+        i = con_num(&p, &ok);
+        x = osc_sound((int)i, (int)con_num(&p, &ok));
+        con_puts("s ");
+        for (k = 0; k < 64u; k++)
+            con_hex((uint32_t)x[k], 8);
+        con_puts("\r\n");
+    } else
+        return 0;
+    con_puts("bench done\r\n");
+    *pp = p;
+    return 1;
+}
+#endif
 #ifdef TRIBE_BENCH
 static uint32_t tb_late, tb_shed, tb_under;
 static void con_tribeclear(void)                         /* the counts from here on */

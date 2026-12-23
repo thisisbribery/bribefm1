@@ -1,0 +1,40 @@
+/*
+ * Copyright 2014 Pascal Gauthier.
+ * Copyright 2012 Google Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include "aligned_buf.h"
+#include "fm_core.h"
+#include "fm_op_kernel.h"
+
+class EngineMkI : public FmCore {
+public:
+	EngineMkI();
+
+	void render(int32_t* output, int n, FmOpParams* params, int algorithm, int32_t* fb_buf,
+	            int32_t feedback_shift) override;
+
+	/// render()'s tables, made from the stock ones so the output is the same bit for bit: the log sine over half a
+	/// wave (the mirrored quarter baked in), and the exp table read backwards with its 4096 added
+	struct Tables {
+		uint16_t sinLogHalf[2048];
+		uint16_t sinExpRev[1024];
+	};
+
+private:
+	Tables tables_;
+};

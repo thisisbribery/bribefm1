@@ -4,18 +4,29 @@
 set -e; cd "$(dirname "$0")/.."
 D=${1:-~/research/bribeluge/firmware/.claude/worktrees/fm1-voices}/src/deluge; T=bench/src_eng
 rm -rf $T; mkdir -p $T/dsp/{drum_synth,filter,tb303} $T/model/mod_controllable/filters
-cp $D/dsp/drum_synth/*.h $D/dsp/drum_synth/{drum_synth,brash101,broog,brophet,bruno106,cyc}.cpp $D/dsp/drum_synth/drum_synth_transients.c $T/dsp/drum_synth/
+cp $D/dsp/drum_synth/*.h $D/dsp/drum_synth/{drum_synth,brash101,broog,brophet,bruno106,cyc,gin,ultrakik,xia}.cpp $D/dsp/drum_synth/{drum_synth_transients,xia_tables}.c $T/dsp/drum_synth/
 cp $D/dsp/filter/{filter,voice_feedback,broog,brophet,bruno106,bruno106_core}.h $D/dsp/filter/{broog,brophet,bruno106}.cpp $T/dsp/filter/
 cp $D/dsp/tb303/open303.{h,cpp} $T/dsp/tb303/; cp $D/dsp/stereo_sample.h $T/dsp/ 
 cp $D/model/mod_controllable/filters/filter_config.h $T/model/mod_controllable/filters/
 cp bench/src_tribe/dsp/drum_synth/{tribe,sine_q31}.h $T/dsp/drum_synth/      # (TRIBE as it already runs here)
-sed -i '' '/operator==(const Settings&) const = default/d' $T/dsp/drum_synth/{gin,ultrakik}.h
+python3 - <<'E'
+# C++17 has no defaulted ==: the same thing written out
+import re
+from pathlib import Path
+for f in ('gin', 'ultrakik'):
+    p = Path('bench/src_eng/dsp/drum_synth/' + f + '.h'); s = p.read_text()
+    a = s.index('struct Settings {'); line = '	bool operator==(const Settings&) const = default;'; b = s.index(line, a)
+    names = re.findall(r'^\t\w+ (\w+)(?: = [^;]+)?;', s[a:b], re.M)
+    assert len(names) == {'gin': 18, 'ultrakik': 18}[f], (f, names)
+    s = s[:b] + '	bool operator==(const Settings& o) const {\n		return ' + ' && '.join(n + ' == o.' + n for n in names) + ';\n	}' + s[b + len(line):]
+    p.write_text(s)
+E
 python3 - <<'P'
 from pathlib import Path
 p = Path('bench/src_eng/dsp/tb303/open303.cpp'); s = p.read_text()
 a = s.index('constexpr int32_t kStride = kLength + 4;'); d = s.index('const float* get(Wave wave, int32_t table) {'); e = s.index('} // namespace wavetables', d)
-fm = '''#ifdef BRIBE_FM1
-struct Row { int32_t w; const float* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
+fm = '''#if defined(BRIBE_FM1) || defined(T303_READY)
+struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {
@@ -23,12 +34,26 @@ void ensureBuilt() {
 	               leakyCoeff(60.f, Open303::kSampleRate), leakyCoeff(400.f, Open303::kSampleRate)};
 }
 bool built() { return true; }
-const float* get(Wave wave, int32_t table) { return tables[wave][table]; }
 #else
 '''
 s = s[:a] + fm + s[a:e] + '#endif\n' + s[e:]
 s = s.replace('#include <complex>\n', '#ifndef BRIBE_FM1\n#include <complex>\n#endif\n')
-s = s.replace('namespace deluge::dsp::tb303 {', '#ifdef BRIBE_FM1\nextern const float* tb303_tables_at; ///< the wave tables: in the flash, or a copy in RAM\nextern float tb303_silence[];\n#endif\nnamespace deluge::dsp::tb303 {', 1)
+s = s.replace('namespace deluge::dsp::tb303 {', '#if defined(BRIBE_FM1) || defined(T303_READY)\nextern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM\nextern const float tb303_scale;\nextern int16_t tb303_silence[];\n#endif\nnamespace deluge::dsp::tb303 {', 1)
+s = s.replace('''/// Linear interpolation into a wavetable
+''', '''#if defined(BRIBE_FM1) || defined(T303_READY)
+using Wavetable = const int16_t*;
+[[gnu::always_inline]] inline float readTable(const int16_t* table, int32_t index, float frac) {
+	const int32_t a = table[index];
+	return ((float)a + frac * (float)(table[index + 1] - a)) * tb303_scale;
+}
+#else
+using Wavetable = const float*;
+#endif
+/// Linear interpolation into a wavetable
+''', 1)
+for v in ('wave', 'saw', 'square'):
+    assert s.count('const float* ' + v + ' = wavetables::') == 1, v
+    s = s.replace('const float* ' + v + ' = wavetables::', 'const Wavetable ' + v + ' = wavetables::')
 p.write_text(s)
 P
 python3 tools/eng_fm1_paths.py

@@ -18,7 +18,7 @@ enum {
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
-#define BRIBE_SETUP_VERSION 2
+#define BRIBE_SETUP_VERSION 3
 #define BRIBE_SETUP_MOST 360
 #define BRIBE_PORTAMENTO 30     /* the Deluge's UNPATCHED_PORTAMENTO */
 #ifndef BRIBE_HALF
@@ -36,6 +36,7 @@ int bribe_room(void);                      /* whether another USB packet's bytes
 void bribe_reset(int likeDeluge);
 int bribe_render(int32_t *l, int32_t *r, uint32_t n);
 void bribe_shed(void);
+uint32_t bribe_cut(void); /* notes let go early to keep up */
 int bribe_voices(void);
 int bribe_most(void);                      /* since last asked */
 uint32_t bribe_generation(void);           /* the settings that are in, 0 none */

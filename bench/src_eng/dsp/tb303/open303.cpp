@@ -36,9 +36,10 @@
 #pragma GCC optimize("no-unswitch-loops", "no-tree-slp-vectorize")
 #endif
 
-#ifdef BRIBE_FM1
-extern const float* tb303_tables_at; ///< the wave tables: in the flash, or a copy in RAM
-extern float tb303_silence[];
+#if defined(BRIBE_FM1) || defined(T303_READY)
+extern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM
+extern const float tb303_scale;
+extern int16_t tb303_silence[];
 #endif
 namespace deluge::dsp::tb303 {
 
@@ -72,6 +73,15 @@ float envelopeCoeff(float timeMs, float sampleRate) {
 	return p * std::bit_cast<float>((whole + 127) << 23);
 }
 
+#if defined(BRIBE_FM1) || defined(T303_READY)
+using Wavetable = const int16_t*;
+[[gnu::always_inline]] inline float readTable(const int16_t* table, int32_t index, float frac) {
+	const int32_t a = table[index];
+	return ((float)a + frac * (float)(table[index + 1] - a)) * tb303_scale;
+}
+#else
+using Wavetable = const float*;
+#endif
 /// Linear interpolation into a wavetable
 [[gnu::always_inline]] inline float readTable(const float* table, int32_t index, float frac) {
 	return table[index] + frac * (table[index + 1] - table[index]);
@@ -91,8 +101,8 @@ SweepCoeffs sweepCoeffs{};
 
 namespace wavetables {
 namespace {
-#ifdef BRIBE_FM1
-struct Row { int32_t w; const float* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
+#if defined(BRIBE_FM1) || defined(T303_READY)
+struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {
@@ -100,7 +110,6 @@ void ensureBuilt() {
 	               leakyCoeff(60.f, Open303::kSampleRate), leakyCoeff(400.f, Open303::kSampleRate)};
 }
 bool built() { return true; }
-const float* get(Wave wave, int32_t table) { return tables[wave][table]; }
 #else
 constexpr int32_t kStride = kLength + 4; // 4 extra samples so interpolation never wraps
 
@@ -725,7 +734,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				}
 				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
 				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
-				const float* wave = wavetables::tables[waveOnly][table];
+				const Wavetable wave = wavetables::tables[waveOnly][table];
 
 				ladder.step();
 				float out = 0.f;
@@ -793,8 +802,8 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				// holds them under 22 kHz: from 11 kHz at the bottom of each octave.
 				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
 				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
-				const float* saw = wavetables::tables[wavetables::SAW][table];
-				const float* square = wavetables::tables[wavetables::SQUARE][table];
+				const Wavetable saw = wavetables::tables[wavetables::SAW][table];
+				const Wavetable square = wavetables::tables[wavetables::SQUARE][table];
 
 				if (fmOn) {
 					float swing = clampTo(fmDepth * fmLast, -8.f, 8.f);

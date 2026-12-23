@@ -14,6 +14,9 @@ static uint32_t bribe_linked(void)                     /* a Deluge is linked (it
 {
     return bribe_ever && fm1_ms - bribe_heard_at < 1500u;
 }
+#if BRIBE_ONLY
+extern volatile uint32_t kit_job_sum, kit_job_halves;   /* audio.c */
+#endif
 static void bribe_service(void)
 {
     static uint32_t seen, sent_at;
@@ -25,6 +28,15 @@ static void bribe_service(void)
     }
     if (bribe_ever && fm1_ms - bribe_heard_at < 500u && fm1_ms - sent_at >= 100u) {
         uint32_t load = song.cpu_q8 * 100u / 256u;
+#if BRIBE_ONLY
+        static uint32_t kit_sum;                        /* the second core's load since the last one */
+        static uint32_t kit_halves;
+        uint32_t sum = kit_job_sum, halves = kit_job_halves, second = 0;
+        if (halves > kit_halves && sum > kit_sum)
+            second = (sum - kit_sum) / (halves - kit_halves) * 100u / (HALF_FRAMES * 544u);
+        kit_sum = sum;
+        kit_halves = halves;
+#endif
         uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(),
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
                        (uint8_t)(bribe_kit_generation() & 0x7Fu), /* the kit rows' settings that are in */
@@ -34,6 +46,9 @@ static void bribe_service(void)
                        BRIBE_SETUP_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(),
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
                        (uint8_t)bribe_second_generation(), (uint8_t)bribe_303_generation(), /* the mono track, the 303 */
+#endif
+#if BRIBE_ONLY
+                       (uint8_t)(second > 127u ? 127u : second), (uint8_t)(bribe_cut() & 0x7Fu),
 #endif
                        0xF7};
         sent_at = fm1_ms;

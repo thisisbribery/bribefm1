@@ -8,3 +8,5 @@ namespace std { using ::sin; using ::cos; using ::exp; using ::log; using ::sinh
 #ifndef INFINITY
 #define INFINITY __builtin_inff()
 #endif
+extern "C" { float copysignf(float, float); }
+namespace std { inline float copysign(float a, float b) { return copysignf(a, b); } }

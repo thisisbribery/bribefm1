@@ -71,6 +71,9 @@ struct Settings {
 	float eqGain;       ///< -40 to +40 dB, 0.5 = flat
 	float level;        ///< Output gain before the clipper, linear: see levelGain()
 
+	bool operator==(const Settings& o) const {
+		return wave == o.wave && modMode == o.modMode && noiseFilter == o.noiseFilter && noiseEnv == o.noiseEnv && toneAttack == o.toneAttack && toneDecay == o.toneDecay && modRate == o.modRate && modAmount == o.modAmount && noiseFreq == o.noiseFreq && noiseQ == o.noiseQ && noiseAttack == o.noiseAttack && noiseDecay == o.noiseDecay && burstSpacing == o.burstSpacing && mix == o.mix && drive == o.drive && eqFreq == o.eqFreq && eqGain == o.eqGain && level == o.level;
+	}
 };
 
 /// GIN's Level control, 0 to 1, as a gain: 0.8 is about -2 dB, 1 is +10 dB

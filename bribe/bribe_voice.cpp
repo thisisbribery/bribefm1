@@ -433,6 +433,7 @@ BIG int32_t synthBuffer[3 * kBlock], rowBuffer[3 * kBlock]; ///< Each core its o
 /// Whether the synths' core has the time for another voice (bribe_render() keeps count), so notes make way for new ones
 /// before the sound breaks up
 bool roomFor(uint32_t ticks);
+volatile uint32_t cutSynth, cutKit; ///< Notes let go early to keep up, on each core (the Deluge says it's full)
 bool crowded(); ///< So little left that what's fading must go within a block
 struct Glide {
 	int32_t to;
@@ -1021,6 +1022,8 @@ int acquire() {
 		for (int s = 0; s < slots; s++)
 			if (voices[s].used && !fading(voices[s]) && (!worst || rating(*worst) < rating(voices[s])))
 				worst = &voices[s];
+		if (playing < limit && worst->env[0].state < RELEASE)
+			cutSynth = cutSynth + 1;
 		if (worst->started)
 			worst->env[0].release(FAST_RELEASE);
 		else
@@ -2019,8 +2022,11 @@ void shed() {
 	for (Voice& v : voices)
 		if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
 			worst = &v;
-	if (worst)
+	if (worst) {
+		if (worst->env[0].state < RELEASE)
+			cutSynth = cutSynth + 1;
 		worst->env[0].release(FAST_RELEASE);
+	}
 }
 int count() const {
 	int n = 0;
@@ -2751,8 +2757,10 @@ extern "C" void bribe_kit_job(uint32_t n) {
 			if (row.loaded && row.voices[0].used && row.voices[0].env[0].state < FAST_RELEASE
 			    && (!oldest || row.struck < oldest->struck))
 				oldest = &row;
-		if (oldest)
+		if (oldest) {
+			cutKit = cutKit + 1;
 			oldest->voices[0].env[0].release(FAST_RELEASE);
+		}
 	}
 #ifdef BRIBE_FM1
 	const uint32_t jobAt = bribe_ticks();
@@ -2898,6 +2906,7 @@ extern "C" void bribe_kit_job(uint32_t n) {
 	}
 #endif
 }
+extern "C" uint32_t bribe_cut(void) { return cutSynth + cutKit; }
 extern "C" uint32_t bribe_kit_generation(void) {
 	for (const Row& row : rows)
 		if (row.loaded)
