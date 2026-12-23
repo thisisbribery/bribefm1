@@ -2177,7 +2177,7 @@ static void drop(void) { // (what was half there goes)
 	ringAt = ringTo;
 	kAt = kTo;
 }
-extern "C" int bribe_room(void) { return (int)(kRing - (ringAt - ringFrom)) > 80; }
+extern "C" int bribe_room(void) { return (int)(kRing - (ringAt - ringFrom)) > 80 && (int)(kRing - (kAt - kFrom)) > 80; }
 extern "C" uint32_t bribe_messages(void) { return messages; }
 static void take(uint8_t b) {
 	static const uint8_t header[7] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x60};
@@ -2231,6 +2231,13 @@ static void take(uint8_t b) {
 		}
 		return;
 	case 8:
+		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
+		// here (a SETUP without its length was 32 KB copied over whatever comes after a buffer), or the message ends
+		if (b >= 0x40 || (b & 15) > BRIBE_MARK || ((b & 15) == BRIBE_TIME && b != BRIBE_TIME)) {
+			drop();
+			rx.state = 0;
+			return;
+		}
 		rx.to = (b & 15) == BRIBE_TIME ? 3 : ((b >> 4) & 1) ? 2 : 1;
 		put(b);
 		rx.left = kBytes[b & 15] + ((b >> 4) == 1 ? 1 : 0); // (a kit's: its row first)
@@ -2248,7 +2255,7 @@ static void take(uint8_t b) {
 		}
 		return;
 	case 10:
-		if (rx.length < BRIBE_SETUP_MOST + 1) {
+		if (rx.length < BRIBE_SETUP_MOST + (rx.to == 2)) { // (a row's: its number first)
 			put(b);
 			rx.length++;
 		}
