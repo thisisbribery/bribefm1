@@ -2406,7 +2406,9 @@ bool roomFor(uint32_t ticks) {
 	coreBegun += (int32_t)ticks;
 	return true;
 }
-bool crowded() { return (int32_t)coreTicks + coreBegun > (int32_t)(kHalfTicks * 50 / 100); }
+int32_t coreComing;                  ///< What the notes about to start will take: the last half may have been a quiet one
+constexpr int32_t kStartTicks = 960; ///< Starting a note, about 40 us
+bool crowded() { return (int32_t)coreTicks + coreBegun + coreComing > (int32_t)(kHalfTicks * 50 / 100); }
 } // namespace
 #ifdef BRIBE_FM1
 static uint32_t ticksNow() { return bribe_ticks(); }
@@ -2428,9 +2430,8 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 		// Everything due in the next block: knobs at its start, a note at the 16 samples it's nearest
 		uint32_t until = std::min<uint32_t>(n - done, kBlock);
 		spare = 99;
-		const bool full = crowded(); // (then a note starts with the nearest block, 0.7 ms off at most: a block in two costs a third more)
-		if (full && track.count() > 2) {
-			int coming = 0;
+		int coming = 0;
+		if (track.count() > 2) {
 			uint32_t time = pass.eventTime;
 			for (uint32_t at = pass.from; at != to; at += eventLength(at)) {
 				const uint8_t type = ring[at & (kRing - 1)];
@@ -2441,11 +2442,13 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 				else if ((type & 0x70) == mine && (type & 15) == BRIBE_NOTE_ON && (int32_t)(time - sampleTime - done) + delay < (int32_t)until)
 					coming++;
 			}
-			if (coming > 2) {
-				const int gone = track.makeWay(coming);
-				coreBegun -= gone * (int32_t)track.voiceTicks;
-				spare = gone > 2 ? 2 : 99;
-			}
+		}
+		coreComing = coming > 2 ? coming * ((int32_t)track.voiceTicks + kStartTicks) : 0;
+		const bool full = crowded(); // (then a note starts with the nearest block, 0.7 ms off at most: a block in two costs a third more)
+		if (full && coming > 2) {
+			const int gone = track.makeWay(coming);
+			coreBegun -= gone * (int32_t)track.voiceTicks;
+			spare = gone > 2 ? 2 : 99;
 		}
 		while (pass.from != to) {
 			const uint32_t at = pass.from, length = eventLength(at);
@@ -2507,6 +2510,7 @@ now:
 			synEvents += ticksNow() - eventAt;
 			pass.from = at + length;
 		}
+		coreComing = 0;
 		track.glide(until);
 		synBlocks += (uint32_t)track.count();
 		if (track.loaded)

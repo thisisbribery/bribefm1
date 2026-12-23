@@ -299,6 +299,11 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
     if (p & FM1_AUDIO_HALF) {
         uint32_t half = fm1_audio_free_half(), b, us;
         int32_t *o = &abuf[half * HALF_WORDS];
+#if BRIBE_ONLY
+        fm1_audio_ack_half();                           /* now: a render that runs over is then followed by the next half at
+                                                         * once. Acknowledged at the end, the next half's request went too and
+                                                         * its 64 frames were never made */
+#endif
         if (shed_req) {
             shed_req = 0;
 #if FELUCCA_UAC_STEMS
@@ -342,7 +347,9 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
 #endif
             audio_block(o + 2u * b, CTL);
         }
+#if !BRIBE_ONLY
         fm1_audio_ack_half();
+#endif
         audio_halves++;
         us = shed_check(fm1_ticks() - t0);
         if (us > audio_max_us)

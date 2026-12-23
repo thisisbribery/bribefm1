@@ -88,11 +88,12 @@ static struct {
 #define UA_N 512u                /* ring, frames (16-bit L | R << 16); a power of two */
 #if BRIBE_ONLY
 /* The Deluge's voices are made a half ahead (audio.c bribe_halves), so a whole half enters the ring at the start of the
- * interrupt, whatever the render costs: the fill measured there is what was left at the emptiest, and it only has to
- * cover the interrupt starting late (24 frames: 540 us) */
-#define UA_PRIME 48u
-#define UA_LO 24u
-#define UA_HI 72u
+ * interrupt, whatever the render costs: the fill measured there is what was left at the emptiest. It has to hold a whole
+ * packet (45): a half that takes a little too long starts the next one late, and the packet that comes up meanwhile was
+ * short with less (24: 3 slips in 4 bars of a full set). So up to 1 ms over is caught up, not heard */
+#define UA_PRIME 72u
+#define UA_LO 48u
+#define UA_HI 96u
 #else
 #define UA_PRIME 104u            /* silence ahead of the first rendered frame */
 #define UA_LO 80u                /* a render may start late: keep a packet and more in hand */
