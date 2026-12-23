@@ -429,6 +429,19 @@ static void con_inp(void)
 
 static void con_crash(void)
 {
+#if BRIBE_HOT
+    if (fm1_again.magic == FM1_AGAIN_MAGIC) {              /* faults it got over (hal/fm1_irq.h) */
+        uint32_t i;
+        con_kv("again", (int32_t)fm1_again.count);
+        con_kx("again_pc", fm1_again.pc);
+        con_kv("again_ms", (int32_t)fm1_again.uptime_ms);
+        con_kv("again_differs", (int32_t)fm1_again.differs);
+        for (i = 0; i < 16u; i++)
+            con_kx("r", fm1_again.regs[i]);
+        for (i = 0; i < 4u; i++)
+            con_kx("code", fm1_again.code[i]);
+    }
+#endif
     if (fm1_crash.magic != FM1_CRASH_MAGIC) {
         con_puts("no crash record\r\n");
         return;

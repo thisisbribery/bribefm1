@@ -53,6 +53,18 @@ typedef struct {
  * fold the magic check away. */
 fm1_crash_t fm1_crash __attribute__((section(".noinit")));
 
+#if BRIBE_HOT
+/* The synths' code runs from RAM on core 0 (bribe/app_bribe.ld), and core 0 faults in it now and then under load, with
+ * nothing wrong at the place (two records, 2026-12-23). So the instruction is tried again first, and what it looked like
+ * is kept: `crash` on the console */
+#define FM1_AGAIN_MAGIC 0x4147414Eu          /* "AGAN" */
+typedef struct {
+    uint32_t magic, count, pc, emu, uptime_ms, differs, regs[16], code[4];
+} fm1_again_t;
+fm1_again_t fm1_again __attribute__((section(".noinit")));
+extern uint32_t _hot_start[], _hot_end[], _hot_load[];
+#endif
+
 extern const char fm1_fatal_stubs[];
 static void fm1_fault(const fm1_crash_t *c);   /* application: report, then reset */
 
@@ -120,6 +132,41 @@ void fm1_fault_c(uint32_t *f)
         __asm__ volatile("csync" ::: "memory");
         for (;;)
             ;
+    }
+#endif
+#if BRIBE_HOT
+    if (!in_fault && f[19] - (uint32_t)(uintptr_t)fm1_fatal_stubs == 12u && FM1_EMU_MSG == 1u
+        && f[16] - (uint32_t)(uintptr_t)_hot_start < (uint32_t)((uintptr_t)_hot_end - (uintptr_t)_hot_start) - 16u) {
+        static uint32_t last_at, tries;
+        uint32_t at = *(volatile uint32_t *)0x10804u;
+        tries = at - last_at < 24000u ? tries + 1u : 0u;   /* (within a millisecond) */
+        last_at = at;
+        if (fm1_again.magic != FM1_AGAIN_MAGIC) {
+            fm1_again.magic = FM1_AGAIN_MAGIC;
+            fm1_again.count = 0;
+        }
+        if (!tries) {
+            const uint32_t *ram = (const uint32_t *)((f[16] & ~3u) - 32u);
+            const uint32_t *flash = _hot_load + (ram - _hot_start);
+            fm1_again.count++;
+            fm1_again.pc = f[16];
+            fm1_again.emu = FM1_EMU_MSG;
+            fm1_again.uptime_ms = at / 24000u;
+            for (i = 0; i < 16u; i++)
+                fm1_again.regs[i] = f[i];
+            for (i = 0; i < 4u; i++)
+                fm1_again.code[i] = ram[6u + i];
+            fm1_again.differs = 0;
+            for (i = 0; i < 12u; i++)
+                fm1_again.differs += ram[i] != flash[i];
+        }
+        if (tries < 3u) {
+            FM1_EMU_MSG = 0xFFFFFFFFu;
+            f[23] = f[16];                     /* for fm1_fatal_common: {psr, rets, reti} */
+            f[24] = f[25];
+            f[25] = f[20];
+            return;
+        }
     }
 #endif
     fm1_irq_off();
