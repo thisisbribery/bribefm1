@@ -2286,6 +2286,7 @@ static struct {
 	bool any, set;
 	uint32_t eventTime;
 	uint32_t late, worst;
+	uint32_t quiet; ///< Halves since a note was late
 } clk;
 
 
@@ -2326,6 +2327,10 @@ static void clockAdvance(uint32_t n) {
 	sampleTime += n - (clk.fraction >> 26);
 	clk.fraction &= (1u << 26) - 1;
 	clk.count += n;
+	// A cable put back or a busy moment made notes late, and the margin grew for it. 8 s without one and it comes back, 2 ms
+	// a second: the Deluge times the way there twice a second, so what it sends ahead stays on the beat
+	if (++clk.quiet > 5500 && !(clk.quiet & 7) && clk.margin > (asDeluge ? BRIBE_HALF : BRIBE_MARGIN))
+		clk.margin--;
 	if (clk.count >= 66150 && clk.any) { // the least of the last 1.5 to 3 seconds
 		clk.count = 0;
 		const int32_t to = std::min(clk.best[0], clk.best[1]);
@@ -2468,6 +2473,7 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 				const uint8_t next = ring[(at + length) & (kRing - 1)];
 				if (over > 0 && over < 22050 && (next & 0x70) == mine && (next & 15) >= BRIBE_NOTE_ON && (next & 15) <= BRIBE_ALL_OFF) {
 					clk.late++;
+					clk.quiet = 0;
 					clk.worst = std::max<uint32_t>(clk.worst, (uint32_t)over);
 					clk.margin = std::min<int32_t>(clk.margin + over, BRIBE_MARGIN_MOST);
 				}
