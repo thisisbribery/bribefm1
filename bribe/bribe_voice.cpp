@@ -2298,9 +2298,13 @@ static void clockLook(uint32_t to) {
 		if ((ring[clk.seen & (kRing - 1)] & 15) == BRIBE_TIME) {
 			copyOut(b, clk.seen + 1, 5);
 			const int32_t d = (int32_t)(sampleTime - Bruno::get32(b));
+			if (b[0] & BRIBE_TIME_AHEAD) { // (a TIME of its own went before it)
+				clk.seen += eventLength(clk.seen);
+				continue;
+			}
 			if (!clk.set || d - clk.offset > 22050 || d - clk.offset < -22050) { // the first, or the Deluge began again
 				clk.offset = clk.best[0] = clk.best[1] = d;
-				clk.margin = asDeluge ? 128 : BRIBE_MARGIN;
+				clk.margin = asDeluge ? BRIBE_HALF : BRIBE_MARGIN;
 				clk.set = true;
 				clk.count = 0;
 			}
@@ -2388,8 +2392,8 @@ uint32_t* bribe_noise() { return &noiseState; } // (harness/fm1voice)
 /// Fades the note that's furthest gone: the FM-1 is running late
 extern "C" void bribe_shed(void) { (bruno.count() >= second.count() ? bruno : second).shed(); }
 
-// This core's time. A half is 2902 us; a note that would take it past kFull makes one of its own track's go
-constexpr uint32_t kHalfTicks = 69642;           ///< 128 / 44117.6 s at 24 MHz
+// This core's time. A half is 1451 us; a note that would take it past kFull makes one of its own track's go
+constexpr uint32_t kHalfTicks = BRIBE_HALF * 544; ///< A frame is 544 ticks of the 24 MHz
 constexpr uint32_t kFull = kHalfTicks * 70 / 100;
 static uint32_t coreTicks, coreCount; ///< The last half's, and the voices it had. Then those begun since
 static int32_t coreBegun;
@@ -2411,6 +2415,7 @@ static uint32_t ticksNow() { return 0; }
 int32_t bribe_second_out[BRIBE_HALF];
 #endif
 static uint32_t kitBack; ///< The half being made, of bribe_out and bribe_kit_out
+extern "C" { uint32_t bribe_mark[2]; }
 
 /// One of this core's tracks through n frames, reading the events that are its own. delay: what an event waits, plus its time
 static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uint32_t to, int32_t delay, int32_t* outL, int32_t* outR, uint32_t n) {
@@ -2477,6 +2482,11 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 now:
 			if ((type & 15) == BRIBE_NOTE_ON && spare-- <= 0)
 				break; // (the rest of the chord: the next block, 1.5 ms on, when the old one's gone)
+			if ((type & 15) == BRIBE_MARK) {
+				bribe_mark[kitBack] = done + (uint32_t)std::clamp<int32_t>(wait, 0, (int32_t)until - 1) + 1;
+				pass.from = at + length;
+				continue;
+			}
 			const uint32_t eventAt = ticksNow();
 			synStarts += (type & 15) == BRIBE_NOTE_ON;
 			if ((type & 15) == BRIBE_SETUP) {
@@ -2520,6 +2530,7 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 	clockLook(to);
 	const int32_t delay = clk.offset + clk.margin; // (as the other core has it: bribe_kit_start())
 	coreBegun = 0;
+	bribe_mark[kitBack] = 0;
 	synEvents = synStarts = synBlocks = 0;
 	Bruno* const tracks[2] = {&bruno, &second};
 	uint32_t ticks[2];

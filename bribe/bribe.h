@@ -11,7 +11,9 @@ enum { BRIBE_MSG_TRACKS = 1, BRIBE_MSG_PRESET = 2, BRIBE_MSG_EVENTS = 3, BRIBE_M
        BRIBE_MSG_SETUP_2 = 7, BRIBE_MSG_SETUP_303 = 8 };
 enum {
     BRIBE_TIME, BRIBE_NOTE_ON, BRIBE_NOTE_OFF, BRIBE_ALL_OFF, BRIBE_PATCHED, BRIBE_UNPATCHED, BRIBE_CABLE,
-    BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_CHOKE, BRIBE_SETUP = 15
+    BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_CHOKE,
+    BRIBE_MARK, /* the Deluge times us: the frame it plays at comes back marked (bribe_mark) */
+    BRIBE_SETUP = 15
 };
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
@@ -19,9 +21,12 @@ enum {
 #define BRIBE_SETUP_VERSION 2
 #define BRIBE_SETUP_MOST 360
 #define BRIBE_PORTAMENTO 30     /* the Deluge's UNPATCHED_PORTAMENTO */
-#define BRIBE_MARGIN 160        /* samples: an event arrives up to a half buffer (128) after the best one */
+#ifndef BRIBE_HALF
+#define BRIBE_HALF 64           /* frames: the FM-1's half buffer (core.h HALF_FRAMES) */
+#endif
+#define BRIBE_MARGIN (BRIBE_HALF + 32) /* samples: an event arrives up to a half buffer after the best one */
+#define BRIBE_TIME_AHEAD 0x40   /* in a TIME's first byte: what follows was sent before its time, so it says nothing of the clock */
 #define BRIBE_MARGIN_MOST 700
-#define BRIBE_HALF 128          /* frames: the FM-1's half buffer */
 #ifndef BRIBE_KIT
 #define BRIBE_KIT 0             /* 1: a TRIBE kit's rows too, on the second core (bribe_kit_job) */
 #endif
@@ -44,6 +49,7 @@ uint32_t bribe_spent(int k);
 #if BRIBE_KIT
 extern int32_t bribe_out[2][4][BRIBE_HALF];  /* as the stream's channels: the mono synth, the 303, the synth's left, right */
 extern int32_t bribe_kit_out[2][3][BRIBE_HALF];
+extern uint32_t bribe_mark[2];             /* per half made: the frame a MARK plays at, plus one; 0 none */
 void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: it makes bribe_kit_out[back] */
 void bribe_kit_job(uint32_t n);
 uint32_t bribe_kit_generation(void);       /* the rows' settings that are in, 0 none */

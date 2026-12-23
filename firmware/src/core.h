@@ -35,7 +35,11 @@ extern int32_t glo_transpose;
 /* NOTE PRIORITY (GLOBAL): the mono note the stack picks: 0 LAST (the last key played), 1 LOW (the lowest, the default), 2 HIGH.
  * Defined in voice.c; mono_pick reads it for every mono part. */
 extern uint8_t glo_note_prio;
+#if BRIBE_ONLY
+#define HALF_FRAMES 64           /* (the Deluge's voices: 1.45 ms, as each half is one of the waits on a note's way) */
+#else
 #define HALF_FRAMES 128          /* I2S half buffer: 2.9 ms at 44.1 kHz (a key waits 0..1 half, then plays 1 half later) */
+#endif
 #ifndef FELUCCA_FM4
 #define FELUCCA_FM4 0            /* the DIGITAL engine (eng_digital.c, four-operator FM): kept in the tree, not built
                                   * by default; replaced by FM6, its sounds convert (fm4_convert.c) */

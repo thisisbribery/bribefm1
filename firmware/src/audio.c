@@ -148,6 +148,7 @@ static void kit_run(uint32_t n)
     kit_job_most = d > kit_job_most ? d : kit_job_most;
 }
 #if BRIBE_ONLY
+_Static_assert(BRIBE_HALF == HALF_FRAMES, "bribe.h, core.h");
 /* Every voice runs a half ahead: what both cores made last half goes into the USB stream now, at a steady moment however
  * long this half's render is (usb.c UA_LO), and this half's work has the whole half on both cores. */
 static __attribute__((noinline)) void bribe_halves(void)
@@ -179,7 +180,7 @@ static __attribute__((noinline)) void bribe_halves(void)
     if (C1_RUN(kit_run, HALF_FRAMES))
         kit_other = 1;
 #endif
-    uac_tap_half(ch);
+    uac_tap_half(ch, bribe_mark[kit_back ^ 1u]);
     bribe_on = 1;
     t = fm1_ticks();
     bribe_render(bribe_out[kit_back][2], bribe_out[kit_back][3], HALF_FRAMES);
@@ -236,7 +237,7 @@ static void tribe_half_start(void)
         tribe_lost++;
     for (c = 0; c < 7u; c++)
         ch[c] = !eng_made || c < 2u ? 0 : c < 4u ? eng_out0[eng_back][c - 2u] : tribe_out[eng_back][c - 4u];
-    uac_tap_half(ch);
+    uac_tap_half(ch, 0);
     eng_back ^= 1u;
     eng_buffers(eng_back);
     if (tribe_set) {

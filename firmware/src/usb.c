@@ -130,6 +130,7 @@ static volatile uint8_t uac_widetest;
 #ifndef UA_STEMS_KEPT
 #define UA_STEMS_KEPT UAC_NCH
 #endif
+#define UA_MARK 0x100u
 static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
 #else
 #define UAC_NCH 2u
@@ -1512,7 +1513,8 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
 #endif
 #if BRIBE_ONLY && !defined(FELUCCA_LOADER)
 /* audio ISR: a finished half, HALF_FRAMES of each channel (0: silence), all at once */
-static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch)
+/* mark: the frame the Deluge looks for, plus one (0 none): the lowest bit of the last channel's 24, which is otherwise 0 */
+static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch, uint32_t mark)
 {
     uint32_t w = ua_w, c, i;
     if (!uac.feed)
@@ -1528,7 +1530,11 @@ static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch)
         while (n) {                                     /* (in two runs where the ring wraps) */
             uint32_t k = UA_N - at < n ? UA_N - at : n;
             uint32_t *t = d + at;
-            if (s) {
+            if (s && c == UA_STEMS_KEPT - 1u) {
+                for (i = 0; i < k; i++)
+                    t[i] = s[i] & ~UA_MARK;
+                s += k;
+            } else if (s) {
                 for (i = 0; i < k; i++)
                     t[i] = s[i];
                 s += k;
@@ -1539,6 +1545,8 @@ static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch)
             n -= k;
         }
     }
+    if (mark)
+        ua_stem[UA_STEMS_KEPT - 2u][(w + mark - 1u) & (UA_N - 1u)] |= UA_MARK;
     RING_PUBLISH();
     ua_w = w + HALF_FRAMES;
 }
