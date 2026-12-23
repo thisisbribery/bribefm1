@@ -140,7 +140,8 @@ static void fm1_wdt_arm(uint8_t t)
     fm1_p33_write(FM1_P3_WDT_CON, (uint8_t)((t & 0x0Fu) | 0x40u));   /* timeout, reset mode, clear */
     fm1_p33_or(FM1_P3_WDT_CON, 0x10);                        /* enable */
 }
-static void fm1_wdt_feed(void) { fm1_p33_or(FM1_P3_WDT_CON, 0x40); }
+static volatile uint32_t fm1_beats;                      /* the main loop is alive (hal/fm1_beat.h) */
+static void fm1_wdt_feed(void) { fm1_beats++; fm1_p33_or(FM1_P3_WDT_CON, 0x40); }
 static void fm1_wdt_stop(void) { fm1_p33_write(FM1_P3_WDT_CON, 0); }
 
 /* ---------------------------------------------------- reset and reboot --- */

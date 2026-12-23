@@ -17,4 +17,17 @@
 	.endm
 
 	FM1_ISR isr_timer5, fm1_timer5_irq
+/* the beat (hal/fm1_beat.h): above everything, its frame handed over: r0..r3, reti, rets, psr, then the stack it met */
+	.section .text.isr_beat,"ax",@progbits
+	.globl isr_beat
+	.weak fm1_beat_irq	/* (only a BRIBE_ONLY build has it) */
+isr_beat:
+	[--sp] = {psr, rets, reti}
+	[--sp] = {r3-r0}
+	r0 = sp
+	call fm1_beat_irq
+	{r3-r0} = [sp++]
+	{psr, rets, reti} = [sp++]
+	csync
+	rti
 	FM1_ISR isr_alnk0, fm1_alnk0_irq

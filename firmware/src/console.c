@@ -429,6 +429,32 @@ static void con_inp(void)
 
 static void con_crash(void)
 {
+#if BRIBE_ONLY
+    {                                                      /* freezes and starts (hal/fm1_beat.h) */
+        uint32_t i, k = fm1_hang.starts < 8u ? fm1_hang.starts : 8u;
+        con_kv("hang", (int32_t)fm1_hang.count);
+        con_kv("batt", (int32_t)fm1_hang.batt_now);
+        con_kv("batt_min", (int32_t)fm1_hang.batt_min);
+        con_kv("starts", (int32_t)fm1_hang.starts);
+        for (i = fm1_hang.starts - k; i != fm1_hang.starts; i++) {
+            con_kx("start_why", fm1_hang.was[i & 7u].rst);
+            con_kv("before_ran_ms", (int32_t)fm1_hang.was[i & 7u].ran_ms);
+            con_kv("before_batt", (int32_t)fm1_hang.was[i & 7u].batt);
+        }
+        if (fm1_hang.count) {
+            con_kv("hang_ms", (int32_t)fm1_hang.uptime_ms);
+            con_kv("hang_batt", (int32_t)fm1_hang.batt);
+            con_kv("hang_ticks", (int32_t)(fm1_hang.ticks[1] - fm1_hang.ticks[0]));
+            con_kv("hang_halves", (int32_t)(fm1_hang.halves[1] - fm1_hang.halves[0]));
+            for (i = 0; i < 8u; i++) {
+                con_kx("hang_pc", fm1_hang.pc[i]);
+                con_kx("hang_rets", fm1_hang.rets[i]);
+            }
+            for (i = 0; i < 48u; i++)
+                con_kx("s", fm1_hang.stack[i]);
+        }
+    }
+#endif
 #if BRIBE_HOT
     if (fm1_again.magic == FM1_AGAIN_MAGIC) {              /* faults it got over (hal/fm1_irq.h) */
         uint32_t i;
@@ -662,6 +688,10 @@ static void con_exec(const char *p)
         con_reboot();
     else if (con_word(&p, "dbg"))
         con_dbg();
+#if BRIBE_ONLY
+    else if (con_word(&p, "freeze"))                       /* a test of the freeze record: the main loop stops */
+        for (;;) ;
+#endif
     else if (con_word(&p, "crash"))
         con_crash();
     else if (con_word(&p, "inp"))

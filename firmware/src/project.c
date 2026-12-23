@@ -215,7 +215,11 @@ typedef struct {                               /* format 1 (until 0.5 beta), rea
 } project_v1_t;
 _Static_assert(sizeof(project_v2_t) == 2552u && sizeof(project_v1_t) == 688u && sizeof(project_v3_t) == 2584u &&
                sizeof(project_v4_t) == 2680u, "formats 1 / 2 / 3 / 4 as they were stored");
+#if BRIBE_ONLY                                  /* (no projects in it: the room is the freeze record's, hal/fm1_beat.h) */
+project_store_t proj_slot[4] __attribute__((section(".pool")));
+#else
 project_store_t proj_slot[4] __attribute__((section(".noinit")));
+#endif
 
 static uint32_t proj_hash(const void *p, uint32_t n)   /* FNV-1a over n bytes */
 {

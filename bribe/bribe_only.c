@@ -14,9 +14,15 @@ static void bo_wait_page(void)
     bo_text(124, "WAITING FOR DELUGE", T_TEXT);
 }
 
+static void fm1_beat_restart(void)                      /* (hal/fm1_beat.h) */
+{
+    bootguard.pending = 0;                              /* not a failed start: both cores again */
+    fm1_reboot();
+}
+
 static void fm1_main(void)
 {
-    uint32_t f, held = 0, shown = 0, drawn = 0;
+    uint32_t f, held = 0, shown = 0, drawn = 0, batt_at = 0;
     f = irq_save();
     flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());     /* the expected 1 MiB part, else no updates over USB-MIDI */
     irq_restore(f);
@@ -38,6 +44,8 @@ static void fm1_main(void)
     felucca_dbg.prev_frames = felucca_dbg.ui_frames;
     felucca_dbg.prev_rst = fm1_boot.p3_rst;
     fm1_input_init();
+    fm1_beat_boot(fm1_boot.p3_rst);
+    fm1_adc_init();
     if (!bootguard.failed) {                            /* the second core: always, but after a failed boot */
         fm1_guard_pc_open();
         fm1_cpu1_start();
@@ -69,6 +77,15 @@ static void fm1_main(void)
             fm1_enter_uboot();
         }
         bribe_service();
+        if (fm1_ms - batt_at >= 1000u) {
+            int32_t b = fm1_adc_read(FM1_ADC_BATT);
+            batt_at = fm1_ms;
+            if (b > 0) {
+                fm1_hang.batt_now = (uint32_t)b;
+                if (!fm1_hang.batt_min || (uint32_t)b < fm1_hang.batt_min)
+                    fm1_hang.batt_min = (uint32_t)b;
+            }
+        }
         ota_service();                                  /* M-UPGRADE handshake */
         if (usb.ota_req) {                              /* M-UPGRADE upgrade command */
             usb.ota_req = 0;

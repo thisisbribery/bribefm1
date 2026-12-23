@@ -86,6 +86,9 @@
 #include "fm1_input.h"
 #endif
 #include "fm1_timer.h"
+#if BRIBE_ONLY
+#include "fm1_beat.h"
+#endif
 #include "fm1_audio.h"
 #if !BOARD_SMK37
 #include "fm1_adc.h"

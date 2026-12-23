@@ -25,7 +25,12 @@ void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed;
     uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
+#if BRIBE_ONLY
+    fm1_beat_ack();                             /* (a software interrupt here: hal/fm1_beat.h) */
+    fm1_beat_ticks++;
+#else
     fm1_timer5_ack();
+#endif
     felucca_dbg.timer_irqs++;
 #if BRIBE_ONLY
     if (!sub)                                   /* 1 kHz: OCT- + OCT+ held is all anyone reads */
@@ -100,7 +105,11 @@ extern void isr_timer5(void);
 
 static void timer5_start(void)                 /* OSC /4 = 6 MHz, PRD 600 -> 10 kHz */
 {
+#if BRIBE_ONLY
+    fm1_beat_start(isr_timer5, 4);
+#else
     fm1_timer5_start(isr_timer5, 4);   /* above ALNK0 (3): the scan nests into the render (see fm1_timer5_irq) */
+#endif
 }
 
 static void hexs(char *b, uint32_t v)
