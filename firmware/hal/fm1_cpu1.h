@@ -110,6 +110,50 @@ static void fm1_cpu1_hold(void)
     fm1_c1_on = 0;
 }
 
+/* The core supply (P33, low 4 / 3 bits): SYSVDD 0.93 V + 30 mV a step, VDC14 1.25 V + 50 mV a step. The boot loader leaves
+ * 11 (1.26 V) and 3 (1.40 V); M-VAVE's own firmware (FM-1_016, at 0x0201D062 and 0x0201D0AA) sets 15 (1.38 V) and 7
+ * (1.60 V) at start-up. At the boot loader's, two busy cores at 360 MHz misread their RAM now and then: a wrong number
+ * (a burst of noise) or a wrong instruction (a crash). FM1_SUPPLY_FACTORY: M-VAVE's levels, before core 1 starts, a
+ * step every 100 us. Interrupts off (nothing else touches P33) */
+#ifndef FM1_SUPPLY_FACTORY
+#if BRIBE_ONLY
+#define FM1_SUPPLY_FACTORY 1
+#else
+#define FM1_SUPPLY_FACTORY 0
+#endif
+#endif
+#define FM1_P3_VDC14 0x06u
+#define FM1_P3_SYSVDD 0x09u
+static uint8_t fm1_supply_was[2], fm1_supply_is[2];     /* VDC14, SYSVDD: the console's */
+
+#if FM1_SUPPLY_FACTORY
+static void fm1_supply_raise(uint32_t reg, uint8_t mask, uint8_t to)
+{
+    uint32_t i, bad = fm1_p33_timeouts, t0;
+    for (i = 0; i < 16u; i++) {
+        uint8_t v = fm1_p33_read(reg);
+        if (fm1_p33_timeouts != bad || (v & mask) >= to)    /* (never write back a read that failed; never lower it) */
+            return;
+        fm1_p33_write(reg, (uint8_t)(v + 1u));
+        t0 = FM1_C1_T4;
+        while (FM1_C1_T4 - t0 < 2400u)
+            ;
+    }
+}
+#endif
+
+static void fm1_supply(void)
+{
+    fm1_supply_was[0] = fm1_p33_read(FM1_P3_VDC14) & 7u;
+    fm1_supply_was[1] = fm1_p33_read(FM1_P3_SYSVDD) & 15u;
+#if FM1_SUPPLY_FACTORY
+    fm1_supply_raise(FM1_P3_VDC14, 7u, 7u);
+    fm1_supply_raise(FM1_P3_SYSVDD, 15u, 15u);
+#endif
+    fm1_supply_is[0] = fm1_p33_read(FM1_P3_VDC14) & 7u;
+    fm1_supply_is[1] = fm1_p33_read(FM1_P3_SYSVDD) & 15u;
+}
+
 /* 0 = core 1 runs and answered; else it is held again. The top of RAM must be writable
  * (fm1_guard_unlock_top) and the PC limits open (fm1_guard_pc_open): the caller's */
 static int fm1_cpu1_start(void)

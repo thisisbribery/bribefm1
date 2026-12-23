@@ -47,6 +47,7 @@ static void fm1_main(void)
     fm1_beat_boot(fm1_boot.p3_rst);
     fm1_adc_init();
     if (!bootguard.failed) {                            /* the second core: always, but after a failed boot */
+        fm1_supply();
         fm1_guard_pc_open();
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
