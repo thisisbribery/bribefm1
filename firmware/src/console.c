@@ -234,6 +234,14 @@ static void con_kitstat(void)
         con_kv("syn_worst_voice_blocks", (int32_t)bribe_syn_worst[3]);
         con_kv("syn_worst_second_us", (int32_t)(bribe_syn_worst[4] / 24u));
         con_kv("syn_worst_voices", (int32_t)bribe_syn_worst[5]);
+#if BRIBE_NANLOG
+        {
+            extern uint32_t bribe_nan[28];
+            uint32_t i;
+            for (i = 0; i < 28u; i++)
+                con_kx("nan", bribe_nan[i]);
+        }
+#endif
     }
 #endif
     con_kv("audio_late", (int32_t)felucca_dbg.late);

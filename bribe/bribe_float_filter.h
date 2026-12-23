@@ -133,8 +133,8 @@ inline const float* tanhTable2() {
 	return t[i] + (t[i + 1] - t[i]) * frac;
 }
 
-template <bool k24, bool kSat, bool kMorph>
-inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* out, int32_t n, float amp, float step) {
+template <bool k24, bool kSat, bool kMorph, int kStride = 1, class In = int32_t>
+inline void coldLadder(LpLadderFilter& f, State& st, const In* in, float* out, int32_t n, float amp, float step) {
 	const float* tt = tanhTable2();
 	const float morph2 = (float)f.morph * (2.f * k2m32);
 	const float m = (float)f.moveability * k2m31;
@@ -146,12 +146,12 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 	float s0 = st.s[0], s1 = st.s[1], s2 = st.s[2], s3 = st.s[3];
 	float drift = (float)st.noise * k2m32; // (the noise as a fraction, here)
 	uint32_t j = jcong;
-	const int32_t* const inEnd = in + n;
+	const In* const inEnd = in + n;
 	while (in < inEnd) {
 		j = 69069u * j + 1234567u;
 		drift += ((float)((int32_t)j >> 2) * (0.349f * k2m32) - drift) * (1.f / 16.f);
 		const float nm = m + m * drift;
-		const int32_t* const groupEnd = inEnd - in > 8 ? in + 8 : inEnd;
+		const In* const groupEnd = inEnd - in > 8 ? in + 8 : inEnd;
 		do {
 			amp += step;
 			const float x = (float)*in++ * amp;
@@ -178,7 +178,7 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 				s2 = a + b;
 				o = b * 2.f - o;
 			}
-			*out++ = o * 2.f; // (the ladder's << 1)
+			*out = o * 2.f, out += kStride; // (the ladder's << 1)
 		} while (in < groupEnd);
 	}
 	jcong = j;
@@ -186,24 +186,24 @@ inline void coldLadder(LpLadderFilter& f, State& st, const int32_t* in, float* o
 	st.s[0] = s0, st.s[1] = s1, st.s[2] = s2, st.s[3] = s3;
 }
 /// Whether coldLadder() does this filter set as it is (LPF a cold ladder, no HPF, not fading in)
-inline bool coldLadderFits(const FilterSet& fs) {
-	if (!fs.LPFOn || fs.HPFOn)
-		return false;
-	return (fs.lpfMode_ == FilterMode::TRANSISTOR_24DB || fs.lpfMode_ == FilterMode::TRANSISTOR_12DB)
+inline bool coldLpf(const FilterSet& fs) {
+	return fs.LPFOn && (fs.lpfMode_ == FilterMode::TRANSISTOR_24DB || fs.lpfMode_ == FilterMode::TRANSISTOR_12DB)
 	       && fs.lpfilter.ladder.dryFade < 0.001f;
 }
+inline bool coldLadderFits(const FilterSet& fs) { return !fs.HPFOn && coldLpf(fs); }
 /// coldLadder() for this set (coldLadderFits)
-inline void leanLadder(FilterSet& fs, State& st, const int32_t* in, float* out, int32_t n, float amp, float step) {
+template <int kStride = 1, class In = int32_t>
+inline void leanLadder(FilterSet& fs, State& st, const In* in, float* out, int32_t n, float amp, float step) {
 	LpLadderFilter& f = fs.lpfilter.ladder;
 	const bool morph = f.morph > 0, sat = morph || f.processedResonance > 510000000;
 	if (fs.lpfMode_ == FilterMode::TRANSISTOR_24DB)
-		morph ? coldLadder<true, true, true>(f, st, in, out, n, amp, step)
-		: sat ? coldLadder<true, true, false>(f, st, in, out, n, amp, step)
-		      : coldLadder<true, false, false>(f, st, in, out, n, amp, step);
+		morph ? coldLadder<true, true, true, kStride>(f, st, in, out, n, amp, step)
+		: sat ? coldLadder<true, true, false, kStride>(f, st, in, out, n, amp, step)
+		      : coldLadder<true, false, false, kStride>(f, st, in, out, n, amp, step);
 	else
-		morph ? coldLadder<false, true, true>(f, st, in, out, n, amp, step)
-		: sat ? coldLadder<false, true, false>(f, st, in, out, n, amp, step)
-		      : coldLadder<false, false, false>(f, st, in, out, n, amp, step);
+		morph ? coldLadder<false, true, true, kStride>(f, st, in, out, n, amp, step)
+		: sat ? coldLadder<false, true, false, kStride>(f, st, in, out, n, amp, step)
+		      : coldLadder<false, false, false, kStride>(f, st, in, out, n, amp, step);
 }
 
 /// The SVF (band / notch: the morph's mix of low, band and high)
@@ -261,6 +261,29 @@ inline void hpLadder(HpLadderFilter& f, State& st, float* x, int32_t n) {
 	}
 	st.h[0] = h1, st.h[1] = l1, st.h[2] = h3;
 	st.hpLast = last;
+}
+
+/// hpLadder() with none of its rare parts: resonance <= 750000000 (no tanh), no morph. The same sums
+inline bool leanHpfFits(const FilterSet& fs) {
+	const HpLadderFilter& f = fs.hpfilter.ladder;
+	return fs.hpfMode_ == FilterMode::HPLADDER && fs.routing_ == FilterRoute::HIGH_TO_LOW && f.dryFade < 0.001f
+	       && f.hpfProcessedResonance <= 750000000 && f.morph_ == 0;
+}
+inline void leanHpf(HpLadderFilter& f, State& st, float* x, int32_t n) {
+	const float m = (float)f.fc * k2m31;
+	const float dtm = (float)f.divideByTotalMoveability * (32.f * k2m32);
+	const float f3 = (float)f.hpfHPF3Feedback * (4.f * k2m32) * dtm, f1 = (float)f.hpfLPF1Feedback * (4.f * k2m32) * dtm;
+	const float norm = (float)f.hpfDivideByProcessedResonance * (128.f * k2m32);
+	float h1 = st.h[0], l1 = st.h[1], h3 = st.h[2], a = 0.f;
+	for (int32_t i = 0; i < n; i++) {
+		const float input = x[i];
+		a = dtm * (input - lp(h1, input, m)) + (h3 * f3 + l1 * f1);
+		lp(l1, a - lp(h3, a, m), m);
+		x[i] = a * norm;
+	}
+	st.h[0] = h1, st.h[1] = l1, st.h[2] = h3;
+	a = a > 2147483520.f ? 2147483520.f : a < -2147483648.f ? -2147483648.f : a;
+	st.hpLast = (uint32_t)lshiftAndSaturate<2>((int32_t)a) + 2147483648u;
 }
 
 /// A filter turned on fades in from dry over ~500 samples (Filter::filterMono, updateBlend: its own dryFade)

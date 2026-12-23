@@ -9,6 +9,7 @@
 // Integers only cross to the C side (this file is built for the float unit, that one isn't).
 #include "bribe.h"
 #include "tables.h"
+#include "saws.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
 #include "dsp/drum_synth/bruno106.h"
@@ -28,6 +29,9 @@ extern "C" void* memset(void*, int, __SIZE_TYPE__);
 
 #ifdef BRIBE_FM1
 #define BIG __attribute__((section(".pool"))) /* zeroed at boot, as .bss */
+#if BRIBE_NANLOG
+extern "C" { uint32_t bribe_nan[28]; }
+#endif
 #else
 #define BIG
 #endif
@@ -183,6 +187,8 @@ int32_t neutralOf(int p) {
 		return 33554432;
 	if (p >= ENV_SUSTAIN && p < ENV_SUSTAIN + 4)
 		return 1073741824;
+	if (p >= MOD0_FEEDBACK && p <= CARRIER1_FEEDBACK)
+		return 5931642;
 	if (p == FOLD || p == LPF_RES || p == HPF_RES || p == LPF_MORPH || p == HPF_MORPH)
 		return 25 * 10737418;
 	if (p >= PITCH && p <= MOD1_PITCH)
@@ -240,6 +246,11 @@ struct Group { ///< Cables to one place
 	uint32_t sources;
 	uint8_t first, end;
 };
+/// A BRIBERSAW osc's settings, as its menu has them. density 0: osc 2 isn't one
+struct SawOsc {
+	uint8_t density, width, sub, square;
+	uint32_t retrig; ///< RETRIG PHASE, or 0xFFFFFFFF: every saw anywhere
+};
 struct Patch {
 	bool saw, pulse, snappy, lpf, filters, tails, arp;
 	uint8_t unison, unisonSpread, spread, spreadMode, polyphony, maxVoices;
@@ -257,6 +268,11 @@ struct Patch {
 	bool drum;           ///< It's a drum engine: the voice ends when its own sound does
 	bool env2;           ///< BROPHET: its poly mod hears envelope 2, patched or not
 	bool hpfCabled;
+	bool saws;           ///< BRIBERSAW, on engine's way through the filters: osc 1, and osc 2 if it's one too
+	bool wide;           ///< Its voices have a left and a right of their own: unison spread, or the saws' WIDTH
+	SawOsc sawOsc[2];
+	int16_t oscTranspose2;
+	int32_t oscTune2;
 	uint8_t lpfMode, hpfMode, route; ///< The Deluge's FilterMode and FilterRoute
 	uint8_t kindOf;      ///< dsynth::Engine
 	uint8_t drumBytes[dsynth::Patch::NUM_PARAMS]; ///< The engine's settings, as the Deluge saves them
@@ -372,12 +388,18 @@ struct Channel {
 	bool primed, cached, wasOff; ///< wasOff: the filter was off on the block before
 };
 
+struct SawPair { ///< In place of an engine's voice
+	fm1::Saws osc[2];
+	uint32_t increment2; ///< Osc 2's note. 0 too high to play
+};
 struct Osc {
 	osc::Voice v;       ///< BRUNO106's own loop here
 	uint32_t increment; ///< The note's, before bends
 	bool trigger, playing;
 	alignas(8) uint8_t engine[sizeof(dsynth::Voice)]; ///< The others
 	dsynth::Voice& e() { return *(dsynth::Voice*)engine; }
+	static_assert(sizeof(SawPair) <= sizeof engine);
+	SawPair& saws() { return *(SawPair*)engine; }
 };
 /// The Deluge's own filters for a voice (FilterSet): the ladders, SVF and HPF with their sample loops in float, the
 /// engines' filters as they are. All zeroes is its reset state
@@ -405,12 +427,18 @@ struct Voice {
 	int32_t spreadPan;
 	uint32_t portaPos;
 	int32_t portaMax;
-	int32_t oscLevel, level, gainWas;
+	int32_t oscLevel, oscLevel2, level, gainWas;
 	Channel filter;
 };
 
 uint32_t orderCount;
 bool asDeluge = false; ///< For the comparison with the Deluge's own code: its first block and its pitch
+#ifdef BRIBE_FM1
+constexpr bool sawsLean() { return true; }
+#else
+extern "C" { int bribe_lean = 0; } ///< (the comparison: 1 the ladder as here, its slow noise moving every 8 samples)
+bool sawsLean() { return !asDeluge || bribe_lean; }
+#endif
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 extern "C" uint32_t bribe_ticks(void);
 uint32_t spent[6], laps, mostEvent, mostHalf;
@@ -595,6 +623,8 @@ void rangesFor(const Voice& v) { // the depths other cables move: worked out afr
 }
 /// A param nothing here reads
 INLINE bool unread(int p) const {
+	if (P.saws && (p == OSC_B_VOLUME || p == CARRIER0_FEEDBACK || p == CARRIER1_FEEDBACK || (p >= A_WIDTH && p < PAN) || p == B_PITCH))
+		return false;
 	return (p >= MOD0_VOLUME && p < LPF_RES) || p == OSC_B_VOLUME || p == NOISE_VOLUME || (p >= A_WIDTH && p < PAN)
 	       || p == A_START || p == B_START || (p >= B_PITCH && p < HPF_FREQ)
 	       || (!P.engine && !kTribe && (p == HPF_RES || p == HPF_MORPH || p == VOICE_FEEDBACK || p == HPF_FREQ));
@@ -765,6 +795,20 @@ static float atanOf(float x) {
 	const float a = t * (0.9998660f + t2 * (-0.3302995f + t2 * (0.1801410f + t2 * (-0.0851330f + t2 * 0.0208351f))));
 	return big ? 1.5707963f - a : a;
 }
+#if BRIBE_NANLOG // (hunting a fault) the first number that isn't one, and what made it: console nanlog
+static INLINE bool badF(float x) {
+	union { float f; uint32_t u; } b;
+	b.f = x;
+	return (b.u & 0x7F800000u) == 0x7F800000u;
+}
+static void nanLog(uint32_t stage, uint32_t slot, uint32_t at, const float* f, int n) {
+	if (bribe_nan[0]++)
+		return;
+	bribe_nan[1] = stage, bribe_nan[2] = slot, bribe_nan[3] = at;
+	for (int i = 0; i < n; i++)
+		__builtin_memcpy(&bribe_nan[4 + i], f + i, 4);
+}
+#endif
 static void filterConfig(Channel& f, int32_t freq, int32_t res, int32_t morph) {
 	f.fixed.noise = ir::noiseFor(f.l);
 	const bool resMoved = !f.cached || res != f.lastRes;
@@ -874,10 +918,22 @@ void filterBlock(Channel& f, float* s, int32_t n, bool stereo) {
 
 // Notes
 
+/// An oscillator's note, before unison's detune. 0 too high to play
+int32_t pitchOf(const Voice& v, int32_t transpose, int32_t tune) const {
+	const int32_t n = v.noteCode + P.transpose + transpose;
+	const int32_t shift = 20 - (n + 120 - 4) / 12;
+	return shift < 0 ? 0 : detune(detune(noteFrequencyTable[(uint16_t)(n + 240 - 4) % 12] >> shift, tune), P.tune);
+}
 void setPitch(Voice& v, int slot) {
 	const int32_t n = v.noteCode + P.transpose + P.oscTranspose;
 	const int32_t within = (int32_t)((uint16_t)(n + 240 - 4) % 12);
 	const int32_t shift = 20 - (n + 120 - 4) / 12;
+	if constexpr (!kTribe)
+		if (P.saws) {
+			const int32_t second = pitchOf(v, P.oscTranspose2, P.oscTune2);
+			for (int u = 0; u < P.unison; u++)
+				oscs[slot * P.unison + u].saws().increment2 = (uint32_t)(P.unison > 1 ? detune(second, P.unisonTune[u]) : second);
+		}
 	for (int u = 0; u < P.unison; u++) {
 		OscT& o = oscs[slot * P.unison + u];
 		if (shift < 0) {
@@ -927,7 +983,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 	for (int i = 0; i < 3; i++)
 		v.source[SRC_X + i] = expressionNow(i);
 	if (fresh) {
-		v.oscLevel = v.level = 0;
+		v.oscLevel = v.oscLevel2 = v.level = 0;
 		v.started = false;
 		if (P.engine || kTribe)
 			memset(&filters[slot], 0, sizeof filters[slot]);
@@ -947,8 +1003,17 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 	for (int e = 0; e < 4; e++)
 		v.source[ENV_0 + e] = v.env[e].on(v.final[ENV_ATTACK + e] > 245632, v.final[ENV_SUSTAIN + e]);
 	ON_LAP(3)
+	if constexpr (!kTribe)
+		for (int k = 0; P.saws && k < 2 && P.sawOsc[k].density; k++)
+			for (int u = 0; u < P.unison; u++) {
+				SawPair& pair = oscs[slot * P.unison + u].saws();
+				new (&pair.osc[k], 0) fm1::Saws{};
+				pair.osc[k].start(P.sawOsc[k].retrig);
+			}
 	for (int u = 0; u < P.unison; u++) {
-		if (P.engine) // (the Deluge's voice gets a newly built one too)
+		if (P.saws)
+			;
+		else if (P.engine) // (the Deluge's voice gets a newly built one too)
 			new (oscs[slot * P.unison + u].engine, 0) dsynth::Voice{};
 		else if constexpr (kTribe) { // a hit always starts from silence: the Deluge's row gives back its drum voice and
 			// takes a newly built one (reset()), even when it strikes the same voice again. Here the hit (start()) sets
@@ -1248,6 +1313,108 @@ void filterFloat(int slot, const int32_t* in, int32_t n, float amp, float step) 
 	}
 	bribe_filter::render(fs, filters[slot].l, oscOut, n, scratch, dryOut);
 }
+/// A voice's oscillators through FEEDBACK and its filters: x, q31 and interleaved if wide, into oscOut
+void throughFilters(Voice& v, int slot, int32_t* x, int32_t n, bool wide) {
+	// FEEDBACK as Voice::render() has it: the knob squared
+	const int32_t fbParam = v.final[VOICE_FEEDBACK];
+	const int32_t feedback = fbParam > 0 ? shlSat(mul(fbParam, fbParam), 3) : 0;
+	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
+	if (feedback || (fs.LPFOn && engineFilter(fs.lpfMode_))) {
+		if constexpr (!kTribe) { // (a row with one of these stays with the Deluge: canPlayRow())
+			if (wide)
+				fs.renderLongStereo(x, x + 2 * n, feedback);
+			else
+				fs.renderLong(x, x + n, n, 1, feedback);
+			dsynth::broog::filterFm.numSamples = 0;
+		}
+	}
+	else if (filtersOn(slot)) {
+		if (!wide) {
+			filterFloat(slot, x, n, 1.f, 0.f);
+			return;
+		}
+		// Each side through the float loops, both from the same fade
+		const float fadeL = fs.lpfilter.ladder.dryFade, fadeH = fs.hpfilter.ladder.dryFade;
+		for (int c = 0; c < 2; c++) {
+			if (c)
+				fs.lpfilter.ladder.dryFade = fadeL, fs.hpfilter.ladder.dryFade = fadeH;
+			for (int32_t i = 0; i < n; i++)
+				chunk[i] = (float)x[2 * i + c];
+			bribe_filter::render(fs, c ? filters[slot].r : filters[slot].l, chunk, n, scratch, dryOut);
+			for (int32_t i = 0; i < n; i++)
+				oscOut[2 * i + c] = chunk[i];
+		}
+		return;
+	}
+	if constexpr (!kTribe)
+		dsynth::broog::filterFm.numSamples = 0;
+	for (int32_t i = 0; i < (wide ? 2 * n : n); i++)
+		oscOut[i] = (float)x[i];
+}
+/// BRIBERSAW: osc 1's saws, and osc 2's if it's one too, then the filters, as engineBlock()
+bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const int32_t (&steps)[2], int32_t n, bool wide) {
+	LAP_START;
+	float *const l = chunk, *const r = scratch;
+	for (int32_t i = 0; i < n; i++)
+		l[i] = r[i] = 0.f;
+	bool any = false;
+	for (int k = 0; k < 2 && P.sawOsc[k].density; k++) {
+		if (value[OSC_A_VOLUME + k] == kMin)
+			continue;
+		const SawOsc& set = P.sawOsc[k];
+		fm1::SawSettings s;
+		s.waveIndex = v.final[A_WAVE + k];
+		s.pulseWidth = (uint32_t)shlSat(v.final[A_WIDTH + k], 1);
+		s.shift = v.final[CARRIER0_FEEDBACK + k];
+		s.density = set.density, s.width = wide ? set.width : 0, s.subLevel = set.sub, s.subSquare = set.square;
+		for (int u = 0; u < P.unison; u++) {
+			OscT& o = oscs[slot * P.unison + u];
+			uint32_t inc = k ? o.saws().increment2 : o.playing ? o.increment : 0;
+			if (!inc || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH + k]))
+				continue;
+			if (!asDeluge)
+				inc = (uint32_t)(((uint64_t)inc * 4293249309u) >> 32);
+			s.phaseIncrement = inc;
+			any = true;
+			if (P.unisonSpread && P.unison > 1) {
+				int32_t gl, gr;
+				panTo(P.unisonPan[u], gl, gr);
+				s.left = (float)gl * (1.f / 1073741824.f), s.right = (float)gr * (1.f / 1073741824.f);
+			}
+			o.saws().osc[k].render(l, wide ? r : nullptr, n, s, from[k], steps[k]);
+		}
+	}
+	LAP(2);
+	if (!any)
+		return false;
+	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
+	if (sawsLean() && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
+	    && (!fs.HPFOn || bribe_filter::leanHpfFits(fs))) {
+		if (fs.HPFOn) {
+			bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].l, l, n);
+			if (wide)
+				bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].r, r, n);
+		}
+		if (wide) {
+			bribe_filter::leanLadder<2>(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
+			bribe_filter::leanLadder<2>(fs, filters[slot].r, r, oscOut + 1, n, 1.f, 0.f);
+		}
+		else
+			bribe_filter::leanLadder(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
+	}
+	else {
+		int32_t* const x = synthBuffer;
+		for (int32_t i = 0; i < n; i++) {
+			if (wide)
+				x[2 * i] = (int32_t)l[i], x[2 * i + 1] = (int32_t)r[i];
+			else
+				x[i] = (int32_t)l[i];
+		}
+		throughFilters(v, slot, x, n, wide);
+	}
+	LAP(4); // (and all of it once more in 3)
+	return true;
+}
 /// An engine's voice (dsynth::Voice), filters included: a block into oscOut, stereo if wide. False if it made nothing
 bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool wide, bool& ended) {
 	if (value[OSC_A_VOLUME] == kMin)
@@ -1298,41 +1465,7 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		dsynth::broog::filterFm.numSamples = 0;
 		return false;
 	}
-	// FEEDBACK as Voice::render() has it: the knob squared
-	const int32_t fbParam = v.final[VOICE_FEEDBACK];
-	const int32_t feedback = fbParam > 0 ? shlSat(mul(fbParam, fbParam), 3) : 0;
-	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	if (feedback || (fs.LPFOn && engineFilter(fs.lpfMode_))) {
-		if constexpr (!kTribe) { // (a row with one of these stays with the Deluge: canPlayRow())
-			if (wide)
-				fs.renderLongStereo(x, x + 2 * n, feedback);
-			else
-				fs.renderLong(x, x + n, n, 1, feedback);
-			dsynth::broog::filterFm.numSamples = 0;
-		}
-	}
-	else if (filtersOn(slot)) {
-		if (!wide) {
-			filterFloat(slot, x, n, 1.f, 0.f);
-			return true;
-		}
-		// Each side through the float loops, both from the same fade
-		const float fadeL = fs.lpfilter.ladder.dryFade, fadeH = fs.hpfilter.ladder.dryFade;
-		for (int c = 0; c < 2; c++) {
-			if (c)
-				fs.lpfilter.ladder.dryFade = fadeL, fs.hpfilter.ladder.dryFade = fadeH;
-			for (int32_t i = 0; i < n; i++)
-				chunk[i] = (float)x[2 * i + c];
-			bribe_filter::render(fs, c ? filters[slot].r : filters[slot].l, chunk, n, scratch, dryOut);
-			for (int32_t i = 0; i < n; i++)
-				oscOut[2 * i + c] = chunk[i];
-		}
-		return true;
-	}
-	if constexpr (!kTribe)
-		dsynth::broog::filterFm.numSamples = 0;
-	for (int32_t i = 0; i < count; i++)
-		oscOut[i] = (float)x[i];
+	throughFilters(v, slot, x, n, wide);
 	return true;
 }
 /// A kit row's drum voice: a block into oscOut at the voice's level, as the Deluge's drum synth adds it (q30, << 2).
@@ -1529,15 +1662,16 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	v.filtersWere = lpf;
 	const int32_t gain = ownFilter ? (int32_t)((uint32_t)mul(P.unisonLevel << 1, 1720000000) << 1) : filterGain(v, slot);
 	const int32_t oscLevel = P.filters ? mulR(v.final[OSC_A_VOLUME], gain) : v.final[OSC_A_VOLUME] >> 4;
+	const int32_t oscLevel2 = !P.saws ? 0 : P.filters ? mulR(v.final[OSC_B_VOLUME], gain) : v.final[OSC_B_VOLUME] >> 4;
 	if (v.started ? v.gainWas != gain : startAtLevel)
-		v.oscLevel = oscLevel;
+		v.oscLevel = oscLevel, v.oscLevel2 = oscLevel2;
 	if (startAtLevel)
 		v.level = level;
 	v.gainWas = gain;
 	v.started = true;
 	const int32_t oscStep = (oscLevel - v.oscLevel) / n, step = (level - v.level) / n;
 
-	const bool wide = P.unisonSpread && P.unison > 1;
+	const bool wide = P.wide;
 	LAP(1); // levels, filter settings
 	bool first = true; ///< Nothing in oscOut yet
 	bool ended = false; ///< Its drum voice has died away
@@ -1545,7 +1679,16 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	if (P.engine) {
 		if constexpr (kTribe)
 			tail = sink && !wide && !stereo ? sink : nullptr;
-		first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended);
+		if constexpr (!kTribe) {
+			if (P.saws) {
+				first = !sawBlock(v, slot, pitch, {v.oscLevel, v.oscLevel2}, {oscStep, (oscLevel2 - v.oscLevel2) / n}, n, wide);
+				v.oscLevel2 = oscLevel2;
+			}
+			else
+				first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended);
+		}
+		else
+			first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended);
 	}
 	else if constexpr (kTribe) {
 #ifdef TRIBE_PROF
@@ -1585,6 +1728,14 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 			LAP(1);
 			osc::render(o.v, set, inc, chunk, n);
 			LAP(2);
+#if BRIBE_NANLOG
+			for (int32_t i = 0; i < n; i++)
+				if (badF(chunk[i]) || chunk[i] > 100.f || chunk[i] < -100.f) {
+					const float w[12] = {chunk[i], i ? chunk[i - 1] : 0.f, i + 1 < n ? chunk[i + 1] : 0.f, set.sub, set.noise, set.pw, o.v.level, o.v.sub, o.v.noise, o.v.sawGain, o.v.pulseGain, o.v.pitchMul};
+					nanLog(1, slot, i, w, 12);
+					break;
+				}
+#endif
 			float amp = (float)v.oscLevel;
 			const float ampStep = (float)oscStep;
 			if (wide) {
@@ -1616,8 +1767,26 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 			oscOut[i] = 0.f;
 	v.oscLevel = oscLevel;
 	LAP(3); // the last of the oscillator's level
+#if BRIBE_NANLOG
+	const ir::State was = v.filter.l, wasR = v.filter.r;
+	const float gWas = v.filter.g1, dWas = v.filter.invDen;
+	const uint32_t seenWas = bribe_nan[0];
+	if (lpf)
+		for (int32_t i = 0; i < (wide ? 2 * n : n); i++)
+			if (badF(oscOut[i]) || oscOut[i] > 1e11f || oscOut[i] < -1e11f) {
+				const float w[8] = {oscOut[i], (float)v.oscLevel, (float)oscStep, (float)n, (float)v.level, (float)gain, (float)first, (float)v.final[OSC_A_VOLUME]};
+				nanLog(2, slot, i, w, 8);
+				break;
+			}
+#endif
 	if (lpf)
 		filterBlock(v.filter, oscOut, n, wide);
+#if BRIBE_NANLOG
+	if (lpf && bribe_nan[0] == seenWas && (badF(v.filter.l.s0) || badF(v.filter.l.s3) || badF(v.filter.r.s0) || badF(v.filter.r.s3) || badF(v.filter.g1To) || badF(v.filter.invDenTo))) {
+		const float w[20] = {was.s0, was.s1, was.s2, was.s3, wasR.s0, wasR.s3, v.filter.l.s0, v.filter.l.s3, v.filter.r.s0, v.filter.r.s3, gWas, v.filter.g1To, dWas, v.filter.invDenTo, v.filter.inGain, v.filter.outGain, v.filter.g1, v.filter.fixed.noise, v.filter.fixed.k, v.filter.fixed.kFb};
+		nanLog(3, slot, n, w, 20);
+	}
+#endif
 	LAP(4);
 
 	int32_t l = 1073741823, r = 1073741823, pan = 0;
@@ -1652,8 +1821,15 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 				outR[i] += x;
 		}
 	}
+	else if (!pan) {
+		for (int32_t i = 0; i < n; i++) {
+			amp += ampStep;
+			outL[i] += (int32_t)(oscOut[2 * i] * amp);
+			outR[i] += (int32_t)(oscOut[2 * i + 1] * amp);
+		}
+	}
 	else {
-		const float gl = pan ? (float)l * (1.f / 1073741824.f) : 1.f, gr = pan ? (float)r * (1.f / 1073741824.f) : 1.f;
+		const float gl = (float)l * (1.f / 1073741824.f), gr = (float)r * (1.f / 1073741824.f);
 		for (int32_t i = 0; i < n; i++) {
 			amp += ampStep;
 			outL[i] += (int32_t)(oscOut[wide ? 2 * i : i] * amp * gl);
@@ -1672,7 +1848,7 @@ bool lpfOn() const { return P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFF
 /// A kit row whose voice will go straight into the kit (KitSink: renderVoice()'s tail), so it needs no clear buffers
 bool goesDirect() const {
 	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
-	return kTribe && kSlots == 1 && !asDeluge && !voicePan && !(P.unisonSpread && P.unison > 1);
+	return kTribe && kSlots == 1 && !asDeluge && !voicePan && !P.wide;
 }
 /// Adds n (up to kBlock) frames of every voice
 void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullptr) {
@@ -1686,7 +1862,7 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 		globalChanged |= (uint32_t)(was != globalSource[i]) << i;
 	}
 	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
-	const bool stereo = voicePan || (P.unisonSpread && P.unison > 1);
+	const bool stereo = voicePan || P.wide;
 	if (sink) { // (a kit row: its one voice can go straight into the kit, with the pan below)
 		const int32_t pan = value[PAN] >> 1;
 		sink->used = false;
@@ -1760,7 +1936,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	}
 	const int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
 	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || length != kFixed + bytes + 6 * b[40]
-	    || (bytes && bytes != dsynth::Patch::NUM_PARAMS))
+	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : dsynth::Patch::NUM_PARAMS)))
 		return false;
 	const uint8_t* const cablesAt = b + kFixed + bytes;
 	Patch q;
@@ -1784,24 +1960,38 @@ bool setup(const uint8_t* b, int32_t length) {
 	q.oscTune = (int32_t)get32(b + 14);
 	q.tune = (int32_t)get32(b + 19);
 	q.unisonLevel = (int32_t)get32(b + 24); // volumeNeutralValueForUnison
-	q.engine = b[37] == 9; // (else 0: a track on BRUNO106 as its own loop here has it; 1 to 8: a kit row's TRIBE voice)
-	if ((!q.engine && kTribe != (b[37] != 0)) || b[37] > 9 || (q.engine && !bytes))
+	q.saws = b[37] == BRIBE_SAWS;
+	q.engine = b[37] == 9 || q.saws; // (else 0: a track on BRUNO106 as its own loop here has it; 1 to 8: a kit row's TRIBE voice)
+	if ((!q.engine && kTribe != (b[37] != 0)) || b[37] > BRIBE_SAWS || (q.engine && !bytes) || (kTribe && q.saws))
 		return false;
 	q.kind = (uint8_t)(b[37] && !q.engine ? b[37] - 1 : 0);
 	q.lpfMode = b[41], q.hpfMode = b[42], q.route = b[43];
-	for (int i = 0; i < bytes; i++)
-		q.drumBytes[i] = b[kFixed + i];
-	const dsynth::Engine engine = bytes ? (dsynth::Engine)q.drumBytes[dsynth::Patch::ENGINE] : dsynth::Engine::BRUNO106;
+	const uint8_t* at2 = b + kFixed;
+	if (q.saws) { // each osc's settings, then the second's pitch
+		for (SawOsc& o : q.sawOsc) {
+			o = {std::min<uint8_t>(at2[0], fm1::kMaxSaws), std::min<uint8_t>(at2[1], 50), std::min<uint8_t>(at2[2], 50), at2[3], get32(at2 + 4)};
+			at2 += 9;
+		}
+		q.oscTranspose2 = (int16_t)get14(at2);
+		q.oscTune2 = (int32_t)get32(at2 + 2);
+		if (!q.sawOsc[0].density)
+			return false;
+	}
+	else
+		for (int i = 0; i < bytes; i++)
+			q.drumBytes[i] = at2[i];
+	const dsynth::Engine engine = bytes && !q.saws ? (dsynth::Engine)q.drumBytes[dsynth::Patch::ENGINE] : dsynth::Engine::BRUNO106;
 	q.env2 = q.engine && dsynth::isBrophet(engine);
-	q.kindOf = (uint8_t)engine;
-	q.drum = q.engine && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
+	q.kindOf = q.saws ? 255 : (uint8_t)engine;
+	q.drum = q.engine && !q.saws && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
 	// BRUNO106 going over to the way with an HPF and FEEDBACK carries on with its notes
-	const bool carry = !kTribe && loaded && q.engine && !P.engine && dsynth::isBruno106(engine) && q.unison == P.unison;
+	const bool carry = !kTribe && loaded && q.engine && !q.saws && !P.engine && dsynth::isBruno106(engine) && q.unison == P.unison;
 	const bool another = !carry && (q.engine != P.engine || q.kindOf != P.kindOf);
 	q.crush = b[38];
 	q.punch = b[39] & 1;
 	if (kTribe)
 		q.unison = 1;
+	q.wide = (q.unisonSpread && q.unison > 1) || (q.saws && (q.sawOsc[0].width || (q.sawOsc[1].density && q.sawOsc[1].width)));
 	for (int i = 0; i < 4; i++)
 		q.lfo[i] = LfoShape{(uint8_t)(b[29 + i] & 7), (uint8_t)b[33 + i], 0};
 	for (int i = 0; i < 4; i++) // sync type and level share a byte
@@ -2467,6 +2657,10 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			const int gone = track.makeWay(coming);
 			coreBegun -= gone * (int32_t)track.voiceTicks;
 			spare = gone > 2 ? 2 : 99;
+			// (The old chord's note-offs come with the new one, so none may have gone.) As many as fit in this half
+			const int32_t each = (int32_t)track.voiceTicks + kStartTicks, left = kHalfTicks * 85 / 100 - (int32_t)coreTicks - coreBegun;
+			if (coming * each > left)
+				spare = std::min(spare, std::max(2, left / each));
 		}
 		while (pass.from != to) {
 			const uint32_t at = pass.from, length = eventLength(at);

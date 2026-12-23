@@ -20,9 +20,9 @@ SECTIONS
 {
     .start : { KEEP(*(.text.crt0)) . = ALIGN(4); } > XIP
     .hot_text : { /* (before .text, which would take it all) */ _hot_start = .;
-        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render)
+        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder*ELi*EfE* .text*leanLadder*ELi*Ef*)
         *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter* .text*BroogFilter* .text*Bruno106Filter*)
-        *bruno106_osc.o(.text*)
+        *bruno106_osc.o(.text*) *bribe_saws.o(.text*)
         . = ALIGN(4); _hot_end = .; } > HOT AT > XIP
     _hot_load = LOADADDR(.hot_text);
     .text : { *(.text*) . = ALIGN(4); _text_calls_end = .; *(.rodata*) . = ALIGN(4); _etext = .; } > XIP

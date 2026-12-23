@@ -69,9 +69,16 @@ void synced(uint32_t start, uint32_t inc, float inverse, uint32_t ratio, uint32_
 		q = fresh, m = next, i = at;
 	}
 }
+uint32_t randomState = 0x9E3779B9u;
+uint32_t nextRandom() { uint32_t x = randomState; x ^= x << 13, x ^= x >> 17, x ^= x << 5; return randomState = x; }
 } // namespace
 
-void Saws::render(int32_t* outL, int32_t* outR, int numSamples, const SawSettings& s, int32_t amplitude, int32_t step) {
+void Saws::start(uint32_t retrig) {
+	const bool anywhere = retrig == 0xFFFFFFFFu;
+	for (uint32_t& p : phase) p = anywhere ? nextRandom() : retrig;
+	subPhase = anywhere ? nextRandom() : retrig, saws_ = 0;
+}
+void Saws::render(float* outL, float* outR, int numSamples, const SawSettings& s, int32_t amplitude, int32_t step) {
 	const int saws = s.density < 1 ? 1 : s.density > kMaxSaws ? kMaxSaws : s.density;
 	if (saws_ != saws || wave_ != s.waveIndex) {
 		const float x = clampf(((float)s.waveIndex + 1073741824.f) * kUnit, 0.f, 1.f), x2 = x * x, x8 = (x2 * x2) * (x2 * x2);
@@ -83,10 +90,11 @@ void Saws::render(int32_t* outL, int32_t* outR, int numSamples, const SawSetting
 	if (width_ != s.width) { const float w = (float)s.width / 50.f; near_ = std::sqrt(1.f + w), far_ = std::sqrt(1.f - w), width_ = s.width; }
 	float shape = (float)(int32_t)s.pulseWidth * kUnit; shape = shape < 0 ? -shape : shape; if (shape < 1.f / 1024.f) shape = 0.f;
 	const bool shifting = ratio_ > 1.002f, stereo = outR && s.width > 0;
-	const float gl[3] = {weight_, weight_ * near_, weight_ * far_}, gr[3] = {weight_, weight_ * far_, weight_ * near_};
-	const uint32_t subInc = s.phaseIncrement >> 1; const float subGain = (float)s.subLevel / 50.f;
+	const float wl = stereo ? weight_ * s.left : weight_, wr = weight_ * s.right;
+	const float gl[3] = {wl, wl * near_, wl * far_}, gr[3] = {wr, wr * far_, wr * near_};
+	const uint32_t subInc = s.phaseIncrement >> 1; const float subGain = (float)s.subLevel / 50.f; const float subL = stereo ? subGain * s.left : subGain, subR = subGain * s.right;
 	const bool sub = subGain > 0.f && subInc != 0 && subInc < 0x80000000u;
-	float amp = (float)amplitude * 0.5f; const float ampStep = (float)step * 0.5f;
+	float amp = (float)amplitude * 0.5f; const float ampStep = (float)step * 0.5f, pl = s.left, pr = s.right;
 	for (int done = 0; done < numSamples; done += 64) {
 		const int n = numSamples - done < 64 ? numSamples - done : 64;
 		Sum sum[2]; Sum* const b = stereo ? &sum[1] : nullptr;
@@ -108,8 +116,8 @@ void Saws::render(int32_t* outL, int32_t* outR, int numSamples, const SawSetting
 		}
 		if (sub) {
 			const float inverse = 1.f / (float)subInc;
-			saw(subPhase, subInc, inverse, n, subGain, subGain, sum[0], b);
-			if (s.subSquare) saw(subPhase + 0x80000000u, subInc, inverse, n, -subGain, -subGain, sum[0], b);
+			saw(subPhase, subInc, inverse, n, subL, subR, sum[0], b);
+			if (s.subSquare) saw(subPhase + 0x80000000u, subInc, inverse, n, -subL, -subR, sum[0], b);
 			subPhase += subInc * (uint32_t)n;
 		}
 		float l = sum[0].at, a = amp; const float slope = sum[0].slope;
@@ -117,10 +125,11 @@ void Saws::render(int32_t* outL, int32_t* outR, int numSamples, const SawSetting
 			float r = sum[1].at; const float slopeR = sum[1].slope;
 			for (int i = 0; i < n; i++) {
 				a += ampStep, l += slope + sum[0].d[i + 1], r += slopeR + sum[1].d[i + 1];
-				outL[done + i] += (int32_t)(l * a), outR[done + i] += (int32_t)(r * a);
+				outL[done + i] += l * a, outR[done + i] += r * a;
 			}
 		}
-		else for (int i = 0; i < n; i++) { a += ampStep, l += slope + sum[0].d[i + 1]; const int32_t v = (int32_t)(l * a); outL[done + i] += v; if (outR) outR[done + i] += v; }
+		else if (outR) for (int i = 0; i < n; i++) { a += ampStep, l += slope + sum[0].d[i + 1]; const float v = l * a; outL[done + i] += v * pl, outR[done + i] += v * pr; }
+		else for (int i = 0; i < n; i++) a += ampStep, l += slope + sum[0].d[i + 1], outL[done + i] += l * a;
 		amp = a;
 	}
 }

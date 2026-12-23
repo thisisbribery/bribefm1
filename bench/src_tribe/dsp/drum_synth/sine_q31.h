@@ -40,6 +40,9 @@ constexpr std::array<int32_t, kSize + 1> makeTable() {
 	return table;
 }
 
+#ifdef BRIBE_FM1 // in RAM: with one core reading it from the flash on every sample, the other core's sums went wrong now and then
+__attribute__((section(".data.sine_q31")))
+#endif
 inline constexpr std::array<int32_t, kSize + 1> kTable = makeTable();
 
 /// sin(2 pi phase / 2^32), q31, from the table with linear interpolation

@@ -232,6 +232,8 @@ def build_app():
         flags.append("-DOSC_BENCH=1")
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
+    if os.environ.get("BRIBE_NANLOG") == "1": flags.append("-DBRIBE_NANLOG=1")
+    if os.environ.get("BRIBE_PROFILE") == "1": flags.append("-DBRIBE_PROFILE=1")   # time the parts of a voice (console: status)
     if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
         flags.append("-DTRIBE_PROF=1")
     if kit and os.environ.get("BRIBE_WIDE") == "1":   # the Deluge stream as 11 channels of 16 bits (usb.c)
@@ -271,6 +273,8 @@ def build_app():
     cxx = ("-target", "pi32v2", "-std=c++1z", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
            "-mcpu=r3", "-mfprev1", "-ffp-contract=off", "-fno-threadsafe-statics", "-nostdinc++", "-Ibench/shim",
            "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c",
+           *(("-DBRIBE_NANLOG=1",) if os.environ.get("BRIBE_NANLOG") == "1" else ()),
+           *(("-DBRIBE_PROFILE=1",) if os.environ.get("BRIBE_PROFILE") == "1" else ()),
            *(("-DTRIBE_PROF=1",) if os.environ.get("TRIBE_PROF") == "1" else ()))
     # with the kit rows, the synths and the 303: the Deluge's engines (tools/sync_engines.sh) and filters as well
     if kit and not ONLY:
@@ -282,6 +286,7 @@ def build_app():
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
     if kit:
         ed, fd = SRC / "bench" / "src_eng" / "dsp", SRC / "bench" / "src_filter" / "dsp" / "filter"
+        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o")]   # BRIBERSAW
         voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
             SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
             SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
@@ -290,13 +295,13 @@ def build_app():
             *[fd / (f + ".cpp") for f in ("filter_set", "lpladder", "hpladder", "svf")])]
         if os.environ.get("OSC_BENCH") == "1":   # BRIBERSAW and the DX7: a speed test (bench/osc)
             dx = SRC / "bench" / "src_dx"
-            voice += [(f, OUT / ("osc_" + f.stem + ".o")) for f in (SRC / "bench" / "osc" / "osc_bench.cpp", SRC / "bench" / "osc" / "saws.cpp",
+            voice += [(f, OUT / ("osc_" + f.stem + ".o")) for f in (SRC / "bench" / "osc" / "osc_bench.cpp",
                       *[dx / (n + ".cpp") for n in ("EngineMkI", "fm_core", "fm_op_kernel", "env", "pitchenv", "dx7note", "math_lut")])]
         tribe = [o for _, o in voice[1:]] + [OUT / "eng_transients.o", OUT / "eng_xia_tables.o"]
         tc_all(*[("pi32v2/bin/clang++", *(["-Ibench/src_dx"] if o.name.startswith("osc_") else []), *kflags, f, "-o", o) for f, o in voice],
                ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
                 ed / "drum_synth" / "drum_synth_transients.c", "-o", OUT / "eng_transients.o"),
-               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-c",
+               ("cc", "-target", "pi32v2", "-O2", "-ffunction-sections", "-fdata-sections", "-Dconst=", "-c",   # (in RAM, as sine_q31.h says)
                 ed / "drum_synth" / "xia_tables.c", "-o", OUT / "eng_xia_tables.o"))
     else:
         tc("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o")

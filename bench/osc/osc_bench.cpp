@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // BRIBERSAW and the DX7 bare on the FM-1, before either moves in: what a voice costs, 64 frames a half (console: osct)
-#include "saws.h"
+#include "../../bribe/saws.h"
 #include "engine.h"
 #include "math_lut.h"
 #include "dx_presets.h"
@@ -46,7 +46,9 @@ static void next(int i) {
 	if (i < kNumSaws) {
 		const SawCase& c = kSaws[i];
 		const fm1::SawSettings s{(uint32_t)(c.hz * (4294967296.f / 44100.f)), c.wave, c.shape ? 0x40000000u : 0u, c.shift, c.density, c.width, c.sub, true};
-		saws.render(outL, c.width ? outR : nullptr, 64, s, 1 << 27, 100);
+		static float fl[64], fr[64]; for (int k = 0; k < 64; k++) fl[k] = fr[k] = 0.f;
+		saws.render(fl, c.width ? fr : nullptr, 64, s, 1 << 27, 100);
+		for (int k = 0; k < 64; k++) outL[k] = (int32_t)fl[k], outR[k] = (int32_t)fr[k];
 		return;
 	}
 	DxPatch* patch = (DxPatch*)memPatch; DxVoice* v = (DxVoice*)memVoice; const DxVoiceCtrl ctrl;

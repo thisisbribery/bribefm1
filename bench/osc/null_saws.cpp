@@ -1,6 +1,6 @@
 // The Deluge's BRIBERSAW against bench/osc/saws.cpp, on the Mac
 #include "dsp/oscillators/bribersaw.h"
-#include "saws.h"
+#include "../../bribe/saws.h"
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -17,7 +17,7 @@ int main() {
 		fm1::Saws b; b.start(p.p, p.sub); fm1::SawSettings f{s.phaseIncrement, s.waveIndex, s.pulseWidth, s.shift, s.density, s.width, s.subLevel, s.subSquare};
 		double e = 0, d = 0;
 		for (int h = 0; h < 60; h++) {
-			alignas(16) int32_t al[64] = {}, ar[64] = {}, bl[64] = {}, br[64] = {}; const int amp = 1 << 28, st = h % 3 ? 100000 : -100000;
+			alignas(16) int32_t al[64] = {}, ar[64] = {}; float bl[64] = {}, br[64] = {}; const int amp = 1 << 28, st = h % 3 ? 100000 : -100000;
 			a.render(al, ar, 64, s, amp, st, true); b.render(bl, br, 64, f, amp, st);
 			if (!(s.width > 0)) memcpy(ar, al, sizeof ar);
 			for (int i = 0; i < 64; i++) e += (double)al[i] * al[i] + (double)ar[i] * ar[i], d += pow((double)al[i] - bl[i], 2) + pow((double)ar[i] - br[i], 2);
