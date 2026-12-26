@@ -242,6 +242,7 @@ private:
 	float ceil_, invCeil_, wet_; ///< The drive clipper's ceiling (Pro-54 units) and how much of it is heard
 	float outGain_; ///< Back to q31 (as q31_from_float takes it, 1 = full scale), less the drive, and the passband at
 	                ///< no resonance brought back to unity
+	q31_t knobsWere_[3]; ///< What the coefficients are for, once primed_
 	bool primed_;   ///< w_ holds a cutoff (false after a reset: the first buffer starts at its target)
 };
 

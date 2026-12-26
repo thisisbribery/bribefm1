@@ -37,6 +37,7 @@ extern "C" { uint32_t bribe_nan[28]; }
 #endif
 #define INLINE __attribute__((always_inline)) inline
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
+uint32_t eng_epoch = 1;  ///< moves with every setup: an engine looks at its patch again (tools/eng_fm1_settings.py)
 uint32_t eng_alt = 15;   ///< the engines' own ways through on this machine (tools/eng_fm1_paths.py): the same sound
 bool eng_reseed = false;
 
@@ -1155,7 +1156,7 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 		else
 			memset(&v, 0, sizeof v);
 		v.used = true;
-		v.spreadPan = (P.spread && P.polyphony == POLY) ? placeInStereo(note) : 0;
+		v.spreadPan = P.spread ? placeInStereo(note) : 0;
 		for (int u = 0; u < P.unison; u++) {
 			noise(), noise(); // (the Deluge starts its other oscillators' phases here)
 		}
@@ -1790,9 +1791,9 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	LAP(4);
 
 	int32_t l = 1073741823, r = 1073741823, pan = 0;
-	if (P.panCabled || (P.spread && P.polyphony == POLY)) {
+	if (P.panCabled || P.spread) {
 		pan = v.final[PAN];
-		if (v.spreadPan && P.spread && P.polyphony == POLY)
+		if (v.spreadPan && P.spread)
 			pan = addSat(pan, (int32_t)((int64_t)v.spreadPan * P.spread / 50));
 	}
 	if (pan)
@@ -1847,7 +1848,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 bool lpfOn() const { return P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin); }
 /// A kit row whose voice will go straight into the kit (KitSink: renderVoice()'s tail), so it needs no clear buffers
 bool goesDirect() const {
-	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
+	const bool voicePan = P.panCabled || P.spread;
 	return kTribe && kSlots == 1 && !asDeluge && !voicePan && !P.wide;
 }
 /// Adds n (up to kBlock) frames of every voice
@@ -1861,7 +1862,7 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 		globalSource[i] = lfoRender(globalLfo[i], shape.wave, lfoIncrement(shape, rate), n);
 		globalChanged |= (uint32_t)(was != globalSource[i]) << i;
 	}
-	const bool voicePan = P.panCabled || (P.spread && P.polyphony == POLY);
+	const bool voicePan = P.panCabled || P.spread;
 	const bool stereo = voicePan || P.wide;
 	if (sink) { // (a kit row: its one voice can go straight into the kit, with the pan below)
 		const int32_t pan = value[PAN] >> 1;
@@ -1954,6 +1955,8 @@ bool setup(const uint8_t* b, int32_t length) {
 	q.spread = b[6];
 	q.spreadMode = b[7];
 	q.polyphony = b[8];
+	if (q.polyphony != POLY && (q.polyphony != AUTO || kTribe)) // (Sound::canSpreadVoices(): since 1.79 AUTO on a track too)
+		q.spread = 0;
 	q.maxVoices = (uint8_t)std::max<int>(b[9], 1);
 	q.transpose = (int16_t)get14(b + 10);
 	q.oscTranspose = (int16_t)get14(b + 12);
@@ -2080,6 +2083,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	memset(drumPatch, 0, sizeof drumPatch);
 	for (int i = 0; i < dsynth::Patch::NUM_PARAMS; i++)
 		((dsynth::Patch*)drumPatch)->bytes()[i] = q.drumBytes[i];
+	eng_epoch += eng_epoch == 0xFFFFFFFFu ? 2 : 1; // (never 0)
 	commonStale = true;
 	plainKnown = false;
 	loaded = true;

@@ -57,6 +57,7 @@ for v in ('wave', 'saw', 'square'):
 p.write_text(s)
 P
 python3 tools/eng_fm1_paths.py
+python3 tools/eng_fm1_settings.py
 # the filters' base without double maths (the FM-1 has no unit for it): the same numbers
 python3 - <<'Q'
 from pathlib import Path

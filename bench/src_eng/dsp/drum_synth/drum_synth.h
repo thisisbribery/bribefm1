@@ -797,8 +797,24 @@ private:
 	Settings settings_{};
 	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
 	bool settingsValid_ = false;
-	// The patch and controls settingsFrom_ came from, so an unchanged buffer skips working the bytes out again
-	std::array<uint8_t, Patch::NUM_PARAMS> rawPatch_{};
+	uint32_t epochWas_ = 0; ///< eng_epoch when the patch's bytes were last looked at
+	bool stale_ = true;     ///< A knob or the patch has moved since made_ was
+	/// The engine's own settings, made when stale_ (one engine plays at a time, and another one means another patch)
+	alignas(4) uint8_t made_[72] = {};
+	template <class T, class F> const T& made(F&& work) {
+		static_assert(sizeof(T) <= sizeof made_ && alignof(T) <= 4);
+		T& t = *reinterpret_cast<T*>(made_);
+		if (stale_) {
+			t = work();
+			stale_ = false;
+			pitchKnown_ = false;
+		}
+		return t;
+	}
+	bool pitchKnown_ = false; ///< brophetPitch_ is for pitchFor_ and these settings, and this note's drift
+	uint32_t pitchFor_ = 0;
+	float brophetPitch_[2] = {};
+	// The controls settingsFrom_ came from, so an unchanged buffer skips working the bytes out again
 	std::array<int32_t, DrumControls::NUM_SLOTS> rawControls_{};
 
 	Osc main_, mod_, mod2_, noise_;

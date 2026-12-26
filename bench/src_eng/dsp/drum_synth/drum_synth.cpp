@@ -43,6 +43,7 @@ extern const int16_t sineWaveSmall[];
 // The envelope rates, also from util/lookuptables
 extern const int32_t releaseRateTable64[65];
 
+extern uint32_t eng_epoch;
 namespace deluge::dsp::drum_synth {
 
 namespace {
@@ -1059,10 +1060,11 @@ void storeControlsInPatch(const DrumControls& controls, Patch& patch) {
 
 void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 	// Most buffers bring the same patch and controls as the last one
-	if (settingsValid_ && patch.bytes() == rawPatch_ && controls.values == rawControls_) {
+	if (settingsValid_ && eng_epoch && eng_epoch == epochWas_ && controls.values == rawControls_) {
 		return;
 	}
-	rawPatch_ = patch.bytes();
+	epochWas_ = eng_epoch;
+	stale_ = true;
 	rawControls_ = controls.values;
 
 	std::array<uint8_t, Patch::NUM_PARAMS> effective;
@@ -1733,6 +1735,7 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                       int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                       int32_t amplitudeIncrement) {
+	const cyc::Settings& settings = made<cyc::Settings>([&] {
 	cyc::Settings settings;
 	auto knob = [&](int32_t slot) {
 		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
@@ -1743,6 +1746,8 @@ void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS
 	settings.decay = knob(DrumControls::COMMON_DECAY);
 	settings.drive = knob(DrumControls::CYC_DRIVE);
 	settings.punch = p[Patch::XIA_PUNCH] != 0;
+	return settings;
+	});
 
 	// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'. Added straight into
 	// the buffer at the Deluge's amplitude, in the engine's own output pass.
@@ -1755,6 +1760,7 @@ void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS
 
 void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
                       int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
+	const gin::Settings& s = made<gin::Settings>([&] {
 	auto knob = [&](int32_t slot) {
 		return static_cast<float>(std::clamp<int32_t>(DrumControls::toKnob(controls.values[slot]), 0, 0x7F00)) / 0x7F00;
 	};
@@ -1786,6 +1792,8 @@ void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	s.eqFreq = knob(DrumControls::GIN_EQ_FREQ);
 	s.eqGain = (eqGain <= 64) ? eqGain / 128.f : 0.5f + (eqGain - 64) / 126.f;
 	s.level = gin::levelGain(p[Patch::GIN_LEVEL] / 127.f);
+	return s;
+	});
 
 	constexpr int32_t kChunk = 64;
 	std::array<int32_t, kChunk> chunk;
@@ -1837,7 +1845,7 @@ ultrakik::Settings ultrakikSettings(const std::array<uint8_t, Patch::NUM_PARAMS>
 void Voice::renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls,
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
-	const ultrakik::Settings s = ultrakikSettings(p, controls);
+	const ultrakik::Settings& s = made<ultrakik::Settings>([&] { return ultrakikSettings(p, controls); });
 	constexpr int32_t kChunk = 64;
 	std::array<int32_t, kChunk> chunk;
 	int32_t* out = buffer;
@@ -2143,15 +2151,22 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 		}
 		seed += 0x9E3779B9;
 		brophet::trigger(xia_.brophet, ringsKnob(controls, DrumControls::BROPHET_ANALOG), seed);
+		pitchKnown_ = false;
 	}
-	const brophet::Settings s = brophetSettings(p, controls);
+	const brophet::Settings& s = made<brophet::Settings>([&] { return brophetSettings(p, controls); });
 	const float env = (static_cast<float>(polyModEnvelope_) * (1.f / 4294967296.f)) + 0.5f;
 
 	constexpr int32_t kChunk = 64;
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	const brophet::Pitch pitch = brophet::pitchFor(xia_.brophet, s, basePhaseIncrement);
+	if (!pitchKnown_ || pitchFor_ != basePhaseIncrement) {
+		const brophet::Pitch now = brophet::pitchFor(xia_.brophet, s, basePhaseIncrement);
+		brophetPitch_[0] = now.a, brophetPitch_[1] = now.b;
+		pitchFor_ = basePhaseIncrement;
+		pitchKnown_ = true;
+	}
+	const brophet::Pitch pitch{brophetPitch_[0], brophetPitch_[1]};
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		brophet::render(xia_.brophet, s, pitch, env, chunk.data(), n);
@@ -2403,7 +2418,7 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 		seed += 0x9E3779B9;
 		broog::trigger(xia_.broog, ringsKnob(controls, DrumControls::BROOG_SLOP), seed);
 	}
-	const broog::Settings s = broogSettings(p, controls);
+	const broog::Settings& s = made<broog::Settings>([&] { return broogSettings(p, controls); });
 	// FILTER MOD for the ladder: this voice's first unison part to render fills it, the ladder takes it (see
 	// broog::FilterFm)
 	auto& fm = broog::filterFm;
@@ -2488,7 +2503,7 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 		seed += 0x9E3779B9;
 		brash101::trigger(xia_.brash101, ringsKnob(controls, DrumControls::BRASH_SLOP), seed);
 	}
-	const brash101::Settings s = brash101Settings(p, controls);
+	const brash101::Settings& s = made<brash101::Settings>([&] { return brash101Settings(p, controls); });
 
 	constexpr int32_t kChunk = 64;
 	std::array<float, kChunk> chunk;

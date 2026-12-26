@@ -31,6 +31,10 @@ float fastAtan(float x) {
 
 q31_t BrophetFilter::setConfig(q31_t frequency, q31_t resonance, FilterMode mode, q31_t morph, q31_t filterGain) {
 	(void)mode;
+	if (primed_ && knobsWere_[0] == frequency && knobsWere_[1] == resonance && knobsWere_[2] == morph) {
+		return filterGain;
+	}
+	knobsWere_[0] = frequency, knobsWere_[1] = resonance, knobsWere_[2] = morph;
 	// The Deluge's cutoff as tan(pi fc / fs), 1 = 2^28, as its ladders take it. Pro-54 works in 2 pi fc / fs.
 	const float g = static_cast<float>(instantTan(lshiftAndSaturate<5>(frequency))) * (1.f / 268435456.f);
 	float w = 2.f * fastAtan(std::max(g, 0.f));

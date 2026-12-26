@@ -23,6 +23,7 @@ static uint32_t ticks() { return bribe_ticks(); }
 #endif
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
 constexpr int kHalf = 128;
+uint32_t eng_epoch = 0;   ///< 0: the patches here change with no setup, so every block looks
 uint32_t eng_alt = 0;     ///< the FM-1's own ways (tools/eng_fm1_paths.py)
 bool eng_reseed = false; ///< a sound check: every note from the same random numbers
 extern "C" void eng_set_alt(uint32_t a) { eng_alt = a; }
