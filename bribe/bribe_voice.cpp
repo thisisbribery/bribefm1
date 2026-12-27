@@ -40,7 +40,6 @@ extern "C" { uint32_t bribe_nan[28]; }
 #define INLINE __attribute__((always_inline)) inline
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
 uint32_t eng_epoch = 1;  ///< moves with every setup: an engine looks at its patch again (tools/eng_fm1_settings.py)
-uint32_t eng_alt = 15;   ///< the engines' own ways through on this machine (tools/eng_fm1_paths.py): the same sound
 bool eng_reseed = false;
 float* eng_raw = nullptr; ///< (tools/eng_fm1_through.py)
 

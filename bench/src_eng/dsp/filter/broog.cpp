@@ -18,7 +18,7 @@
 #include <bit>
 #include <cmath>
 
-extern uint32_t eng_alt;
+constexpr uint32_t eng_alt = 15; ///< (all of them: the others are gone from the build)
 namespace deluge::dsp::filter {
 
 namespace {

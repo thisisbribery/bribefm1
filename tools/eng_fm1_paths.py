@@ -7,7 +7,7 @@ from pathlib import Path
 R = Path(__file__).resolve().parent.parent / "bench" / "src_eng" / "dsp"
 def sub(f, a, b, n=1):
     p = R / f; s = p.read_text(); assert s.count(a) == n, (f, a, s.count(a)); p.write_text(s.replace(a, b))
-sub("filter/brophet.cpp", "namespace deluge::dsp::filter {\n", "extern uint32_t eng_alt;\nnamespace deluge::dsp::filter {\n")
+sub("filter/brophet.cpp", "namespace deluge::dsp::filter {\n", "constexpr uint32_t eng_alt = 15; ///< (all of them: the others are gone from the build)\nnamespace deluge::dsp::filter {\n")
 sub("filter/brophet.cpp", """	const float d = d_, inGain = inGain_, outGain = outGain_, ceil = ceil_, invCeil = invCeil_, wet = wet_;
 	State st = l;
 	Par p;
@@ -41,7 +41,7 @@ sub("filter/brophet.cpp", """	const float d = d_, inGain = inGain_, outGain = ou
 	State st = l;
 	Par p;
 """)
-sub("filter/broog.cpp", "namespace deluge::dsp::filter {\n", "extern uint32_t eng_alt;\nnamespace deluge::dsp::filter {\n")
+sub("filter/broog.cpp", "namespace deluge::dsp::filter {\n", "constexpr uint32_t eng_alt = 15; ///< (all of them: the others are gone from the build)\nnamespace deluge::dsp::filter {\n")
 sub("filter/broog.cpp", """	if (run.fm == nullptr) {
 		plainScalar(""", """	if (run.fm == nullptr && (eng_alt & 2u)) { // tick()'s own steps, the coefficients held for a run
 		const int32_t len = moving(run) ? kRun : n;
@@ -73,7 +73,7 @@ sub("filter/broog.cpp", """	if (run.fm == nullptr) {
 	else if (run.fm == nullptr) {
 		plainScalar(""")
 f = "drum_synth/brophet.cpp"
-sub(f, "namespace deluge::dsp::drum_synth::brophet {\n", "extern uint32_t eng_alt;\nnamespace deluge::dsp::drum_synth::brophet {\n")
+sub(f, "namespace deluge::dsp::drum_synth::brophet {\n", "constexpr uint32_t eng_alt = 15; ///< (all of them: the others are gone from the build)\nnamespace deluge::dsp::drum_synth::brophet {\n")
 sub(f, """	int32_t i = 0;
 	while (true) {
 		if (quad && i + 4 <= n) {""", """	int32_t i = 0;
