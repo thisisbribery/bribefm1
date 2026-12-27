@@ -784,12 +784,14 @@ private:
 
 	void updateSettings(const Patch& patch, const DrumControls& controls);
 	void startLxr();
-	void controlTick(uint32_t basePhaseIncrement);
+	void controlTick(uint32_t basePhaseIncrement, bool all);
 	int32_t random();
 	void lxrNoise(Osc* const* osc, int32_t* const* out, int32_t count, int32_t n);
 	void lxrOsc(Wave w, Osc& osc, const int32_t* by, int32_t depth, int32_t up, int32_t* out, int32_t n);
-	void lxrFilter(int32_t* x, int32_t n);
-	int32_t* lxrBlock(int32_t (*room)[32], int32_t n, bool& full);
+	void lxrNoisy(const int32_t* from, float* out, int32_t n);
+	void lxrMain(uint32_t base, const int32_t* by, const int32_t& depth, int32_t up, int32_t* out, int32_t n);
+	void lxrTick(uint32_t base);
+	void lxrBlock(uint32_t base, float* out, int32_t n, float& levelAt, float coef, float topAt);
 	bool lxrSteady_ = false; ///< The last controlTick() left nothing still moving: until a setting or the pitch does, the next would be the same
 	int32_t transientSample();
 
