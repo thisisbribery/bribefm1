@@ -1711,9 +1711,20 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	}
 	return true;
 }
+/// By what a row has: a reverb send, a pan, a volume on the move (kStill: not, as nearly always)
 template <bool kSend, bool kFromOsc = false>
 static void sinkBlock(KitSink& k, const int32_t* out, int32_t n, float amp, float step, float level, float levelStep,
                       const float* oscIn = nullptr) {
+	if (k.volStep)
+		sinkRun<kSend, kFromOsc, true, false>(k, out, n, amp, step, level, levelStep, oscIn);
+	else if (k.pan)
+		sinkRun<kSend, kFromOsc, true, true>(k, out, n, amp, step, level, levelStep, oscIn);
+	else
+		sinkRun<kSend, kFromOsc, false, true>(k, out, n, amp, step, level, levelStep, oscIn);
+}
+template <bool kSend, bool kFromOsc, bool kPan, bool kStill>
+INLINE static void sinkRun(KitSink& k, const int32_t* out, int32_t n, float amp, float step, float level, float levelStep,
+                           const float* oscIn) {
 	// drumBlock(): oscOut, or a filter's; renderVoice(): the row's level; renderSound(): its pan; rowMix(). Gains multiplied out
 	constexpr float kQ = 1.f / 536870912.f, kMix = 1.f / 134217728.f; // (>> 32 << 5)
 	const float panL = k.pan ? (float)k.panL * (1.f / 1073741824.f) : 1.f, panR = k.pan ? (float)k.panR * (1.f / 1073741824.f) : 1.f;
@@ -1721,6 +1732,7 @@ static void sinkBlock(KitSink& k, const int32_t* out, int32_t n, float amp, floa
 	float vol = (float)k.vol * kMix;
 	int32_t *l = k.l, *r = k.r, *s = k.s;
 	amp *= kQ, step *= kQ;
+	const float outL = kStill ? panL * vol : panL, outR = kStill ? panR * vol : panR;
 	const auto one = [&](int32_t i) __attribute__((always_inline)) {
 		float x;
 		level += levelStep;
@@ -1732,10 +1744,13 @@ static void sinkBlock(KitSink& k, const int32_t* out, int32_t n, float amp, floa
 		}
 		if (kSend)
 			s[i] += (int32_t)(x * send);
-		vol += volStep;
-		x *= vol;
-		l[i] += (int32_t)(x * panL);
-		r[i] += (int32_t)(x * panR);
+		if (!kStill) {
+			vol += volStep;
+			x *= vol;
+		}
+		const int32_t y = (int32_t)(x * outL);
+		l[i] += y;
+		r[i] += kPan ? (int32_t)(x * outR) : y;
 	};
 	int32_t i = 0;
 	for (; i + 2 <= n; i += 2) {
