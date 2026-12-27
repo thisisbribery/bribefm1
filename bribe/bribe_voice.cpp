@@ -2504,30 +2504,46 @@ struct Acid {
 	uint32_t eventTime;
 	float pitch;
 	bool built, loaded, stale;
+	bool mapped, rangeWas; ///< controls holds what valueWas came to
+	int32_t valueWas[6];
 	uint8_t generation;
 
 	acid::Open303& v() { return *(acid::Open303*)voice; }
 	float knob(int p) const { return ((float)value[p] + 2147483648.f) * (1.f / 4294967296.f); }
 	static float curve(float at, float min, float max) { return min * powf(max / min, at); }
+	/// The knobs as the 303 has them. One that hasn't moved keeps what it came to (each costs a power or two)
 	void map() {
 		stale = false;
 		acid::Controls& c = controls;
-		c.cutoff = c.fishRange ? curve(knob(LPF_FREQ), 100.f, 5000.f) : curve(knob(LPF_FREQ), 314.f, 2394.f);
+		const bool all = !mapped || rangeWas != c.fishRange;
+		int32_t* was = valueWas;
+		const auto moved = [&](int p) { const bool m = all || value[p] != *was; *was++ = value[p]; return m; }; // (always asked for in the same order)
+		if (moved(LPF_FREQ))
+			c.cutoff = c.fishRange ? curve(knob(LPF_FREQ), 100.f, 5000.f) : curve(knob(LPF_FREQ), 314.f, 2394.f);
 		c.resonance = 100.f * knob(LPF_RES);
 		c.envMod = 100.f * knob(MOD0_VOLUME);
-		c.decay = -115.f / logf(0.03f + (0.96f - 0.03f) * knob(MOD1_VOLUME));
-		c.accentDecay = std::clamp(0.5f * c.decay * exp2f(6.f * (knob(B_WAVE) - 0.5f)), 10.f, 3000.f);
+		const bool decay = moved(MOD1_VOLUME), accentDecay = moved(B_WAVE);
+		if (decay)
+			c.decay = -115.f / logf(0.03f + (0.96f - 0.03f) * knob(MOD1_VOLUME));
+		if (decay || accentDecay)
+			c.accentDecay = std::clamp(0.5f * c.decay * exp2f(6.f * (knob(B_WAVE) - 0.5f)), 10.f, 3000.f);
 		c.accent = 100.f * knob(CARRIER0_FEEDBACK);
 		c.waveform = knob(CARRIER1_FEEDBACK);
-		c.slideTime = curve(knob(MOD0_FEEDBACK), 10.f, 300.f);
+		if (moved(MOD0_FEEDBACK))
+			c.slideTime = curve(knob(MOD0_FEEDBACK), 10.f, 300.f);
 		c.drive = knob(MOD1_FEEDBACK);
-		c.ampDecay = 60.f * powf(1230.f / 60.f, 2.f * knob(A_WAVE));
-		c.ampSustain = knob(A_WAVE) >= 0.98f ? 1.f : 0.f;
-		const float soft = knob(NOISE_VOLUME);
-		c.softAttack = soft > 0.f ? 0.3f * exp2f(6.6438562f * soft) : 0.f;
+		if (moved(A_WAVE)) {
+			c.ampDecay = 60.f * powf(1230.f / 60.f, 2.f * knob(A_WAVE));
+			c.ampSustain = knob(A_WAVE) >= 0.98f ? 1.f : 0.f;
+		}
+		if (moved(NOISE_VOLUME)) {
+			const float soft = knob(NOISE_VOLUME);
+			c.softAttack = soft > 0.f ? 0.3f * exp2f(6.6438562f * soft) : 0.f;
+		}
 		const float tracking = 2.f * knob(A_WIDTH) - 1.f, fm = 2.f * knob(B_WIDTH) - 1.f;
 		c.tracking = tracking > 0.f ? 1.5f * tracking : tracking;
 		c.filterFm = 8.f * fm * (fm < 0.f ? -fm : fm);
+		mapped = true, rangeWas = c.fishRange;
 		v().setControls(c);
 	}
 	/// Settings: generation, version, filter model, muffler, sweep, 1 accent sweep + 2 high resonance + 4 fish range,

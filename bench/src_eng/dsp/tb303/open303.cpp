@@ -423,7 +423,8 @@ void Open303::calculateEnvModScalerAndOffset() {
 	constexpr float sHiC = 0.864344900642434f;
 
 	float e = 0.01f * controls.envMod;
-	float c = std::log(controls.cutoff / c0) / std::log(c1 / c0);
+	constexpr float kLogRange = 2.03208843f; // log(c1 / c0)
+	float c = std::log(controls.cutoff / c0) / kLogRange;
 	if (controls.fishRange) {
 		// The Devil Fish's env mod: from none at all, the 303's least near the middle, its most near three quarters,
 		// and on up to about 2.5 times that
@@ -888,22 +889,12 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	cutoffNow = controls.cutoff;
 }
 
+#include "eng/open303_fm1.h"
+
 template <int32_t oversampling>
 void Open303::renderAt(std::span<int32_t> buffer, float gain) {
-	// Plain: what a stock 303 patch uses. Anything else takes the general loop. Only at 2x: at 1x the plain loop saves
-	// too little to be worth another 10 KB of code.
-	const float blend = controls.waveform;
-	const bool plain = oversampling > 1 && !isPositive(controls.drive) && controls.muffler == Muffler::OFF
-	                   && !controls.hiResonance && isZero(controls.filterFm) && !isBelow(attackRamp, 1.f)
-	                   && (isZero(blend) || floatBits(blend) == floatBits(1.f));
 	auto run = [&](auto modeTag) {
 		constexpr FilterMode mode = decltype(modeTag)::value;
-		if constexpr (oversampling > 1) {
-			if (plain) {
-				renderVoice<mode, oversampling, true>(buffer, gain);
-				return;
-			}
-		}
 		renderVoice<mode, oversampling, false>(buffer, gain);
 	};
 	switch (filter.mode()) {
@@ -924,7 +915,10 @@ void Open303::render(std::span<int32_t> buffer, float gain) {
 		return;
 	}
 
-	if (oversampling_ == 2) {
+	if (isZero(controls.filterFm)) {
+		renderParts(buffer.data(), (int32_t)buffer.size(), gain);
+	}
+	else if (oversampling_ == 2) {
 		renderAt<2>(buffer, gain);
 	}
 	else {
