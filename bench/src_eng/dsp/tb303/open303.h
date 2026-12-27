@@ -57,7 +57,7 @@ namespace deluge::dsp::tb303 {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 	return vget_lane_f32(vmin_f32(vmax_f32(vdup_n_f32(x), vdup_n_f32(lo)), vdup_n_f32(hi)), 0);
 #else
-	return std::clamp(x, lo, hi);
+	return __builtin_fminf(__builtin_fmaxf(x, lo), hi);
 #endif
 }
 
@@ -173,7 +173,7 @@ public:
 	}
 	void reset() { x1 = y1 = 0.f; }
 
-private:
+public: // (open303_fm1.h works on their states)
 	float b0 = 1.f, b1 = 0.f, a1 = 0.f;
 	float x1 = 0.f, y1 = 0.f;
 };
@@ -192,7 +192,7 @@ public:
 	}
 	void reset() { x1 = x2 = y1 = y2 = 0.f; }
 
-private:
+public: // (open303_fm1.h works on their states)
 	float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f;
 	float x1 = 0.f, x2 = 0.f, y1 = 0.f, y2 = 0.f;
 };
@@ -205,38 +205,31 @@ class HalfbandDecimator {
 public:
 	/// The two oversampled samples, the earlier first, in; one sample out
 	[[gnu::always_inline]] inline float process(float x0, float x1) {
-		// Each allpass, (c + z^-1) / (1 + c z^-1) at the output rate, as y = c x + k with k = x - c y kept for the next
-		// sample: one multiply-add on the chain, the other off it. The later sample takes coefficients 0, 2, 4, 6, the
-		// earlier 1, 3, 5, 7, side by side in NEON's two lanes (in d16 to d31, which leaves the scalar maths around it
-		// its registers).
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-		float32x2_t v = vset_lane_f32(x0, vdup_n_f32(x1), 1);
-#pragma GCC unroll 4
-		for (int32_t s = 0; s < kNumStages; s++) {
-			const float32x2_t c = vld1_f32(kCoefs[s]);
-			const float32x2_t y = vmla_f32(state[s], c, v);
-			state[s] = vmls_f32(v, c, y);
-			v = y;
+		// Each allpass as y = c (x - y1) + x1: one multiply, and an allpass's last output is the next one's last input
+		const float in[2] = {x1, x0};
+		float out = 0.f;
+		for (int32_t p = 0; p < 2; p++) {
+			float* const z = state[p];
+			float v = in[p];
+			for (int32_t s = 0; s < kNumStages; s++) {
+				const float y = kCoefs[s][p] * (v - z[s + 1]) + z[s];
+				z[s] = v;
+				v = y;
+			}
+			z[kNumStages] = v;
+			out += v;
 		}
-		return 0.5f * (vget_lane_f32(v, 0) + vget_lane_f32(v, 1));
-#else
-		float a = x1;
-		float b = x0;
-#pragma GCC unroll 4
-		for (int32_t s = 0; s < kNumStages; s++) {
-			const float ya = kCoefs[s][0] * a + state[s][0];
-			state[s][0] = a - kCoefs[s][0] * ya;
-			a = ya;
-			const float yb = kCoefs[s][1] * b + state[s][1];
-			state[s][1] = b - kCoefs[s][1] * yb;
-			b = yb;
-		}
-		return 0.5f * (a + b);
-#endif
+		return 0.5f * out;
 	}
-	void reset() { state = {}; }
+	void reset() {
+		for (auto& chain : state) {
+			for (float& z : chain) {
+				z = 0.f;
+			}
+		}
+	}
 
-private:
+public: // (open303_fm1.h works on their states)
 	static constexpr int32_t kNumStages = 4;
 	// hiir's compute_coefs_spec_order_tbw(8, (26100 - 18000) / 2 / 88200), in pairs: the later sample's, the earlier's
 	static constexpr float kCoefs[kNumStages][2] = {
@@ -245,11 +238,7 @@ private:
 	    {0.58653433161680857f, 0.71885551178769624f},
 	    {0.83581470660382784f, 0.94476504906938996f},
 	};
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-	std::array<float32x2_t, kNumStages> state{};
-#else
-	std::array<std::array<float, 2>, kNumStages> state{};
-#endif
+	float state[2][kNumStages + 1] = {}; ///< the later sample's chain, the earlier's: each allpass's last input, then the last output
 };
 
 /// Open303's TeeBeeFilter: a ladder with a highpass in its feedback path. Open303 leaves it linear (its saturation is
@@ -356,7 +345,7 @@ public:
 	}
 	void reset();
 
-private:
+public: // (open303_fm1.h works on their states)
 	/// Cubic soft clip, flat at +-1 from +-1.5, with a little offset for even harmonics (the offset's DC is taken back
 	/// out, so silence stays silent)
 	[[gnu::always_inline]] static inline float dirt(float x) {
@@ -426,13 +415,14 @@ public:
 	/// Adds the voice to a mono q31 buffer, with 1.0 at full scale scaled to gain
 	void render(std::span<int32_t> buffer, float gain);
 
-private:
+public: // (open303_fm1.h works on their states)
 	/// plain: none of drive, clipper, high resonance, filter FM, soft attack or a saw/square blend, so the sample loop
 	/// has no branches and the compiler can overlap its long chains of float maths. Same maths, same order.
 	template <FilterMode mode, int32_t oversampling, bool plain>
 	void renderVoice(std::span<int32_t> buffer, float gain);
 	template <int32_t oversampling>
 	void renderAt(std::span<int32_t> buffer, float gain);
+	void renderParts(int32_t* to, int32_t size, float gain); ///< the FM-1's (open303_fm1.h)
 	/// The rate the oscillator, filter and drive run at, from the oversampling setting
 	void setOversampling(int32_t oversampling);
 	float oversampledRate() const { return kSampleRate * (float)oversampling_; }
