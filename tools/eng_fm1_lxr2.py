@@ -11,6 +11,47 @@ def r(a, b, n=1):
     global s
     assert s.count(a) == n, (a[:80], s.count(a)); s = s.replace(a, b)
 
+# Most blocks bring the controls the last one did: told in half the steps
+r("	if (settingsValid_ && eng_epoch && eng_epoch == epochWas_ && controls.values == rawControls_) {\n		return;\n	}\n", """	if (settingsValid_ && eng_epoch && eng_epoch == epochWas_) {
+		static_assert(DrumControls::NUM_SLOTS % 7 == 0);
+		const int32_t *a = controls.values.data(), *b = rawControls_.data();
+		int32_t moved = 0;
+		for (int32_t i = 0; i < DrumControls::NUM_SLOTS; i += 7, a += 7, b += 7) {
+			moved |= (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]);
+		}
+		if (moved == 0) {
+			return;
+		}
+	}
+""")
+# The LXR past the other engines' questions
+a = s.index("	updateSettings(patch, controls);\n	if (isBrophet(settings_.engine)) {"); b = s.index("	if (pendingTrigger_) {\n		pendingTrigger_ = false;\n		startLxr();", a)
+body = s[a:b]
+head = "	updateSettings(patch, controls);\n"
+body = body[len(head):]
+up = "	amplitude <<= 2;\n	amplitudeIncrement <<= 2;\n"
+assert body.count(up) == 1
+body = body.replace(up, up.replace("\t", "\t\t"))
+s = s[:a] + head + "	if (isLxr(settings_.engine)) {\n		amplitude <<= 2; // (as the drum engines' below)\n		amplitudeIncrement <<= 2;\n	}\n	else {\n" + body + "	}\n" + s[b:]
+
+# The waves two samples a turn rather than four: half the code, for two cycles a sample
+r("""		for (; left >= 4; left -= 4, out += 4, by += FM ? 4 : 0) {
+			one(0);
+			one(1);
+			one(2);
+			one(3);
+		}
+		for (; left > 0; left--, out++, by += FM ? 1 : 0) {
+			one(0);
+		}
+""", """		for (; left >= 2; left -= 2, out += 2, by += FM ? 2 : 0) {
+			one(0);
+			one(1);
+		}
+		if (left > 0) {
+			one(0);
+		}
+""")
 # The control tick: all that only a setting or the pitch moves, once until one does
 r("void Voice::controlTick(uint32_t basePhaseIncrement) {", "void Voice::controlTick(uint32_t basePhaseIncrement, bool all) {")
 r("""	const float base = static_cast<float>(basePhaseIncrement);
@@ -37,22 +78,32 @@ s = s[:a] + """/// The snare's noise through its state variable filter (Zavalish
 /// from: the noise, when it's there already
 void Voice::lxrNoisy(const int32_t* from, float* out, int32_t n) {
 	const Settings& s = settings_;
+	if (from != nullptr) { // a held value at a time
+		const uint32_t inc = noise_.phaseIncrement;
+		noise_.phaseIncrement = 0;
+		while (n > 0) {
+			int32_t m = 1;
+			while (m < n && from[m] == from[0]) {
+				m++;
+			}
+			noise_.held = from[0];
+			lxrNoisy(nullptr, out, m);
+			from += m, out += m, n -= m;
+		}
+		noise_.phaseIncrement = inc;
+		return;
+	}
 	const float a1 = s.filterA1, g = s.filterA2 / a1, gk = g + s.filterK;
 	const uint32_t inc = noise_.phaseIncrement;
 	uint32_t phase = noise_.phase;
 	float held = static_cast<float>(noise_.held) * (1.f / 2147483648.f), s1 = filterState1_, s2 = filterState2_;
 	const auto pass = [&](auto pick) __attribute__((always_inline)) {
 		for (int32_t i = 0; i < n; i++) {
-			if (__builtin_expect(from != nullptr, 0)) {
-				held = static_cast<float>(from[i]) * (1.f / 2147483648.f);
-			}
-			else {
-				const uint32_t was = phase;
-				phase += inc;
-				if (__builtin_expect(phase < was, 0)) {
-					noise_.held = random();
-					held = static_cast<float>(noise_.held) * (1.f / 2147483648.f);
-				}
+			const uint32_t was = phase;
+			phase += inc;
+			if (__builtin_expect(phase < was, 0)) {
+				noise_.held = random();
+				held = static_cast<float>(noise_.held) * (1.f / 2147483648.f);
 			}
 			const float high = (held - gk * s1 - s2) * a1;
 			const float u = g * high;
@@ -75,9 +126,7 @@ void Voice::lxrNoisy(const int32_t* from, float* out, int32_t n) {
 		pass([](float, float band, float) __attribute__((always_inline)) { return band; });
 		break;
 	}
-	if (from == nullptr) {
-		noise_.phase = phase;
-	}
+	noise_.phase = phase;
 	filterState1_ = __builtin_fabsf(s1) < 1e-15f ? 0.f : s1;
 	filterState2_ = __builtin_fabsf(s2) < 1e-15f ? 0.f : s2;
 }
@@ -162,7 +211,6 @@ void Voice::lxrBlock(uint32_t base, float* out, int32_t n, float& levelAt, float
 	if (count) {
 		lxrNoise(noises, to, count, n);
 	}
-	float scale = 0.5f * kQ31 * 4.f; // (q31, half of it)
 	const float la = static_cast<float>(mainLevel_) * kQ31 * kQ31, lb = static_cast<float>(modLevel_) * kQ31;
 	float level = levelAt * 4.f;
 	const float top = topAt * 4.f;
@@ -233,18 +281,23 @@ void Voice::lxrBlock(uint32_t base, float* out, int32_t n, float& levelAt, float
 		}
 		break;
 	}
-	if (transient) {
-		const int32_t by = full != nullptr ? 1 : 0;
-		for (int32_t i = 0; i < n; i++) {
-			main[i] = add_saturate(main[i] >> by, transientSample());
-		}
-		scale = 2.f * kQ31; // (q30)
+	const float at = full != nullptr ? kQ31 : 2.f * kQ31; // (q31 or q30)
+	const int32_t* x = main;
+	if (transient) { // The transient's sample on top, to its end
+		const int8_t* const table = drumSynthTransientData[s.transientMode - kTransientSampleFirst];
+		const float loud = static_cast<float>(transientLevel_) * (kQ31 / 128.f);
+		const uint32_t inc = s.transientPhaseIncrement;
+		uint32_t phase = transientPhase_;
+		const int32_t m = std::min(n, static_cast<int32_t>((kTransientEnd - 1 - phase) / inc) + 1);
+		lxrOut(out, m, level, coef, top, [&](int32_t i) __attribute__((always_inline)) {
+			const float t = static_cast<float>(static_cast<int32_t>(table[phase >> 20])) * loud;
+			phase += inc;
+			return static_cast<float>(x[i]) * at + t;
+		});
+		transientPhase_ = phase;
+		x += m, out += m, n -= m;
 	}
-	else {
-		scale = 0.5f * kQ31;
-	}
-	const float at = scale;
-	lxrOut(out, n, level, coef, top, [&](int32_t i) __attribute__((always_inline)) { return static_cast<float>(main[i]) * at; });
+	lxrOut(out, n, level, coef, top, [&](int32_t i) __attribute__((always_inline)) { return static_cast<float>(x[i]) * at; });
 	levelAt = level * 0.25f;
 }
 
@@ -292,8 +345,6 @@ s = s[:a] + """	float* raw = numSamples <= 64 ? eng_raw : nullptr;
 		out += n;
 	}
 """ + s[b:]
-r("	float scale = 0.5f * kQ31 * 4.f; // (q31, half of it)\n", "")
-r("		scale = 2.f * kQ31; // (q30)\n	}\n	else {\n		scale = 0.5f * kQ31;\n	}\n	const float at = scale;\n", "	}\n	const float at = transient ? 2.f * kQ31 : kQ31; // (q30 or q31)\n")
 p.write_text(s)
 
 p = d / "drum_synth.h"

@@ -22,8 +22,14 @@ r("inline SvfOut svf(Voice::Svf& s, const SvfCoefs& c, float x) {", """/// The t
 	__asm__("" : "+r"(h));
 	return h;
 }
+/// The same by one that stays as it is all through a loop (which would keep it as 64 bits, two registers)
+[[gnu::always_inline]] inline int32_t topBy(int32_t a, int32_t still) {
+	__asm__("" : "+r"(still));
+	return top(a, still);
+}
 /// sine() and sineStep() (its phase half a step on already), the table's address in a register
 [[gnu::always_inline]] inline int32_t sineAt(const int32_t* table, uint32_t phase) {
+	__asm__("" : "+r"(phase)); // (or a loop keeps the phase twice over, once shifted, and runs out of registers)
 	const int32_t* const t = table + (phase >> (32 - sine_q31::kBits));
 	const int32_t a = t[0];
 	return a + top(t[1] - a, static_cast<int32_t>((phase << sine_q31::kBits) >> 1)) * 2;
@@ -278,18 +284,20 @@ template <bool kSweep>
 		x1 = stepAt(table, p2 + bendBy(stepAt(table, p3 + bendBy(was, half)), index));
 		return static_cast<float>((x0 >> 2) + (x1 >> 2) + (x2 >> 2));
 	};
-	const auto phase = [&](int32_t k) __attribute__((always_inline)) { return at[k][0] += at[k][1]; };
+	float bend = 1.f, env = envAt;
+	const float depth = p.depth, coef = p.pitchCoef;
+	const auto phase = [&](int32_t k) __attribute__((always_inline)) {
+		return at[k][0] += kSweep ? static_cast<uint32_t>(static_cast<int32_t>(p.inc[k] * bend)) : at[k][1];
+	};
 	for (int32_t i = 0; i < n; i++) {
 		if (kSweep) {
-			const float bend = 1.f + p.depth * envAt;
-			envAt *= p.pitchCoef;
-			for (int32_t k = 0; k < 6; k++) {
-				at[k][1] = static_cast<uint32_t>(p.inc[k] * bend);
-			}
+			bend = 1.f + depth * env;
+			env *= coef;
 		}
 		out[i] = one(phase(0), phase(1), phase(2), phase(3), phase(4), phase(5));
 	}
 	last[0] = x0, last[1] = x1, last[2] = x2;
+	envAt = env;
 }
 
 """ + s[i:]
@@ -311,8 +319,7 @@ s = s[:i] + """	{
 		}
 		m.osc[0].last = last[0], m.osc[2].last = last[1], m.osc[4].last = last[2];
 	}
-	// (the filters at the level they come out at)
-	constexpr float kIn = 4.f * 0.4f * kQ31;
+	constexpr float kIn = 4.f * 0.4f * kQ31 * kLevel; // (the filters, and all they hold, at the level they come out at)
 	float ringing[kChunk];
 	{
 		Svf3 hp(m.hp, p.hp);
@@ -336,7 +343,7 @@ s = s[:i] + """	{
 				bright *= brightCoef;
 			}
 			lp += cut * (x - lp);
-			out[i] = kLevel * lp;
+			out[i] = lp;
 		}
 	};
 	if (brightCoef != 1.f && bright != 0.f) {
@@ -471,25 +478,32 @@ s = s[:i] + """	if (modulated) {
 
 # --- Chord
 i = s.index("/// The chord's samples, with the odd harmonics (kOdd)"); j = s.index("[[gnu::always_inline]] inline void renderChord(", i)
-s = s[:i] + """/// Two of the chord's voices: into out, or added to what's there. The wave's odd harmonics and feedback, the depths of each
-/// for every sample (kWave), or neither
+s = s[:i] + """/// How far the chord's wave moves each phase: the odd harmonics' depth, going evenly by a step, and how much of that the
+/// feedback's is (always less than all, q31)
+struct Wave2 {
+	int32_t odd, oddBy, fb;
+};
+/// One of the chord's voices, a quarter of it, added to sum. kWave: with the wave's odd harmonics and feedback
 template <bool kWave>
-[[gnu::noinline]] void chordVoice(Voice::Osc& osc, Voice::Osc& modOsc, uint32_t inc, uint32_t inc2, const int32_t (*depth)[2], int32_t* __restrict sum, int32_t n) {
+[[gnu::noinline]] void chordVoice(Voice::Osc& osc, Voice::Osc& modOsc, uint32_t inc, uint32_t inc2, const Wave2& w, int32_t* __restrict sum, int32_t n) {
 	const int32_t* const table = sine_q31::kTable.data();
 	uint32_t phase = osc.phase, mod = modOsc.phase + kHalfStep;
 	int32_t x = osc.last;
 	modOsc.phase += inc2 * static_cast<uint32_t>(n);
+	int32_t odd = w.odd;
+	const int32_t oddBy = w.oddBy, fb = w.fb;
 	const auto one = [&](int32_t i) __attribute__((always_inline)) {
 		phase += inc;
 		uint32_t at = phase;
 		if (kWave) {
 			mod += inc2;
-			at += bendBy(stepAt(table, mod), depth[i][0]) + bendBy(x, depth[i][1]);
+			at += static_cast<uint32_t>(top((stepAt(table, mod) >> 1) + topBy(x, fb), odd)) << 5;
+			odd += oddBy;
 		}
 		x = sineAt(table, at);
 		sum[i] += x >> 2;
 	};
-	for (; n >= 2; n -= 2, sum += 2, depth += 2) {
+	for (; n >= 2; n -= 2, sum += 2) {
 		one(0);
 		one(1);
 	}
@@ -500,25 +514,37 @@ template <bool kWave>
 }
 
 """ + s[j:]
-r("Two of the chord's voices: into out, or added", "One of the chord's voices, a quarter of it, added to sum. kWave:")
 i = s.index("	const bool odd = d.sweepEnv != 0.f && p.odd != 0.f;"); j = s.index("\n}\n", i) + 1
 s = s[:i] + """	const bool wave = d.sweepEnv != 0.f && (p.odd != 0.f || p.fb != 0.f);
-	int32_t depth[kChunk][2]; // (when neither's on, the wave's envelope waits: nothing reads it)
-	if (wave) {
-		const float odd = p.odd * 536870912.f, fb = p.fb * 536870912.f, coef = p.sweepCoef;
-		float env = d.sweepEnv;
-		for (int32_t i = 0; i < n; i++) {
-			depth[i][0] = static_cast<int32_t>(env * odd);
-			depth[i][1] = static_cast<int32_t>(env * fb);
-			env *= coef;
-		}
-		d.sweepEnv = env;
-	}
 	int32_t* const sum = reinterpret_cast<int32_t*>(out); // (its samples as they add up)
 	std::fill(sum, sum + n, 0);
-	for (size_t k = 0; k < 4; k++) {
-		(wave ? chordVoice<true> : chordVoice<false>)(
-		    d.osc[k], d.mod[k], p.inc[k], p.inc2[k], depth, sum, n);
+	// (when the wave's off its envelope waits: nothing reads it)
+	const bool falls = wave && p.sweepCoef != 1.f;
+	const float c2 = p.sweepCoef * p.sweepCoef, c4 = c2 * c2, c8 = c4 * c4, c16 = c8 * c8;
+	for (int32_t i = 0; i < n;) {
+		// Its envelope takes a quarter of a second at the least: sixteen samples of it are a straight line to -94 dB
+		const int32_t m = falls ? least(n - i, 16) : n;
+		Wave2 w{};
+		if (wave) {
+			const float odd = p.odd * 536870912.f, env = d.sweepEnv;
+			w.odd = static_cast<int32_t>(env * odd), w.fb = static_cast<int32_t>(p.fb / p.odd * 2147483648.f); // (odd's never 0 alone)
+			if (falls) {
+				const float by = env * (c16 - 1.f) * (1.f / 16.f);
+				w.oddBy = static_cast<int32_t>(by * odd);
+				if (m == 16) {
+					d.sweepEnv = env * c16;
+				}
+				else {
+					for (int32_t k = 0; k < m; k++) {
+						d.sweepEnv *= p.sweepCoef;
+					}
+				}
+			}
+		}
+		for (size_t k = 0; k < 4; k++) {
+			(wave ? chordVoice<true> : chordVoice<false>)(d.osc[k], d.mod[k], p.inc[k], p.inc2[k], w, sum + i, m);
+		}
+		i += m;
 	}
 	for (int32_t i = 0; i < n; i++) {
 		out[i] = static_cast<float>(sum[i]) * (4.f * kChordLevel * kQ31);
@@ -690,6 +716,53 @@ template <class F>
 	anchorAt = a, laneAt = static_cast<uint8_t>(to & 3);
 }
 """ + s[j:]
+r("""		const int32_t n = least(numSamples, kChunk - offset);
+""", """		// (across a chunk's start in one go, if there's nothing there to end)
+		const int32_t n = least(numSamples, across(*this, kind) ? kChunk : kChunk - offset);
+""")
+r("void Voice::renderRaw(Kind kind,", """/// What a chunk's start asks of each machine's envelopes: where one is, and where it's over
+struct Over {
+	uint8_t at; ///< In Voice::s_, in floats
+	float below;
+};
+#define AT(x) static_cast<uint8_t>((__builtin_offsetof(Voice, x) - __builtin_offsetof(Voice, s_)) / sizeof(float))
+constexpr float kToneGone = goneFor(Kind::TONE) / (kToneLevel * 6.2831853f * kToneMaxIndex);
+constexpr Over kOver[][4] = {
+    {{AT(s_.kik.pitchEnv), kSweepOver / kKikMaxDepth}, {AT(s_.kik.clickEnv), goneFor(Kind::KIK) / (kKikMaxKnock * 2.f)}},
+    {{AT(s_.snr.pitchEnv), kSweepOver / kSnrMaxDepth},
+     {AT(s_.snr.bodyEnv), goneFor(Kind::SNR) / kSnrBody},
+     {AT(s_.snr.rattleEnv), goneFor(Kind::SNR) / (kSnrRattle * 6.2831853f * kSnrMaxIndex)},
+     {AT(s_.snr.noiseEnv), goneFor(Kind::SNR) / (kSnrBurst * kSnrMaxNoise)}},
+    {{AT(s_.metal.pitchEnv), kSweepOver / kMetalMaxDepth}, {AT(s_.metal.brightEnv), 1e-6f}},
+    {{AT(s_.perc.pitchEnv), kSweepOver / kPercMaxDepth}, {AT(s_.perc.indexEnv), goneFor(Kind::PERC) / (kPercLevel * kPercMaxOvertone)}},
+    {{AT(s_.tone.indexEnv), kToneGone}, {AT(s_.tone.pitchEnv), kToneGone}},
+    {{AT(s_.chord.sweepEnv), goneFor(Kind::CHORD) / (4.f * kChordLevel * 6.2831853f * kChordMaxWave)}},
+    {}, // (VSNR: chunk by chunk)
+    {},
+};
+#undef AT
+static_assert(static_cast<int>(Kind::KIK) == 0 && static_cast<int>(Kind::SNR) == 1 && static_cast<int>(Kind::METAL) == 2 && static_cast<int>(Kind::PERC) == 3
+              && static_cast<int>(Kind::TONE) == 4 && static_cast<int>(Kind::CHORD) == 5 && static_cast<int>(Kind::VSNR) == 6 && static_cast<int>(Kind::CLAP) == 7);
+/// Whether nothing's near being over, a chunk early (none of these falls 24 dB in one)
+static bool across(const Voice& v, Kind kind) {
+	constexpr float kMargin = 16.f;
+	if (v.common_.ending || v.common_.level < kEndLevel * kMargin || kind == Kind::VSNR) {
+		return false;
+	}
+	const float* const s = reinterpret_cast<const float*>(&v.s_);
+	for (const Over& o : kOver[static_cast<int>(kind)]) {
+		if (o.below == 0.f) {
+			break;
+		}
+		const float env = s[o.at];
+		if (env != 0.f && env < o.below * kMargin) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void Voice::renderRaw(Kind kind,""")
 i = s.index("		// Punch: the amp decay also runs a quarter longer\n"); j = s.index("		common_.pos += n;\n		numSamples -= n;", i)
 s = s[:i] + """		// Punch: the amp decay also runs a quarter longer
 		if (settings.punch) {
@@ -744,4 +817,7 @@ s = s[:i] + """		// Punch: the amp decay also runs a quarter longer
 """ + s[j:]
 r("	float amps[kChunk];\n", "")
 r("	// The passes that run four at a time read and write on to the end of a group of four: zeroed so that's never junk\n", "")
+# What only runs when a knob or a note comes: for its size (it's in the FM-1's RAM too)
+r("void Voice::prepare(Kind kind,", "#ifdef BRIBE_FM1\n__attribute__((minsize))\n#endif\nvoid Voice::prepare(Kind kind,")
+r("void Voice::start(Kind kind,", "#ifdef BRIBE_FM1\n__attribute__((minsize))\n#endif\nvoid Voice::start(Kind kind,")
 p.write_text(s)
