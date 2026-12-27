@@ -584,8 +584,9 @@ void Open303::reset() {
 	sweepAmount = 0.f;
 }
 
-template <FilterMode mode, int32_t oversampling, bool plain>
+template <FilterMode mode, int32_t mostOversampling, bool plain>
 void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
+	const int32_t oversampling = oversampling_ == 2 ? 2 : 1;
 	// Glide the cutoff across the buffer so turning the knob doesn't zipper
 	const int32_t size = (int32_t)buffer.size();
 	const float cutoffStep = (controls.cutoff - cutoffNow) / (float)size;
@@ -594,7 +595,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// into the clipper and put back after it, so the bass stays full but doesn't turn to mush, and accents, louder,
 	// bite first. A plain note peaks near 1 and an accent near 3.
 	constexpr float kDriveLowCut = 0.5f;
-	constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * oversampling);
+	const float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * (float)oversampling);
 	const bool driven = isPositive(controls.drive);
 	const float drivePre = driveIn;
 	const float drivePost = driveOut;
@@ -631,7 +632,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	const float fmDepth = controls.filterFm;
 	const Muffler muffler = controls.muffler;
 	const bool muffled = muffler != Muffler::OFF;
-	constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * oversampling);
+	const float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * (float)oversampling);
 	float mLow = mufflerLow;
 
 	// The state the oversampled loop works on, in locals so it can stay in registers. It goes back at the end.
@@ -731,7 +732,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 
 				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
 				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
-					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
+					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * (float)oversampling)));
 				}
 				int32_t octave = (31 - __builtin_clz(increment | 1)) - (32 - wavetables::kLengthMagnitude);
 				int32_t table = std::clamp<int32_t>(octave + 1, 0, wavetables::kNumTables - 1);
@@ -748,7 +749,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					float x = waveLevel * readTable(wave, index, frac);
 					x = inputHighpass.process(-x);
 					x = ladder.process<mode, true>(x);
-					if constexpr (oversampling > 1) {
+					if (oversampling > 1) {
 						if (j == 0) {
 							x0 = x;
 						}
@@ -774,7 +775,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				// Oscillator pitch, through the slide
 				pitchSlew = oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq);
 				if (isPositive(pitchSlew) && isBelow(pitchSlew, 20000.f)) {
-					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * oversampling)));
+					increment = (uint32_t)(pitchSlew * (4294967296.f / (kSampleRate * (float)oversampling)));
 				}
 
 				// Amplitude
@@ -848,7 +849,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 						high = (muffler == Muffler::HARD) ? muffle<Muffler::HARD>(high) : muffle<Muffler::SOFT>(high);
 						out = mLow + high;
 					}
-					if constexpr (oversampling > 1) {
+					if (oversampling > 1) {
 						if (j == 0) {
 							x0 = out;
 						}
@@ -918,11 +919,8 @@ void Open303::render(std::span<int32_t> buffer, float gain) {
 	if (isZero(controls.filterFm)) {
 		renderParts(buffer.data(), (int32_t)buffer.size(), gain);
 	}
-	else if (oversampling_ == 2) {
-		renderAt<2>(buffer, gain);
-	}
 	else {
-		renderAt<1>(buffer, gain);
+		renderAt<2>(buffer, gain);
 	}
 
 	// Gone quiet, so stop rendering until the next note

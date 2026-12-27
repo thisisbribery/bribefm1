@@ -51,3 +51,17 @@ patch("open303.cpp", ("	float c = std::log(controls.cutoff / c0) / std::log(c1 /
 s = (D / "open303.cpp").read_text() # (what decided for the plain loop goes with it)
 a = s.index("	// Plain: what a stock 303 patch uses."); b = s.index("	auto run = [&](auto modeTag) {", a); s = s[:a] + s[b:]
 (D / "open303.cpp").write_text(s)
+# The filter FM's loop once a filter model, not once more for each oversampling (12 KB of flash)
+s = (D / "open303.cpp").read_text()
+a = s.index("template <FilterMode mode, int32_t oversampling, bool plain>\nvoid Open303::renderVoice("); b = s.index('#include "eng/open303_fm1.h"', a); v = s[a:b]
+for x, y, n in (("template <FilterMode mode, int32_t oversampling, bool plain>\nvoid Open303::renderVoice(std::span<int32_t> buffer, float gain) {\n",
+                 "template <FilterMode mode, int32_t mostOversampling, bool plain>\nvoid Open303::renderVoice(std::span<int32_t> buffer, float gain) {\n	const int32_t oversampling = oversampling_ == 2 ? 2 : 1;\n", 1),
+                ("constexpr float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * oversampling);", "const float kDriveLowCoeff = 2.f * kPiF * 250.f / (kSampleRate * (float)oversampling);", 1),
+                ("constexpr float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * oversampling);", "const float kMufflerCoeff = 2.f * kPiF * 200.f / (kSampleRate * (float)oversampling);", 1),
+                ("(4294967296.f / (kSampleRate * oversampling))", "(4294967296.f / (kSampleRate * (float)oversampling))", 2), ("if constexpr (oversampling > 1)", "if (oversampling > 1)", 2)):
+    assert v.count(x) == n, (x, v.count(x))
+    v = v.replace(x, y)
+s = s[:a] + v + s[b:]
+x = "	else if (oversampling_ == 2) {\n		renderAt<2>(buffer, gain);\n	}\n	else {\n		renderAt<1>(buffer, gain);\n	}\n"; assert s.count(x) == 1
+s = s.replace(x, "	else {\n		renderAt<2>(buffer, gain);\n	}\n")
+(D / "open303.cpp").write_text(s)
