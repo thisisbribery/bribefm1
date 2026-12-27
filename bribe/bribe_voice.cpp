@@ -2891,6 +2891,8 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			const uint32_t at = pass.from, length = eventLength(at);
 			const uint8_t type = ring[at & (kRing - 1)];
 			if ((type & 15) == BRIBE_TIME) {
+				if (at + length == to)
+					break; // (whether it's a note's is only known once what follows is here: until then that's the ring's old bytes)
 				copyOut(body, at + 1, 5);
 				pass.eventTime = Bruno::get32(body);
 				const int32_t over = (int32_t)(sampleTime + done - pass.eventTime) - delay;
