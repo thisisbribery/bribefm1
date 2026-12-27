@@ -234,6 +234,15 @@ static void con_kitstat(void)
         con_kv("syn_worst_voice_blocks", (int32_t)bribe_syn_worst[3]);
         con_kv("syn_worst_second_us", (int32_t)(bribe_syn_worst[4] / 24u));
         con_kv("syn_worst_voices", (int32_t)bribe_syn_worst[5]);
+#ifdef SYN_PROF
+        {
+            extern uint32_t bribe_syn_prof[20];
+            static const char *const name[20] = {"sp_t16", "sp_t32", "sp_t48", "sp_t64", "sp_tfirst", "sp_n16", "sp_n32", "sp_n48", "sp_n64", "sp_nfirst", "sp_held", "sp_gone", "sp_toff", "sp_ton", "sp_tknob", "sp_tset", "sp_noff", "sp_non", "sp_nknob", "sp_nset"};
+            uint32_t i;
+            for (i = 0; i < 20u; i++)
+                con_kv(name[i], (int32_t)bribe_syn_prof[i]);
+        }
+#endif
 #if BRIBE_NANLOG
         {
             extern uint32_t bribe_nan[28];

@@ -75,7 +75,7 @@ uint32_t nextRandom() { uint32_t x = randomState; x ^= x << 13, x ^= x >> 17, x 
 void Saws::start(uint32_t retrig) {
 	const bool anywhere = retrig == 0xFFFFFFFFu;
 	for (uint32_t& p : phase) p = anywhere ? nextRandom() : retrig;
-	subPhase = anywhere ? nextRandom() : retrig, saws_ = 0;
+	subPhase = anywhere ? nextRandom() : retrig;
 }
 /// Its pitches, levels and width, worked out again when they move
 void Saws::settle(const SawSettings& s, int saws) {

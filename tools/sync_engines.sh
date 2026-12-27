@@ -82,3 +82,4 @@ python3 tools/eng_fm1_gin.py
 python3 tools/eng_fm1_ultrakik.py
 python3 tools/eng_fm1_xia.py
 python3 tools/eng_fm1_raws.py
+python3 tools/eng_fm1_sat16.py

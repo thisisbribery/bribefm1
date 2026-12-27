@@ -400,6 +400,7 @@ struct Osc {
 	osc::Voice v;       ///< BRUNO106's own loop here
 	uint32_t increment; ///< The note's, before bends
 	bool trigger, playing;
+	uint8_t made; ///< What engine[] holds from the note before: 0 nothing, 1 a synth engine's voice, 2 saws
 	alignas(8) uint8_t engine[sizeof(dsynth::Voice)]; ///< The others
 	dsynth::Voice& e() { return *(dsynth::Voice*)engine; }
 	static_assert(sizeof(SawPair) <= sizeof engine);
@@ -421,6 +422,7 @@ struct Voice {
 	bool created;             ///< (matching the Deluge: its first block is silent)
 	bool ignoredOff, filtersWere;
 	uint8_t note;
+	uint8_t from, envFrom;    ///< How far into the block being made its sound is, and its envelopes are (Snd::at)
 	int16_t noteCode;
 	uint32_t smoothing, jumped; ///< Expression on its way, and there
 	uint32_t order;
@@ -538,6 +540,9 @@ int32_t plains[3][LOCALS]; ///< Each synth track's finals with no cables: what a
 
 // --- A sound: a track, or a kit row ----------------------------------------------------------------------------------
 
+#ifdef SYN_PROF
+uint32_t synNow[20]; // the half: ticks in blocks of 16, 32, 48, 64, first ones; their numbers; blocks sounding, let go; ticks of note offs, ons, knobs, setups; their numbers
+#endif
 /// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
 template <bool kTribe> struct Snd {
 	using OscT = typename Pick<kTribe, TribeOsc, Osc>::type;
@@ -579,6 +584,40 @@ template <bool kTribe> struct Snd {
 	Glide glides[kGlides];
 	uint32_t knobAt[PARAMS];
 	uint32_t eventTime; ///< The event being run's, on the Deluge's clock
+	// A note in the middle of a block is only its own voice's business: the others render the block whole (each piece of
+	// one costs a voice about 12 us, however short). at: where the event being run is, a multiple of 16. A new voice starts
+	// there; one that's struck again or changes its pitch renders as far as that first; a let go one's envelopes do
+	int32_t at;
+	int32_t *blockL, *blockR; ///< Where the block goes
+	bool early;               ///< A voice has rendered some of it already
+
+/// A voice's envelopes as far as the event
+void envelopesTo(Voice& v) {
+	const int32_t n = at - v.envFrom;
+	if (n <= 0)
+		return;
+	for (int e = 0; e < 4; e++)
+		if (hearsEnvelope(e))
+			v.env[e].render(n, (uint32_t)v.final[ENV_ATTACK + e], (uint32_t)v.final[ENV_DECAY + e], v.final[ENV_SUSTAIN + e],
+			                (uint32_t)v.final[ENV_RELEASE + e], e == 0 && P.snappy);
+	v.envFrom = (uint8_t)at;
+}
+bool hearsEnvelope(int e) const { return !e || (P.sourcesUsed & (1u << (ENV_0 + e))) || (e == 1 && P.env2); }
+void fade(Voice& v) {
+	envelopesTo(v);
+	v.env[0].release(FAST_RELEASE);
+}
+/// A voice's sound as far as the event
+__attribute__((noinline)) void soundTo(int slot) {
+	Voice& v = voices[slot];
+	if constexpr (!kTribe)
+		if (v.used && at > v.from) {
+			early = true;
+			if (!renderVoice(v, slot, blockL + v.from, blockR + v.from, at - v.from, P.panCabled || P.spread || P.wide))
+				v.used = false;
+			v.from = v.envFrom = (uint8_t)at;
+		}
+}
 
 
 // Patch cables
@@ -1093,14 +1132,27 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		for (int k = 0; P.saws && k < 2 && P.sawOsc[k].density; k++)
 			for (int u = 0; u < P.unison; u++) {
 				SawPair& pair = oscs[slot * P.unison + u].saws();
-				new (&pair.osc[k], 0) fm1::Saws{};
-				pair.osc[k].start(P.sawOsc[k].retrig);
+				if (oscs[slot * P.unison + u].made != 2) {
+					new (&pair, 0) SawPair{};
+					oscs[slot * P.unison + u].made = 2;
+				}
+				pair.osc[k].start(P.sawOsc[k].retrig); // (its detuning stays worked out)
 			}
 	for (int u = 0; u < P.unison; u++) {
 		if (P.saws)
 			;
-		else if (P.engine) // (the Deluge's voice gets a newly built one too)
-			new (oscs[slot * P.unison + u].engine, 0) dsynth::Voice{};
+		else if (P.engine) { // (the Deluge's voice gets a newly built one too. Here it keeps what it worked out for its settings)
+			auto& o = oscs[slot * P.unison + u];
+			if constexpr (kTribe)
+				new (o.engine, 0) dsynth::Voice{};
+			else {
+				if (o.made == 1 && !P.drum)
+					o.e().again();
+				else
+					new (o.engine, 0) dsynth::Voice{};
+				o.made = !P.drum;
+			}
+		}
 		else if constexpr (kTribe) { // a hit always starts from silence: the Deluge's row gives back its drum voice and
 			// takes a newly built one (reset()), even when it strikes the same voice again. Here the hit (start()) sets
 			// up every other part of it anew, so only its noise must go back to the first seed; what it worked out for
@@ -1177,7 +1229,7 @@ int acquire() {
 		if (playing < limit && worst->env[0].state < RELEASE)
 			cutSynth = cutSynth + 1;
 		if (worst->started)
-			worst->env[0].release(FAST_RELEASE);
+			fade(*worst);
 		else
 			worst->used = false;
 		if (!kTribe && crowded()) // a new chord on a dear sound: the old one's voices and the new one's don't fit in a half
@@ -1210,12 +1262,16 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 				legato = s;
 				break;
 			}
+			soundTo(s);
+			if (!v.used)
+				continue; // (that was its end)
 			if (reuse >= 0)
 				v.used = false;
 			else
 				reuse = s;
 		}
 	if (P.polyphony == LEGATO && legato >= 0) {
+		soundTo(legato);
 		Voice& v = voices[legato];
 		v.note = (uint8_t)note;
 		v.noteCode = (int16_t)note;
@@ -1236,6 +1292,7 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 	}
 	else {
 		const int s = acquire();
+		soundTo(s); // (one that's still fading)
 		Voice& v = voices[s];
 		if (kTribe && plainKnown) { // (its finals kept: see patchAll())
 			const uint32_t at = (uint32_t)((char*)v.final - (char*)&v), after = at + (uint32_t)sizeof v.final;
@@ -1245,6 +1302,7 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 		else
 			memset(&v, 0, sizeof v);
 		v.used = true;
+		v.from = v.envFrom = (uint8_t)at;
 		v.spreadPan = P.spread ? placeInStereo(note) : 0;
 		for (int u = 0; u < P.unison; u++) {
 			noise(), noise(); // (the Deluge starts its other oscillators' phases here)
@@ -1258,6 +1316,7 @@ void letGo(Voice& v) { // Voice::noteOff()
 		v.ignoredOff = true;
 		return;
 	}
+	envelopesTo(v);
 	if (!hasReleaseStage(v)) {
 		v.env[0].release(FAST_RELEASE);
 		return;
@@ -1285,6 +1344,7 @@ void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
 					noteOnNow(back, lastVelocity);
 					return;
 				}
+				soundTo(s);
 				v.note = (uint8_t)back;
 				v.noteCode = (int16_t)back;
 				v.smoothing = 7;
@@ -1772,11 +1832,12 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		v.ignoredOff = false;
 		letGo(v);
 	}
+	const int32_t envN = n - (v.envFrom - v.from);
 	for (int e = 0; e < 4; e++) {
-		if (e && !(P.sourcesUsed & (1u << (ENV_0 + e))) && !(e == 1 && P.env2))
+		if (!hearsEnvelope(e))
 			continue;
 		const int32_t was = v.source[ENV_0 + e];
-		v.source[ENV_0 + e] = v.env[e].render(n, (uint32_t)v.final[ENV_ATTACK + e], (uint32_t)v.final[ENV_DECAY + e],
+		v.source[ENV_0 + e] = v.env[e].render(envN, (uint32_t)v.final[ENV_ATTACK + e], (uint32_t)v.final[ENV_DECAY + e],
 		                                      v.final[ENV_SUSTAIN + e], (uint32_t)v.final[ENV_RELEASE + e], e == 0 && P.snappy);
 		changed |= (uint32_t)(was != v.source[ENV_0 + e]) << (ENV_0 + e);
 	}
@@ -2111,7 +2172,9 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 		if (!kTribe)
 			sink = nullptr;
 	}
-	bool any = false;
+	bool any = early;
+	early = false;
+	at = 0;
 	uint32_t after = 0; // (in the order they were played, as the Deluge has them)
 	for (;;) {
 		int next = -1;
@@ -2125,8 +2188,21 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 #ifdef TRIBE_PROF
 		const uint32_t voiceAt = kTribe ? bribe_ticks() : 0;
 #endif
-		if (!renderVoice(voices[next], next, outL, outR, n, stereo, sink))
-			voices[next].used = false;
+#ifdef SYN_PROF
+		const uint32_t synAt = kTribe ? 0 : bribe_ticks();
+		const int synKind = voices[next].started ? (n - voices[next].from + 15) / 16 - 1 : 4;
+		if constexpr (!kTribe)
+			synNow[10 + (voices[next].env[0].state >= RELEASE)]++;
+#endif
+		Voice& v = voices[next];
+		const int32_t from = kTribe ? 0 : v.from;
+		if (from < n && !renderVoice(v, next, outL + from, outR + from, n - from, stereo, sink))
+			v.used = false;
+		v.from = v.envFrom = 0;
+#ifdef SYN_PROF
+		if constexpr (!kTribe)
+			synNow[synKind] += bribe_ticks() - synAt, synNow[5 + synKind]++;
+#endif
 #ifdef TRIBE_PROF
 		if constexpr (kTribe)
 			tribe_prof_voice += bribe_ticks() - voiceAt;
@@ -2272,6 +2348,7 @@ bool setup(const uint8_t* b, int32_t length) {
 				dsynth::Voice* const e = new (oscs[k].engine, 0) dsynth::Voice{};
 				e->xia_.bruno106 = oscs[k].v;
 				e->bruno106Ready_ = true;
+				oscs[k].made = 0;
 				if (k < slotCount())
 					memset(&filters[k], 0, sizeof filters[k]), filters[k].takeOver = voices[k].used && voices[k].filter.primed;
 			}
@@ -2415,7 +2492,7 @@ void run(uint8_t type, const uint8_t* b) {
 		for (Voice& v : all())
 			if (v.used) {
 				if (v.started)
-					v.env[0].release(FAST_RELEASE);
+					fade(v);
 				else
 					v.used = false;
 			}
@@ -2473,7 +2550,7 @@ using Bruno = Snd<false>;
 #define SCRATCH(T) template <> float T::oscOut[kBlock * 2]{}; template <> float T::chunk[kBlock]{}; template <> float T::dryOut[kBlock * 2]{}; template <> float T::scratch[kBlock]{};
 constexpr int kTracks = 3;
 enum { POLY_A, LEAD, POLY_B }; ///< Their events' slots, halved (bribe.h): two in stereo, and a mono or legato sound on one channel
-BIG Bruno tracks[kTracks];
+Bruno tracks[kTracks]; ///< (.bss: the pool is full)
 template <int kSlotsN, int kOscsN> struct Voices { Voice voices[kSlotsN]; Osc oscs[kOscsN]; Filters filters[kSlotsN]; };
 BIG Voices<kSlots, kOscs> polyVoices[2];
 BIG Voices<2, 8> leadVoices; ///< (its one note, struck again, and up to 4 oscillators in unison)
@@ -2909,6 +2986,9 @@ static uint32_t coreTicks, coreCount; ///< The last half's, and the voices it ha
 static int32_t coreBegun;
 static uint32_t coreEvents; ///< The part of coreTicks that was notes starting and knobs: not again next half
 static int32_t coreRoom = kHalfTicks; ///< What this half may take: itself, and what's spare less how late it is
+#ifdef SYN_PROF
+extern "C" { uint32_t bribe_syn_prof[20]; }
+#endif
 uint32_t bribe_syn_worst[6]; ///< console kitstat, the slowest half of this core: ticks, the events' part, notes begun, voice blocks, the lead's and poly B's ticks, the voices at its end
 namespace {
 bool roomFor(uint32_t ticks) {
@@ -2939,7 +3019,7 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 	uint32_t done = 0;
 	int spare = 99; // notes that may start in this block
 	while (done < n) {
-		// Everything due in the next block: knobs at its start, a note at the 16 samples it's nearest
+		// Everything due in the next block: knobs at its start, a note at the 16 samples it's nearest (track.at)
 		uint32_t until = std::min<uint32_t>(n - done, kBlock);
 		spare = 99;
 		int coming = 0;
@@ -2956,8 +3036,9 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			}
 		}
 		coreComing = coming > 2 ? coming * ((int32_t)track.voiceTicks + kStartTicks) : 0;
-		const bool full = crowded(); // (then a note starts with the nearest block, 0.7 ms off at most: a block in two costs a third more)
-		if (full && coming > 2) {
+		track.blockL = outL + done, track.blockR = outR + done;
+		track.at = 0;
+		if (coming > 2 && crowded()) {
 			const int gone = track.makeWay(coming);
 			coreBegun -= gone * (int32_t)track.voiceTicks;
 			spare = gone > 2 ? 2 : 99;
@@ -2994,14 +3075,14 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			const bool note = (type & 15) >= BRIBE_NOTE_ON && (type & 15) <= BRIBE_ALL_OFF;
 			if (wait >= (int32_t)until && wait < 22050)
 				break;
+			track.at = 0;
 			if (note && wait >= 16 && wait < 22050) {
-				if (!full)
+				if (asDeluge || (type & 15) == BRIBE_ALL_OFF) {
 					until = (uint32_t)wait & ~15u;
-				else if (wait < (int32_t)until / 2)
-					goto now;
-				break;
+					break;
+				}
+				track.at = wait & ~15;
 			}
-now:
 			if ((type & 15) == BRIBE_NOTE_ON && spare-- <= 0)
 				break; // (the rest of the chord: the next block, 1.5 ms on, when the old one's gone)
 			if ((type & 15) == BRIBE_MARK) {
@@ -3027,6 +3108,12 @@ now:
 #endif
 			}
 			synEvents += ticksNow() - eventAt;
+#ifdef SYN_PROF
+			{
+				const int kind = (type & 15) == BRIBE_NOTE_OFF ? 0 : (type & 15) == BRIBE_NOTE_ON ? 1 : (type & 15) == BRIBE_SETUP ? 3 : 2;
+				synNow[12 + kind] += ticksNow() - eventAt, synNow[16 + kind]++;
+			}
+#endif
 			pass.from = at + length;
 		}
 		coreComing = 0;
@@ -3078,6 +3165,11 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 	coreTicks = ticksNow() - began;
 	coreEvents = std::min(synEvents, coreTicks);
 	coreCount = (uint32_t)bribe_voices();
+#ifdef SYN_PROF
+	if (coreTicks > bribe_syn_worst[0])
+		std::copy(synNow, synNow + 20, bribe_syn_prof);
+	std::fill(synNow, synNow + 20, 0u);
+#endif
 	if (coreTicks > bribe_syn_worst[0]) {
 		const uint32_t w[6] = {coreTicks, synEvents, synStarts, synBlocks, ticks[1] + ticks[2], coreCount};
 		std::copy(w, w + 6, bribe_syn_worst);
@@ -3152,13 +3244,6 @@ static void rowSetup(const uint8_t* b, int32_t length) {
 		rows[k].leaving = false;
 		rows[k].setup(b, 0);
 	}
-}
-static void rowEvent(uint8_t type, const uint8_t* b) {
-	for (int k = 0; k < kRows; k++)
-		if (meant(b[0], k)) {
-			rows[k].eventTime = kEventTime;
-			rows[k].run(type & 15, b + 1);
-		}
 }
 /// rowMix()'s levels for a row's one pass (KitSink). False if it's not here yet
 static bool rowSink(int k, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS, KitSink& sink) {
@@ -3249,6 +3334,11 @@ static void acidJob(uint32_t n, uint32_t to) {
 		done += until;
 	}
 }
+#ifdef TRIBE_PROF
+#define TP(x) x
+#else
+#define TP(x)
+#endif
 static bool kitTight;
 constexpr uint32_t kTight = kHalfTicks * 95 / 100 + kSpare * 6 / 10; ///< From when the half was due
 extern "C" void bribe_kit_job(uint32_t n) {
@@ -3279,13 +3369,54 @@ extern "C" void bribe_kit_job(uint32_t n) {
 	const uint32_t jobAt = bribe_ticks();
 #endif
 	kitFirst = (kitFirst + 1) & (kRows - 1);
-	uint32_t done = 0;
-#ifdef TRIBE_PROF
-	uint32_t loopAt = bribe_ticks();
-	tribe_prof_loop[2] += loopAt - jobAt;
+	// A row's hit is only its own business, as a track's voice's (Snd::at): the others render the block whole
+	uint32_t rowFrom[kRows];
+	const auto playRow = [&](int k, uint32_t from, uint32_t end) __attribute__((noinline)) { // some of its block into the kit
+		Row& row = rows[k];
+		const uint32_t count = end - from;
+		if (!count)
+			return;
+		row.glide(count);
+		row.at = 0;
+		if (row.leaving && !row.count()) { // its tails are over
+			row.leaving = false;
+			row.setup(body, 0);
+		}
+		if (!row.loaded || !row.count())
+			return;
+		int32_t *const outL = outs[rowKit[k] ? 3 : 0] + from, *const outR = outs[rowKit[k] ? 4 : 1] + from;
+		KitSink sink;
+		bool direct = rowSink(k, (int32_t)count, outL, outR, outS + from, sink);
+#ifndef BRIBE_FM1
+		direct = direct && !bribe_kit_tap;
 #endif
-	while (done < n) {
+		if (!direct || !row.goesDirect()) // (a voice going straight into the kit leaves l and r alone)
+			for (uint32_t j = 0; j < count; j++)
+				l[j] = r[j] = 0;
+		kitBlocks++;
+		TP(const uint32_t soundAt = bribe_ticks());
+		row.renderSound(l, r, (int32_t)count, direct ? &sink : nullptr);
+		TP(tribe_prof_sound[0] += bribe_ticks() - soundAt);
+		TP(tribe_prof_sound[1]++);
+		if (direct && (sink.used || row.goesDirect())) { // (it went straight into the kit, or made nothing)
+			postReverbWas[k] = row.value[LOCALS + 1];
+			return;
+		}
+		TP(const uint32_t mixAt = bribe_ticks());
+#ifndef BRIBE_FM1
+		if (bribe_kit_tap) // (harness/fm1voice: the rows' voices before their levels)
+			for (uint32_t j = 0; j < count; j++)
+				bribe_kit_tap[2 * (from + j)] += l[j], bribe_kit_tap[2 * (from + j) + 1] += r[j];
+#endif
+		rowMix(k, l, r, (int32_t)count, outL, outR, outS + from);
+		TP(tribe_prof_mix += bribe_ticks() - mixAt);
+	};
+	TP(uint32_t loopAt = bribe_ticks());
+	TP(tribe_prof_loop[2] += loopAt - jobAt);
+	for (uint32_t done = 0; done < n;) {
 		uint32_t until = std::min<uint32_t>(n - done, kBlock);
+		for (uint32_t& from : rowFrom)
+			from = 0;
 		while (kitFrom != to) {
 			const uint32_t at = kitFrom, length = kLength(at);
 			const uint8_t type = kring[at & (kRing - 1)];
@@ -3303,22 +3434,36 @@ extern "C" void bribe_kit_job(uint32_t n) {
 			const bool note = (type & 15) >= BRIBE_NOTE_ON && (type & 15) <= BRIBE_ALL_OFF;
 			if (wait >= (int32_t)until && wait < 22050)
 				break;
+			uint32_t in = 0; // how far into the block
 			if (note && wait >= 16 && wait < 22050) {
-				until = (uint32_t)wait & ~15u;
-				break;
+				in = (uint32_t)wait & ~15u;
+				if (asDeluge) {
+					until = in;
+					break;
+				}
 			}
 			if (note && wait < -16 && wait > -22050)
 				kitLate++;
-#ifdef TRIBE_PROF
-			const uint32_t eventAt = bribe_ticks();
-#endif
+			TP(const uint32_t eventAt = bribe_ticks());
 			if ((type & 15) == BRIBE_SETUP) {
 				kCopy(body, at + 3, length - 3);
 				rowSetup(body, (int32_t)length - 3);
 			}
 			else {
 				kCopy(body, at + 1, length - 1);
-				rowEvent(type, body);
+				for (int k = 0; k < kRows; k++) {
+					if (!meant(body[0], k))
+						continue;
+					Row& row = rows[k];
+					if (in > rowFrom[k] && (type & 15) != BRIBE_NOTE_OFF) { // (one let go: its envelopes turn there, in one piece)
+						const uint32_t from = rowFrom[k];
+						rowFrom[k] = in;
+						playRow(k, done + from, done + in);
+					}
+					row.at = in > rowFrom[k] ? (int32_t)(in - rowFrom[k]) : 0;
+					row.eventTime = kEventTime;
+					row.run(type & 15, body + 1);
+				}
 			}
 #ifdef TRIBE_PROF
 			{
@@ -3331,78 +3476,14 @@ extern "C" void bribe_kit_job(uint32_t n) {
 #endif
 			kitFrom = at + length;
 		}
-#ifdef TRIBE_PROF
-		const uint32_t rowsAt = bribe_ticks();
-		tribe_prof_loop[0] += rowsAt - loopAt;
-#endif
-		// Every row's upkeep first, in one tight loop (it stays in the code cache), then the rows that play. (Each row's
-		// own: the same as doing both row by row)
-#ifdef TRIBE_PROF
-		const uint32_t upkeepAt = bribe_ticks();
-#endif
-		int playing[kRows], plays = 0;
+		TP(const uint32_t rowsAt = bribe_ticks());
+		TP(tribe_prof_loop[0] += rowsAt - loopAt);
 		for (int i = 0; i < kRows; i++) {
 			const int k = (kitFirst + i) & (kRows - 1);
-			Row& row = rows[k];
-			row.glide(until);
-			if (row.leaving && !row.count()) { // its tails are over
-				row.leaving = false;
-				row.setup(body, 0);
-			}
-			if (row.loaded && row.count())
-				playing[plays++] = k;
+			playRow(k, done + rowFrom[k], done + until);
 		}
-#ifdef TRIBE_PROF
-		tribe_prof_upkeep[0] += bribe_ticks() - upkeepAt;
-#endif
-		for (int i = 0; i < plays; i++) {
-			const int k = playing[i];
-			Row& row = rows[k];
-			int32_t *const outL = outs[rowKit[k] ? 3 : 0], *const outR = outs[rowKit[k] ? 4 : 1];
-			KitSink sink;
-			bool direct = rowSink(k, (int32_t)until, outL + done, outR + done, outS + done, sink);
-#ifndef BRIBE_FM1
-			direct = direct && !bribe_kit_tap;
-#endif
-#ifdef TRIBE_PROF
-			const uint32_t zeroAt = bribe_ticks();
-#endif
-			if (!direct || !row.goesDirect()) // (a voice going straight into the kit leaves l and r alone)
-				for (uint32_t j = 0; j < until; j++)
-					l[j] = r[j] = 0;
-			kitBlocks++;
-#ifdef TRIBE_PROF
-			tribe_prof_upkeep[1] += bribe_ticks() - zeroAt;
-#endif
-#ifdef TRIBE_PROF
-			const uint32_t soundAt = bribe_ticks();
-#endif
-			row.renderSound(l, r, (int32_t)until, direct ? &sink : nullptr);
-			if (direct && (sink.used || row.goesDirect())) { // (it went straight into the kit, or made nothing)
-				postReverbWas[k] = row.value[LOCALS + 1];
-#ifdef TRIBE_PROF
-				tribe_prof_sound[0] += bribe_ticks() - soundAt, tribe_prof_sound[1]++;
-#endif
-				continue;
-			}
-#ifdef TRIBE_PROF
-			const uint32_t mixAt = bribe_ticks();
-			tribe_prof_sound[0] += mixAt - soundAt, tribe_prof_sound[1]++;
-#endif
-#ifndef BRIBE_FM1
-			if (bribe_kit_tap) // (harness/fm1voice: the rows' voices before their levels)
-				for (uint32_t j = 0; j < until; j++)
-					bribe_kit_tap[2 * (done + j)] += l[j], bribe_kit_tap[2 * (done + j) + 1] += r[j];
-#endif
-			rowMix(k, l, r, (int32_t)until, outL + done, outR + done, outS + done);
-#ifdef TRIBE_PROF
-			tribe_prof_mix += bribe_ticks() - mixAt;
-#endif
-		}
-#ifdef TRIBE_PROF
-		loopAt = bribe_ticks();
-		tribe_prof_loop[1] += loopAt - rowsAt;
-#endif
+		TP(loopAt = bribe_ticks());
+		TP(tribe_prof_loop[1] += loopAt - rowsAt);
 		done += until;
 	}
 	acidJob(n, to);

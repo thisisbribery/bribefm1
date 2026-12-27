@@ -708,6 +708,12 @@ class Voice {
 public:
 	/// Starts a note. It begins on the next render, which brings the controls.
 	void trigger(const Patch& patch);
+	/// A synth engine's voice for another note: as one newly built, but for the settings it worked out for its last
+	void again() {
+		brophetReady_ = bruno106Ready_ = broogReady_ = brash101Ready_ = false;
+		pendingTrigger_ = pitchKnown_ = xiaFinished_ = false;
+		polyModEnvelope_ = INT32_MIN;
+	}
 
 	/// Adds numSamples of output into buffer. basePhaseIncrement is the Deluge's pitch for this note, before the
 	/// drum's pitch envelope. amplitude / amplitudeIncrement are the source's gain ramp, as for the other oscillators.

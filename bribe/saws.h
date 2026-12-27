@@ -20,7 +20,7 @@ class Saws {
 public:
 	uint32_t phase[kMaxSaws], subPhase;
 	void start(uint32_t retrig); ///< Every saw at retrig, or (0xFFFFFFFF) each anywhere
-	void start(const uint32_t* p, uint32_t sub) { for (int i = 0; i < kMaxSaws; i++) phase[i] = p[i]; subPhase = sub; saws_ = 0; }
+	void start(const uint32_t* p, uint32_t sub) { for (int i = 0; i < kMaxSaws; i++) phase[i] = p[i]; subPhase = sub; }
 	/// Adds to outL and outR (null: one channel), at the Deluge's q31 level
 	void add(SawSums& sums, int n, const SawSettings& s, float amp); ///< A block (up to 64) into sums, at a steady level
 	void render(float* outL, float* outR, int n, const SawSettings& s, int32_t amplitude, int32_t step);

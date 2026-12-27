@@ -30,7 +30,7 @@ SECTIONS
         *eng_tb303_open303.o(.text*renderParts* .text*ladderRun*ELi2E* .text*halfbandRun* .text*driveRun* .text*envRun* .text*settingsRun* .text*levelRun* .text*waveRun* .text*endRunILi2*)
         *bruno106_osc.o(.text*) *bribe_saws.o(.text*) *bribe_fast_maths.o(.text*)
         /* the kit's, on core 1. (ULTRAKIK, XIA and RINGS run from the flash whole, so their way in does too; of GIN its loop is here) */
-        *bribe_voice.o(.text.bribe_kit_job .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice[4-8]* .text*drum_synth5Voice9renderCyc* .text*drum_synth5Voice9lxr* .text*drum_synth5Voice1[1-5]render[BLT]* .text*drum_synth5Voice11controlTick* .text*drum_synth5Voice14updateSettings* .text*7lxrWave* .text*6lxrMix* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*) *eng_drum_synth_gin.o(.text*renderRaw*)
+        *bribe_voice.o(.text*bribe_kit_job* .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice[4-8]* .text*drum_synth5Voice9renderCyc* .text*drum_synth5Voice9lxr* .text*drum_synth5Voice1[1-5]render[BLT]* .text*drum_synth5Voice11controlTick* .text*drum_synth5Voice14updateSettings* .text*7lxrWave* .text*6lxrMix* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*) *eng_drum_synth_gin.o(.text*renderRaw*)
         *lpladder.o(.text*LpLadderFilter9setConfig*) *hpladder.o(.text*HpLadderFilter8doFilter* .text*HpLadderFilter9setConfig*)
         . = ALIGN(4); _hot_end = .; } > HOT AT > HOTIMG
     _hot_load = LOADADDR(.hot_text);

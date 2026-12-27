@@ -1104,6 +1104,9 @@ void Voice::updateSettings(const Patch& patch, const DrumControls& controls) {
 
 	Settings& s = settings_;
 	s.engine = engine;
+	if (isBrophet(engine) || isBruno106(engine) || isBroog(engine) || isBrash101(engine)) {
+		return;
+	}
 	s.oscWave = static_cast<Wave>(effective[Patch::OSC_WAVE]);
 	s.modWave = static_cast<Wave>(effective[Patch::MOD_WAVE]);
 	s.mod2Wave = static_cast<Wave>(effective[Patch::MOD2_WAVE]);

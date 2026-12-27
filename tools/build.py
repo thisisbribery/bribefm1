@@ -234,6 +234,7 @@ def build_app():
     flags.append(f"-DBRIBE_KIT={int(kit)}")
     if os.environ.get("BRIBE_NANLOG") == "1": flags.append("-DBRIBE_NANLOG=1")
     if os.environ.get("BRIBE_PROFILE") == "1": flags.append("-DBRIBE_PROFILE=1")   # time the parts of a voice (console: status)
+    if os.environ.get("SYN_PROF") == "1": flags.append("-DSYN_PROF=1")   # what the synths' slowest half was made of (console: kitstat)
     if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
         flags.append("-DTRIBE_PROF=1")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
@@ -273,6 +274,7 @@ def build_app():
            "-Ibench/src", "-Ibribe", "-DBRIBE_FM1", "-isystem", "/opt/jieli/pi32v2/include", "-w", "-c",
            *(("-DBRIBE_NANLOG=1",) if os.environ.get("BRIBE_NANLOG") == "1" else ()),
            *(("-DBRIBE_PROFILE=1",) if os.environ.get("BRIBE_PROFILE") == "1" else ()),
+           *(("-DSYN_PROF=1",) if os.environ.get("SYN_PROF") == "1" else ()),
            *(("-DTRIBE_PROF=1",) if os.environ.get("TRIBE_PROF") == "1" else ()))
     # with the kit rows, the synths and the 303: the Deluge's engines (tools/sync_engines.sh) and filters as well
     if kit and not ONLY:
