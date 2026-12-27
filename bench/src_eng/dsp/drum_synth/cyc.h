@@ -48,7 +48,7 @@ inline float driveGainFor(float knob) {
 }
 /// Soft clip with unity slope at zero, reaching +-1 at +-3 and flat beyond
 inline float driveCurve(float x) {
-	x = std::clamp(x, -3.f, 3.f);
+	x = __builtin_fmaxf(__builtin_fminf(x, 3.f), -3.f);
 	return x * (27.f + x * x) / (27.f + 9.f * x * x);
 }
 
@@ -74,6 +74,7 @@ public:
 	            int32_t numSamples);
 	/// The same, added into out at the Deluge's level rather than replacing it: each sample (1 = full scale) times
 	/// amplitude, which steps on by amplitudeIncrement before each sample. amplitude comes back moved on numSamples.
+	void renderRaw(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, float* raw, int32_t numSamples);
 	void renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
 	               int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement);
 

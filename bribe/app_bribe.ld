@@ -24,12 +24,12 @@ SECTIONS
     .start : { KEEP(*(.text.crt0)) . = ALIGN(4); } > XIP
     /* (before .text, which would take it all; its copy in the flash is the last thing there, so the code there is near) */
     .hot_text : { _hot_start = .;
-        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder*ELi*EfE* .text*leanLadder*ELi*Ef*)
+        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder* .text*leanLadder* .text*leanHpf*)
         *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter* .text*BroogFilter* .text*Bruno106Filter*)
         *bruno106_osc.o(.text*) *bribe_saws.o(.text*) *bribe_fast_maths.o(.text*)
-        /* the kit's, on core 1 */
-        *bribe_voice.o(.text.bribe_kit_job .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*)
-        *lpladder.o(.text*LpLadderFilter8doFilter* .text*LpLadderFilter9setConfig*) *hpladder.o(.text*HpLadderFilter8doFilter* .text*HpLadderFilter9setConfig*)
+        /* the kit's, on core 1. (GIN, ULTRAKIK, XIA and RINGS run from the flash whole, so their way in does too) */
+        *bribe_voice.o(.text.bribe_kit_job .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice[4-8]* .text*drum_synth5Voice9renderCyc* .text*drum_synth5Voice9lxr* .text*drum_synth5Voice1[1-5]render[BLT]* .text*drum_synth5Voice11controlTick* .text*drum_synth5Voice14updateSettings* .text*7lxrWave* .text*6lxrMix* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*)
+        *lpladder.o(.text*LpLadderFilter9setConfig*) *hpladder.o(.text*HpLadderFilter8doFilter* .text*HpLadderFilter9setConfig*)
         . = ALIGN(4); _hot_end = .; } > HOT AT > HOTIMG
     _hot_load = LOADADDR(.hot_text);
     .text : { *(.text*) . = ALIGN(4); _text_calls_end = .; *(.rodata*) . = ALIGN(4); _etext = .; } > XIP

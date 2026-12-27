@@ -72,3 +72,5 @@ for f in ('bench/src_eng/dsp/filter/filter.h', 'bench/src_filter/dsp/filter/filt
     p.write_text(s)
 Q
 python3 tools/eng_fm1_through.py
+python3 tools/eng_fm1_lxr.py
+python3 tools/eng_fm1_cyc.py

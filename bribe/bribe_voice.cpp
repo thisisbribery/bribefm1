@@ -1393,10 +1393,6 @@ INLINE bool filtersOn(int slot) { return filters[slot].fs().LPFOn || filters[slo
 /// One channel, a block of q31 at level (amp, += step) through the float loops into oscOut
 void filterFloat(int slot, const int32_t* in, int32_t n, float amp, float step) {
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	if (bribe_filter::coldLadderFits(fs)) {
-		bribe_filter::leanLadder(fs, filters[slot].l, in, oscOut, n, amp, step);
-		return;
-	}
 	for (int32_t i = 0; i < n; i++) {
 		amp += step;
 		oscOut[i] = (float)in[i] * amp;
@@ -1517,6 +1513,11 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
 			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2 : 0;
 	}
+	else {
+		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
+		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isLxr(kind) || dsynth::isCyc(kind)))
+			whole = bribe_filter::coldLadderFits(filters[slot].fs()) ? 4 : 3;
+	}
 	int32_t* const x = kTribe ? rowBuffer : synthBuffer;
 	int32_t* const part = x + 2 * kBlock;
 	const int32_t count = whole ? 0 : wide ? 2 * n : n;
@@ -1557,7 +1558,16 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		else {
 			if (whole)
 				eng_raw = chunk;
+#ifdef TRIBE_PROF
+			const uint32_t engAt = bribe_ticks();
+#endif
 			e.render(patch, controls, x, n, inc, v.oscLevel, oscStep);
+#ifdef TRIBE_PROF
+			{ // by engine, wrapped: 0 to 2 the LXR's, 5 on (Cycles) 5, 6, 7, 0, ...
+				const uint32_t k = patch.bytes()[dsynth::Patch::ENGINE] & 7u;
+				tribe_prof[k][0] += bribe_ticks() - engAt, tribe_prof[k][1] += (uint32_t)n;
+			}
+#endif
 		}
 		if (P.drum && e.finished())
 			ended = true;
@@ -1566,16 +1576,38 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		dsynth::broog::filterFm.numSamples = 0;
 		return false;
 	}
-	if constexpr (!kTribe)
-		if (whole) {
-			if (whole == 4)
-				bribe_filter::leanLadder(filters[slot].fs(), filters[slot].l, chunk, oscOut, n, (float)v.oscLevel, (float)oscStep);
-			else
-				*through = whole;
-			dsynth::broog::filterFm.numSamples = 0;
-			return true;
+	if (whole) {
+#ifdef TRIBE_PROF
+		const uint32_t wholeAt = bribe_ticks();
+#endif
+		if (whole == 4)
+			bribe_filter::leanLadder(filters[slot].fs(), filters[slot].l, chunk, oscOut, n, (float)v.oscLevel, (float)oscStep);
+		else if constexpr (kTribe) {
+			float amp = (float)v.oscLevel;
+			const float step = (float)oscStep;
+			for (int32_t i = 0; i < n; i++)
+				oscOut[i] = chunk[i] * (amp += step);
+			if (filtersOn(slot))
+				bribe_filter::render(filters[slot].fs(), filters[slot].l, oscOut, n, scratch, dryOut);
 		}
+		else
+			*through = whole;
+#ifdef TRIBE_PROF
+		if constexpr (kTribe)
+			tribe_prof_block[0] += bribe_ticks() - wholeAt, tribe_prof_block[1] += (uint32_t)n;
+#endif
+		if constexpr (!kTribe)
+			dsynth::broog::filterFm.numSamples = 0;
+		return true;
+	}
+#ifdef TRIBE_PROF
+	const uint32_t filterAt = bribe_ticks();
+#endif
 	throughFilters(v, slot, x, n, wide);
+#ifdef TRIBE_PROF
+	if constexpr (kTribe)
+		tribe_prof_block[0] += bribe_ticks() - filterAt, tribe_prof_block[1] += (uint32_t)n;
+#endif
 	return true;
 }
 /// A kit row's drum voice: a block into oscOut at the voice's level, as the Deluge's drum synth adds it (q30, << 2).
@@ -1647,12 +1679,8 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	const float step = (float)oscStep;
 	if (sink) { // (the one pass, as the passes below and in renderVoice(), renderSound(), rowMix() do it)
 		sink->used = true;
-		if (sink->pan)
-			sink->sendVol ? sinkBlock<true, true>(*sink, out, n, amp, step, level, levelStep)
-			              : sinkBlock<true, false>(*sink, out, n, amp, step, level, levelStep);
-		else
-			sink->sendVol ? sinkBlock<false, true>(*sink, out, n, amp, step, level, levelStep)
-			              : sinkBlock<false, false>(*sink, out, n, amp, step, level, levelStep);
+		sink->sendVol ? sinkBlock<true>(*sink, out, n, amp, step, level, levelStep)
+		              : sinkBlock<false>(*sink, out, n, amp, step, level, levelStep);
 		return true;
 	}
 	for (int32_t i = 0; i < n; i++) {
@@ -1661,39 +1689,39 @@ bool drumBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bo
 	}
 	return true;
 }
-template <bool kPan, bool kSend, bool kFromOsc = false>
+template <bool kSend, bool kFromOsc = false>
 static void sinkBlock(KitSink& k, const int32_t* out, int32_t n, float amp, float step, float level, float levelStep,
                       const float* oscIn = nullptr) {
-	constexpr float kQ = 1.f / 536870912.f;
-	int32_t vol = k.vol;
-	for (int32_t i = 0; i < n; i++) {
-		float osc;
-		if (kFromOsc) // (renderVoice()'s out loop after a filter: oscOut as it is)
-			osc = oscIn[i];
+	// drumBlock(): oscOut, or a filter's; renderVoice(): the row's level; renderSound(): its pan; rowMix(). Gains multiplied out
+	constexpr float kQ = 1.f / 536870912.f, kMix = 1.f / 134217728.f; // (>> 32 << 5)
+	const float panL = k.pan ? (float)k.panL * (1.f / 1073741824.f) : 1.f, panR = k.pan ? (float)k.panR * (1.f / 1073741824.f) : 1.f;
+	const float send = (float)k.sendVol * (1.f / 2147483648.f) * (panL + panR), volStep = (float)k.volStep * kMix;
+	float vol = (float)k.vol * kMix;
+	int32_t *l = k.l, *r = k.r, *s = k.s;
+	amp *= kQ, step *= kQ;
+	const auto one = [&](int32_t i) __attribute__((always_inline)) {
+		float x;
+		level += levelStep;
+		if (kFromOsc)
+			x = oscIn[i] * level;
 		else {
 			amp += step;
-			osc = (float)out[i] * amp * kQ; // drumBlock(): oscOut
+			x = (float)out[i] * amp * level;
 		}
-		level += levelStep;
-		const int32_t x = (int32_t)(osc * level); // renderVoice(): the row's left, and its right a copy
-		int32_t xl = x, xr = x;
-		if (kPan) { // renderSound(): the row's pan
-			xl = (int32_t)((uint32_t)mul(x, k.panL) << 2);
-			xr = (int32_t)((uint32_t)mul(x, k.panR) << 2);
-		}
-		if (kSend) // rowMix()
-			k.s[i] += (int32_t)((uint32_t)mul((int32_t)((uint32_t)xl + (uint32_t)xr), k.sendVol) << 1);
-		vol += k.volStep;
-		if (kPan) {
-			k.l[i] += (int32_t)((uint32_t)mul(xl, vol) << 5);
-			k.r[i] += (int32_t)((uint32_t)mul(xr, vol) << 5);
-		}
-		else {
-			const int32_t y = (int32_t)((uint32_t)mul(x, vol) << 5);
-			k.l[i] += y;
-			k.r[i] += y;
-		}
+		if (kSend)
+			s[i] += (int32_t)(x * send);
+		vol += volStep;
+		x *= vol;
+		l[i] += (int32_t)(x * panL);
+		r[i] += (int32_t)(x * panR);
+	};
+	int32_t i = 0;
+	for (; i + 2 <= n; i += 2) {
+		one(i);
+		one(i + 1);
 	}
+	if (i < n)
+		one(i);
 }
 /// Adds n frames of a voice. False once it's over
 bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bool stereo, KitSink* sink = nullptr) {
@@ -1954,12 +1982,8 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	}
 	if (tail) { // (wide and pan are off: tail asks for neither)
 		tail->used = true;
-		if (tail->pan)
-			tail->sendVol ? sinkBlock<true, true, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut)
-			              : sinkBlock<true, false, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut);
-		else
-			tail->sendVol ? sinkBlock<false, true, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut)
-			              : sinkBlock<false, false, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut);
+		tail->sendVol ? sinkBlock<true, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut)
+		              : sinkBlock<false, true>(*tail, nullptr, n, 0.f, 0.f, amp, ampStep, oscOut);
 		v.level = level;
 		LAP(5);
 		return !over && !ended;
