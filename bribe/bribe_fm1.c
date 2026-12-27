@@ -49,7 +49,7 @@ static void bribe_service(void)
 #endif
 #if BRIBE_ONLY
                        (uint8_t)(second > 127u ? 127u : second), (uint8_t)(bribe_cut() & 0x7Fu),
-                       (uint8_t)bribe_b_generation(),
+                       (uint8_t)bribe_b_generation(), (uint8_t)bribe_c_generation(),
 #endif
                        0xF7};
         sent_at = fm1_ms;

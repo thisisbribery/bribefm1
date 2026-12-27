@@ -201,7 +201,7 @@ static __attribute__((noinline)) void bribe_halves(void)
     if (bribe_behind > BRIBE_DEEP * 544u)
         felucca_dbg.late++;                         /* past what the ring has spare */
     for (c = 0; c < 11u; c++)
-        ch[c] = !kit_job ? 0 : c < 6u ? bribe_out[kit_back][c] : bribe_kit_out[kit_back][KIT_CH[c - 6u]];
+        ch[c] = !kit_job ? 0 : c < 8u && (bribe_used[kit_back] >> c & 1u) ? bribe_out[kit_back][c] : c < 6u ? 0 : bribe_kit_out[kit_back][KIT_CH[c - 6u]]; /* (a poly may have the second kit's) */
     kit_back ^= 1u;
     kit_job = uac.feed != 0;
     if (!kit_job) {                                 /* nobody reads: forget everything (the other core is idle) */

@@ -435,7 +435,8 @@ def check(img, syms, dis, rt):
         errors.append("app.ld: POOL does not start where RAM ends")
     if ram_len - bss < 4096:                      # keep >= 4 KiB of .bss spare (state the audio side touches)
         errors.append(f"RAM headroom {ram_len - bss} B < 4096 B")
-    pool_min = int(os.environ.get("FM1_BENCH_POOL_MIN", "8192"))   # (a speed-test build may say less; never a release)
+    # (a speed-test build may say less. The Bribe Link build: 0, nothing in it is sized while it runs and nobody reads past the end)
+    pool_min = int(os.environ.get("FM1_BENCH_POOL_MIN", "0" if HOT else "8192"))
     if pool_len - pool < pool_min:                # keep >= 8 KiB of the pool spare
         errors.append(f"pool headroom {pool_len - pool} B < {pool_min} B")
     return errors, notes

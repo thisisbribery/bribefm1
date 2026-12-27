@@ -66,7 +66,9 @@ namespace {
 constexpr int32_t kMin = -2147483647 - 1, kMax = 2147483647;
 constexpr int kSlots = 10;      ///< Voices, the ones fading out counted
 constexpr int kPlaying = 8;     ///< Voices before the oldest makes way
-constexpr int kOscs = 28;       ///< Oscillators: one per voice, or per unison part
+constexpr int kOscsMost = 28;   ///< Oscillators a track may have: one per voice, or per unison part
+constexpr int kPolys = 3;       ///< Tracks of eight voices. They share their oscillators, as each needs them: a voice and a unison part take one
+constexpr int kOscs = 2 * kOscsMost; ///< (the Deluge gives us no more than fit: share_link.cpp there)
 constexpr int kBlock = 64;      ///< Frames a voice renders at a time
 constexpr int kCables = 32;
 
@@ -534,7 +536,7 @@ template <class Get, class Set> void glideOn(Glide (&glides)[kGlides], uint32_t 
 template <bool B, class T, class F> struct Pick { using type = T; };
 template <class T, class F> struct Pick<false, T, F> { using type = F; };
 
-int32_t plains[3][LOCALS]; ///< Each synth track's finals with no cables: what a new voice starts from, so a note works out only its cables
+int32_t plains[1 + kPolys][LOCALS]; ///< Each synth track's finals with no cables: what a new voice starts from, so a note works out only its cables
 
 // --- A sound: a track, or a kit row ----------------------------------------------------------------------------------
 
@@ -553,6 +555,9 @@ struct TrackWork {
 	uint8_t core;
 };
 /// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
+template <bool kTribe> struct Snd;
+using Bruno = Snd<false>;
+void oscsFor(Bruno& track, int unison);
 template <bool kTribe> struct Snd : Pick<kTribe, RowWork, TrackWork>::type {
 	using Work = typename Pick<kTribe, RowWork, TrackWork>::type;
 	using Work::oscOut, Work::chunk, Work::dryOut, Work::scratch, Work::blockIn;
@@ -582,6 +587,15 @@ template <bool kTribe> struct Snd : Pick<kTribe, RowWork, TrackWork>::type {
 	typename Pick<kTribe, OscT[1], OscT*>::type oscs;
 	typename Pick<kTribe, Filters[1], Filters*>::type filters;
 	int slotsHere, oscsHere; ///< A track's: how many it has of them
+	typename Pick<kTribe, uint8_t[1], uint8_t[kOscsMost]>::type oscAt; ///< And which oscillators, a voice's together
+	INLINE OscT& osc(int slot, int u) {
+		if constexpr (kTribe)
+			return oscs[slot];
+		else
+			return oscs[oscAt[slot * P.unison + u]];
+	}
+	uint8_t oscEach;          ///< And how many a voice
+	uint8_t place, placeNext; ///< A track's first channel of the stream (bribe.h). It moves between halves
 	INLINE int slots() const { return kTribe ? 1 : slotsHere; }
 	std::span<Voice> all() { return {&voices[0], (size_t)slots()}; }
 	std::span<const Voice> all() const { return {&voices[0], (size_t)slots()}; }
@@ -1061,10 +1075,10 @@ void setPitch(Voice& v, int slot) {
 		if (P.saws) {
 			const int32_t second = pitchOf(v, P.oscTranspose2, P.oscTune2);
 			for (int u = 0; u < P.unison; u++)
-				oscs[slot * P.unison + u].saws().increment2 = (uint32_t)(P.unison > 1 ? detune(second, P.unisonTune[u]) : second);
+				osc(slot, u).saws().increment2 = (uint32_t)(P.unison > 1 ? detune(second, P.unisonTune[u]) : second);
 		}
 	for (int u = 0; u < P.unison; u++) {
-		OscT& o = oscs[slot * P.unison + u];
+		OscT& o = osc(slot, u);
 		if (shift < 0) {
 			o.playing = false;
 			continue;
@@ -1141,10 +1155,10 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 	if constexpr (!kTribe)
 		for (int k = 0; P.saws && k < 2 && P.sawOsc[k].density; k++)
 			for (int u = 0; u < P.unison; u++) {
-				SawPair& pair = oscs[slot * P.unison + u].saws();
-				if (oscs[slot * P.unison + u].made != 2) {
+				SawPair& pair = osc(slot, u).saws();
+				if (osc(slot, u).made != 2) {
 					new (&pair, 0) SawPair{};
-					oscs[slot * P.unison + u].made = 2;
+					osc(slot, u).made = 2;
 				}
 				pair.osc[k].start(P.sawOsc[k].retrig); // (its detuning stays worked out)
 			}
@@ -1152,7 +1166,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		if (P.saws)
 			;
 		else if (P.engine) { // (the Deluge's voice gets a newly built one too. Here it keeps what it worked out for its settings)
-			auto& o = oscs[slot * P.unison + u];
+			auto& o = osc(slot, u);
 			if constexpr (kTribe)
 				new (o.engine, 0) dsynth::Voice{};
 			else {
@@ -1170,9 +1184,9 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 			oscs[slot].v.s_.rng = 0;
 		}
 		else
-			memset(&oscs[slot * P.unison + u].v, 0, sizeof oscs[0].v); // (a voice that's used again gets a new one there too)
-		oscs[slot * P.unison + u].playing = true;
-		oscs[slot * P.unison + u].trigger = true;
+			memset(&osc(slot, u).v, 0, sizeof(OscT::v)); // (a voice that's used again gets a new one there too)
+		osc(slot, u).playing = true;
+		osc(slot, u).trigger = true;
 	}
 	ON_LAP(5)
 	setPitch(v, slot);
@@ -1274,6 +1288,8 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 	onFrom = bribe_ticks();
 #endif
 	const int slots = slotCount();
+	if (!kTribe && slots < 2)
+		return; // (no oscillators yet: another track's giving up its own)
 	int reuse = -1, legato = -1;
 	if (P.polyphony != POLY || kTribe) // (a kit row on a drum engine: one voice, struck again)
 		for (int s = 0; s < slots; s++) {
@@ -1541,7 +1557,7 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 		s.shift = v.final[CARRIER0_FEEDBACK + k];
 		s.density = set.density, s.width = wide ? set.width : 0, s.subLevel = set.sub, s.subSquare = set.square;
 		for (int u = 0; u < P.unison; u++) {
-			OscT& o = oscs[slot * P.unison + u];
+			OscT& o = osc(slot, u);
 			uint32_t inc = k ? o.saws().increment2 : o.playing ? o.increment : 0;
 			if (!inc || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH + k]))
 				continue;
@@ -1630,7 +1646,7 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 	const dsynth::Patch& patch = *(const dsynth::Patch*)drumPatch;
 	bool any = false;
 	for (int u = 0; u < P.unison; u++) {
-		OscT& o = oscs[slot * P.unison + u];
+		OscT& o = osc(slot, u);
 		uint32_t inc = o.increment;
 		if (!o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
 			continue;
@@ -1976,7 +1992,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		through = lpf && !wide && v.filter.dry < 0.001f;
 		const osc::Settings set = settingsFor(v);
 		for (int u = 0; u < P.unison; u++) {
-			OscT& o = oscs[slot * P.unison + u];
+			OscT& o = osc(slot, u);
 			uint32_t inc = o.increment;
 			if (!o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
 				continue;
@@ -2268,15 +2284,19 @@ static int32_t get14(const uint8_t* b) { return (((int32_t)b[0] << 7) | b[1]) - 
 /// SETUP, as share_link.cpp writeSetup() there. The voices carry on
 bool setup(const uint8_t* b, int32_t length) {
 	constexpr int32_t kFixed = 45;
+	const int32_t whole = length;
 	if (length == 0) { // the Deluge has no track for us any more
 		silence();
 		loaded = false;
+		if constexpr (!kTribe)
+			oscsFor(*this, 0);
 		return true;
 	}
 	const int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
-	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || length != kFixed + bytes + 6 * b[40]
+	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || (length != kFixed + bytes + 6 * b[40] && (kTribe || --length != kFixed + bytes + 6 * b[40] || (b[length] & 7) < 2 || b[length] == 7))
 	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : dsynth::Patch::NUM_PARAMS)))
 		return false;
+	const bool placed = whole != length; // a poly's: where it goes, last
 	const uint8_t* const cablesAt = b + kFixed + bytes;
 	Patch q;
 	memset(&q, 0, sizeof q);
@@ -2369,10 +2389,11 @@ bool setup(const uint8_t* b, int32_t length) {
 	if constexpr (!kTribe)
 		if (carry)
 			for (int k = 0; k < slotCount() * q.unison; k++) {
-				dsynth::Voice* const e = new (oscs[k].engine, 0) dsynth::Voice{};
-				e->xia_.bruno106 = oscs[k].v;
+				Osc& o = oscs[oscAt[k]];
+				dsynth::Voice* const e = new (o.engine, 0) dsynth::Voice{};
+				e->xia_.bruno106 = o.v;
 				e->bruno106Ready_ = true;
-				oscs[k].made = 0;
+				o.made = 0;
 				if (k < slotCount())
 					memset(&filters[k], 0, sizeof filters[k]), filters[k].takeOver = voices[k].used && voices[k].filter.primed;
 			}
@@ -2419,6 +2440,11 @@ bool setup(const uint8_t* b, int32_t length) {
 				q.drumGroup[k] = (int8_t)i;
 	}
 	P = q;
+	if constexpr (!kTribe) {
+		oscsFor(*this, q.unison);
+		if (placed)
+			placeNext = b[length];
+	}
 	memset(drumPatch, 0, sizeof drumPatch);
 	for (int i = 0; i < dsynth::Patch::NUM_PARAMS; i++)
 		((dsynth::Patch*)drumPatch)->bytes()[i] = q.drumBytes[i];
@@ -2570,16 +2596,39 @@ int count() const {
 	return n;
 }
 };
-using Bruno = Snd<false>;
-constexpr int kTracks = 3;
-enum { POLY_A, LEAD, POLY_B }; ///< Their events' slots, halved (bribe.h): two in stereo, and a mono or legato sound on one channel
+constexpr int kTracks = 1 + kPolys;
+enum { POLY_A, LEAD, POLY_B, POLY_C }; ///< Their events' slots, halved (bribe.h): the polys, and a mono or legato sound on one channel
 Bruno tracks[kTracks]; ///< (.bss: the pool is full)
-template <int kSlotsN, int kOscsN> struct Voices { Voice voices[kSlotsN]; Osc oscs[kOscsN]; Filters filters[kSlotsN]; };
-BIG Voices<kSlots, kOscs> polyVoices[2];
+template <int kSlotsN, int kOscsN> struct Voices { Voice voices[kSlotsN]; Filters filters[kSlotsN]; Osc oscs[kOscsN]; };
+template <int kSlotsN> struct Voices<kSlotsN, 0> { Voice voices[kSlotsN]; Filters filters[kSlotsN]; };
+BIG Voices<kSlots, 0> polyVoices[kPolys];
+BIG Osc polyOscs[kOscs];
 BIG Voices<2, 8> leadVoices; ///< (its one note, struck again, and up to 4 oscillators in unison)
-template <int kSlotsN, int kOscsN> void give(Bruno& track, Voices<kSlotsN, kOscsN>& v) {
-	track.voices = v.voices, track.oscs = v.oscs, track.filters = v.filters;
-	track.slotsHere = kSlotsN, track.oscsHere = kOscsN;
+uint8_t oscOf[kOscs];        ///< Whose each of polyOscs is: the track's number plus one, 0 nobody's
+template <int kSlotsN, int kOscsN> void give(Bruno& track, Voices<kSlotsN, kOscsN>& v, Osc* oscs) {
+	track.voices = v.voices, track.filters = v.filters, track.oscs = oscs;
+	track.slotsHere = kSlotsN, track.oscsHere = 0;
+}
+INLINE int oscsWanted(int unison) { return unison ? std::min(kSlots, kOscsMost / unison) * unison : 0; }
+/// The oscillators a track needs for these many a voice, or as many as nobody has (the rest once there are: shareOut()).
+/// Its own from before are only kept if it's as many a voice as it was. On the first core, or with both idle
+void oscsFor(Bruno& track, int unison) {
+	if (track.self == LEAD)
+		return;
+	const int want = oscsWanted(unison);
+	if (track.oscEach != unison) {
+		for (uint8_t& whose : oscOf)
+			whose = whose == track.self + 1 ? 0 : whose;
+		track.oscsHere = 0;
+		track.oscEach = (uint8_t)unison;
+	}
+	for (int o = 0; o < kOscs && track.oscsHere < want; o++)
+		if (!oscOf[o]) {
+			oscOf[o] = track.self + 1;
+			polyOscs[o].made = 0; // (what it worked out was another sound's)
+			polyOscs[o].playing = false;
+			track.oscAt[track.oscsHere++] = (uint8_t)o;
+		}
 }
 constexpr int kRows = 16;
 using Row = Snd<true>;
@@ -2791,9 +2840,9 @@ static void take(uint8_t b) {
 			rx.left = 5;
 			rx.state = 9;
 		}
-		else if (b == BRIBE_MSG_SETUP || b == BRIBE_MSG_SETUP_2 || b == BRIBE_MSG_SETUP_B) {
+		else if (b == BRIBE_MSG_SETUP || b == BRIBE_MSG_SETUP_2 || b == BRIBE_MSG_SETUP_B || b == BRIBE_MSG_SETUP_C) {
 			rx.to = 1;
-			put(b == BRIBE_MSG_SETUP ? BRIBE_SETUP : b == BRIBE_MSG_SETUP_2 ? BRIBE_SETUP | 0x20 : BRIBE_SETUP | 0x40);
+			put(b == BRIBE_MSG_SETUP ? BRIBE_SETUP : b == BRIBE_MSG_SETUP_2 ? BRIBE_SETUP | 0x20 : b == BRIBE_MSG_SETUP_B ? BRIBE_SETUP | 0x40 : BRIBE_SETUP | 0x60);
 			rx.lengthAt = ringAt;
 			ringAt += 2;
 			rx.length = 0;
@@ -2811,7 +2860,7 @@ static void take(uint8_t b) {
 	case 8:
 		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
 		// here (a SETUP without its length was 32 KB copied over whatever comes after a buffer), or the message ends
-		if (b >= 0x50 || (b & 15) > BRIBE_MARK || ((b & 15) == BRIBE_TIME && b != BRIBE_TIME)) {
+		if (b >= 0x70 || (b & 0x70) == 0x50 || (b & 15) > BRIBE_MARK || ((b & 15) == BRIBE_TIME && b != BRIBE_TIME)) {
 			drop();
 			rx.state = 0;
 			return;
@@ -2925,7 +2974,12 @@ static void clockAdvance(uint32_t n) {
 /// How far each of this core's tracks has read the ring, and the time its events there are at
 static struct { uint32_t from, eventTime; } passes[kTracks];
 static uint32_t kitFrom, acidFrom; ///< The other core's two
-extern "C" int bribe_voices(void) { return tracks[0].count() + tracks[1].count() + tracks[2].count(); }
+extern "C" int bribe_voices(void) {
+	int n = 0;
+	for (const Bruno& track : tracks)
+		n += track.count();
+	return n;
+}
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 extern "C" uint32_t bribe_on_spent(int k) { // ns a note start, since last asked
@@ -2935,7 +2989,7 @@ extern "C" uint32_t bribe_on_spent(int k) { // ns a note start, since last asked
 		onCount = 0;
 	return r;
 }
-extern "C" uint32_t bribe_sizes(int k) { return k == 0 ? sizeof(polyVoices[0].voices[0]) : k == 1 ? sizeof(Filters) : sizeof(dsynth::Voice); }
+extern "C" uint32_t bribe_sizes(int k) { return k == 0 ? sizeof(Voice) : k == 1 ? sizeof(Filters) : sizeof(dsynth::Voice); }
 #endif
 extern "C" uint32_t bribe_spent(int k) { // ps per voice and sample in each part of the work, since last asked
 	if (k >= 6) { // ns: the longest event, the longest half
@@ -2960,24 +3014,33 @@ extern "C" int bribe_most(void) {
 extern "C" uint32_t bribe_generation(void) { return tracks[POLY_A].loaded ? tracks[POLY_A].loadedGeneration : 0; }
 extern "C" uint32_t bribe_second_generation(void) { return tracks[LEAD].loaded ? tracks[LEAD].loadedGeneration : 0; }
 extern "C" uint32_t bribe_b_generation(void) { return tracks[POLY_B].loaded ? tracks[POLY_B].loadedGeneration : 0; }
+extern "C" uint32_t bribe_c_generation(void) { return tracks[POLY_C].loaded ? tracks[POLY_C].loadedGeneration : 0; }
 extern "C" uint32_t bribe_303_generation(void) { return acid303.loaded ? acid303.generation : 0; }
 extern "C" uint32_t bribe_late(uint32_t* worst) {
 	*worst = clk.worst;
 	return clk.late;
 }
 extern "C" int32_t bribe_margin(void) { return clk.margin; }
+/// Each track's place until its settings say otherwise: its first channel, and 8 if that's its only one
+static const uint8_t kPlaces[kTracks] = {2, 0 | 8, 4, 6};
 extern "C" void bribe_reset(int likeDeluge) {
 	asDeluge = likeDeluge;
-	give(tracks[POLY_A], polyVoices[0]);
-	give(tracks[POLY_B], polyVoices[1]);
-	give(tracks[LEAD], leadVoices);
+	give(tracks[POLY_A], polyVoices[0], polyOscs);
+	give(tracks[POLY_B], polyVoices[1], polyOscs);
+	give(tracks[POLY_C], polyVoices[2], polyOscs);
+	give(tracks[LEAD], leadVoices, leadVoices.oscs);
+	std::fill(oscOf, oscOf + kOscs, 0);
 	for (Bruno& track : tracks) {
 		track.self = (uint8_t)(&track - tracks);
 		track.reset();
 		track.most = kPlaying;
+		track.oscEach = 0;
+		track.placeNext = kPlaces[track.self];
 		toCore(track, 0);
 	}
-	tracks[LEAD].monoOut = true;
+	for (uint8_t o = 0; o < 8; o++)
+		tracks[LEAD].oscAt[o] = o;
+	tracks[LEAD].oscsHere = 8;
 	stateCount = 1;
 	slopSeed = 0x6A09E667u;
 	noiseState = 380116160u;
@@ -3054,7 +3117,7 @@ bool crowded(int core) {
 static uint32_t ticksNow() { return bribe_ticks(); }
 #else
 static uint32_t ticksNow() { return 0; }
-int32_t bribe_a_out[2][BRIBE_HALF], bribe_second_out[BRIBE_HALF], bribe_b_out[2][BRIBE_HALF];
+int32_t bribe_a_out[2][BRIBE_HALF], bribe_second_out[BRIBE_HALF], bribe_b_out[2][BRIBE_HALF], bribe_c_out[2][BRIBE_HALF];
 #endif
 static uint32_t kitBack; ///< The half being made, of bribe_out and bribe_kit_out
 extern "C" { uint32_t bribe_mark[2]; }
@@ -3180,11 +3243,11 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 /// A track's half, on the core it's on
 static void trackHalf(uint32_t t, uint32_t to, uint32_t now, int32_t delay, uint32_t n, uint8_t* body) {
 #ifdef BRIBE_FM1
-	int32_t(&outs)[6][BRIBE_HALF] = bribe_out[kitBack];
-	int32_t *const outL = outs[t == POLY_A ? 2 : t == LEAD ? 0 : 4], *const outR = outs[t == POLY_A ? 3 : t == LEAD ? 0 : 5];
+	const int place = tracks[t].place & 7;
+	int32_t *const outL = bribe_out[kitBack][place], *const outR = bribe_out[kitBack][tracks[t].monoOut ? place : place + 1];
 #else
-	int32_t *const outL = t == POLY_A ? bribe_a_out[0] : t == LEAD ? bribe_second_out : bribe_b_out[0];
-	int32_t *const outR = t == POLY_A ? bribe_a_out[1] : t == LEAD ? bribe_second_out : bribe_b_out[1];
+	int32_t *const outL = t == POLY_A ? bribe_a_out[0] : t == LEAD ? bribe_second_out : t == POLY_B ? bribe_b_out[0] : bribe_c_out[0];
+	int32_t *const outR = tracks[t].monoOut ? outL : t == POLY_A ? bribe_a_out[1] : t == POLY_B ? bribe_b_out[1] : bribe_c_out[1];
 #endif
 	for (uint32_t i = 0; i < n; i++)
 		outL[i] = outR[i] = 0;
@@ -3231,14 +3294,17 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 #endif
 	const uint32_t voices = (uint32_t)bribe_voices();
 	if (took > bribe_syn_worst[0]) {
-		const uint32_t w[6] = {took, cores[0].events, cores[0].starts, cores[0].blocks, trackCost[1].steady + trackCost[2].steady, voices};
+		const uint32_t w[6] = {took, cores[0].events, cores[0].starts, cores[0].blocks, trackCost[LEAD].steady + trackCost[POLY_B].steady + trackCost[POLY_C].steady, voices};
 		std::copy(w, w + 6, bribe_syn_worst);
 	}
 	mostVoices = std::max<uint32_t>(mostVoices, voices);
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 	mostHalf = std::max(mostHalf, took);
 #endif
-	return tracks[0].loaded || tracks[1].loaded || tracks[2].loaded || acid303.loaded;
+	bool any = acid303.loaded;
+	for (const Bruno& track : tracks)
+		any |= track.loaded;
+	return any;
 }
 
 // --- A kit, on the other core ------------------------------------------------------------------------------------------
@@ -3247,10 +3313,10 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 // kit's own buffer before the kit's effects, and the send into its reverb.
 
 #ifdef BRIBE_FM1
-extern "C" { LOW int32_t bribe_out[2][6][BRIBE_HALF]; }
+extern "C" { LOW int32_t bribe_out[2][8][BRIBE_HALF]; uint8_t bribe_used[2]; }
 #endif
 extern "C" {
-int32_t bribe_kit_out[2][5][BRIBE_HALF]; ///< Left, right, both kits' reverb send, the second kit's left, right: the half being made, the one going out (RAM: the pool is full)
+LOW int32_t bribe_kit_out[2][5][BRIBE_HALF]; ///< Left, right, both kits' reverb send, the second kit's left, right: the half being made, the one going out
 uint32_t bribe_kit_worst[5];              ///< The slowest half: its ticks, hits started, settings worked out, voices, blocks
 extern int bribe_kit_voices(void);
 }
@@ -3348,6 +3414,18 @@ static void shareOut() {
 	uint32_t load[2] = {0, kitCost.dear};
 	for (int c = 0; c < 2; c++)
 		cores[c] = Core{c ? (int32_t)kitCost.steady : 0, 0, (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare), 0, 0, 0, 0, false};
+	uint8_t used = 1 << 1; // (the 303's)
+	for (Bruno& track : tracks) {
+		if (track.self != LEAD && track.oscsHere < oscsWanted(track.oscEach))
+			oscsFor(track, track.oscEach);
+		track.place = track.placeNext;
+		track.monoOut = track.place & 8;
+		used |= (uint8_t)((track.monoOut ? 1 : 3) << (track.place & 7)) * track.loaded; // (else silence)
+	}
+#ifdef BRIBE_FM1
+	bribe_used[kitBack] = used;
+#endif
+	(void)used;
 	uint32_t left = (1u << kTracks) - 1;
 	while (left) {
 		int next = -1;
