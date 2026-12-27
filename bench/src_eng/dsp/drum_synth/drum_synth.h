@@ -844,7 +844,7 @@ private:
 		brash101::Voice brash101;
 		tribe::Voice tribe;
 	} xia_{};
-	std::array<int32_t, xia::kBlockSize> xiaBlock_{};
+	std::array<float, xia::kBlockSize> xiaBlock_{};
 	int32_t xiaBlockPos_ = xia::kBlockSize;
 	Engine xiaEngine_ = Engine::DRUM;     ///< The XIA engine xia_ holds, or DRUM for none
 	bool cycReady_ = false;               ///< xia_ holds a Cyc engine's state

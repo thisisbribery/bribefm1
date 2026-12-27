@@ -1719,6 +1719,17 @@ void Voice::startXia(Engine engine) {
 	xiaFinished_ = false;
 }
 
+namespace {
+/// An engine's floats into the buffer at the Deluge's amplitude (a quarter: render() has it up two bits)
+void addRaw(int32_t* out, const float* own, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
+	for (int32_t i = 0; i < n; i++) {
+		amplitude += amplitudeIncrement;
+		const float x = own[i] * 0.25f * static_cast<float>(amplitude);
+		out[i] += static_cast<int32_t>(__builtin_fmaxf(__builtin_fminf(x, 2147483520.f), -2147483520.f));
+	}
+}
+} // namespace
+
 void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const DrumControls& controls, int32_t* buffer,
                       int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude, int32_t amplitudeIncrement) {
 	auto knob = [&](uint8_t slot) {
@@ -1730,13 +1741,18 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 		startXia(engine);
 	}
 
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		if (xiaBlockPos_ >= xia::kBlockSize) {
-			const int32_t pitch = xiaPitch(basePhaseIncrement);
-			if (engine == Engine::TIA) {
-				const xia::TiaSettings t{
+	const auto block = [&](float* to) {
+		// The settings when a knob has moved, their pitch when the note has
+		const auto withPitch = [&](auto& t) {
+			if (!pitchKnown_ || pitchFor_ != basePhaseIncrement) {
+				t.pitch = xiaPitch(basePhaseIncrement);
+				pitchFor_ = basePhaseIncrement;
+				pitchKnown_ = true;
+			}
+		};
+		if (engine == Engine::TIA) {
+			auto& t = const_cast<xia::TiaSettings&>(made<xia::TiaSettings>([&] {
+				return xia::TiaSettings{
 				    .variant = p[Patch::XIA_VARIANT],
 				    .freq = {knob(DrumControls::TIA_FREQ1), knob(DrumControls::TIA_FREQ2),
 				             knob(DrumControls::TIA_FREQ3)},
@@ -1745,16 +1761,19 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 				    .lowPass = kLowPassOff,
 				    .drive = knob(DrumControls::DRIVE),
 				    .decay = knob(DrumControls::ENGINE_DECAY),
-				    .pitch = pitch,
+				    .pitch = 0,
 				    .punch = p[Patch::XIA_PUNCH],
 				    .gate = 0,
 				    .release = 0,
 				};
-				xia::render(xia_.tia, t, xiaTrigger_, false, xiaBlock_.data());
-				xiaFinished_ = !xia_.tia.active;
-			}
-			else {
-				const xia::IiaSettings t{
+			}));
+			withPitch(t);
+			xia::render(xia_.tia, t, xiaTrigger_, false, to);
+			xiaFinished_ = !xia_.tia.active;
+		}
+		else {
+			auto& t = const_cast<xia::IiaSettings&>(made<xia::IiaSettings>([&] {
+				return xia::IiaSettings{
 				    .variant = p[Patch::XIA_VARIANT],
 				    .weight = knob(DrumControls::IIA_WEIGHT),
 				    .alloy = knob(DrumControls::IIA_ALLOY),
@@ -1763,30 +1782,45 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 				    .shape = knob(DrumControls::IIA_SHAPE),
 				    .decay = knob(DrumControls::ENGINE_DECAY),
 				    .attack = iiaAttackForStrike(knob(DrumControls::IIA_STRIKE)),
-				    .pitch = pitch,
+				    .pitch = 0,
 				    .punch = p[Patch::XIA_PUNCH],
 				    .gate = 0,
 				    .release = 0,
 				};
-				xia::render(xia_.iia, t, xiaTrigger_, false, xiaBlock_.data());
-				xiaFinished_ = !xia_.iia.active;
-			}
-			xiaTrigger_ = false;
-			xiaBlockPos_ = 0;
+			}));
+			withPitch(t);
+			xia::render(xia_.iia, t, xiaTrigger_, false, to);
+			xiaFinished_ = !xia_.iia.active;
 		}
+		xiaTrigger_ = false;
+	};
 
-		const int32_t n = std::min(remaining, xia::kBlockSize - xiaBlockPos_);
-		const int32_t* in = &xiaBlock_[xiaBlockPos_];
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Twice the Cycles' own voice level (it halves each voice), which puts DXIA and DIIA level with the LXR and
-			// Cyc engines. Saturates rather than wrapping when driven and punched to full scale.
-			const int64_t sample = (static_cast<int64_t>(in[i]) * amplitude) >> 30;
-			out[i] += static_cast<int32_t>(std::clamp<int64_t>(sample, INT32_MIN, INT32_MAX));
+	float own[64];
+	while (numSamples > 0) {
+		const int32_t some = std::min<int32_t>(numSamples, 64);
+		float* const raw = (numSamples <= 64) ? eng_raw : nullptr;
+		eng_raw = nullptr;
+		float* const to = (raw != nullptr) ? raw : own;
+		for (int32_t at = 0; at < some;) {
+			if (xiaBlockPos_ >= xia::kBlockSize && some - at >= xia::kBlockSize) {
+				block(to + at);
+				at += xia::kBlockSize;
+				continue;
+			}
+			if (xiaBlockPos_ >= xia::kBlockSize) {
+				block(xiaBlock_.data());
+				xiaBlockPos_ = 0;
+			}
+			const int32_t n = std::min(some - at, xia::kBlockSize - xiaBlockPos_);
+			std::copy_n(&xiaBlock_[xiaBlockPos_], n, to + at);
+			xiaBlockPos_ += n;
+			at += n;
 		}
-		out += n;
-		xiaBlockPos_ += n;
-		remaining -= n;
+		if (raw == nullptr) {
+			addRaw(buffer, own, some, amplitude, amplitudeIncrement);
+		}
+		buffer += some;
+		numSamples -= some;
 	}
 }
 
@@ -1855,16 +1889,18 @@ void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	return s;
 	});
 
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.gin.render(s, basePhaseIncrement, chunk.data(), n);
-		addAtAmplitude(out, chunk.data(), n, amplitude, amplitudeIncrement);
-		out += n;
-		remaining -= n;
+	if (eng_raw != nullptr && numSamples <= 64) {
+		xia_.gin.renderRaw(s, basePhaseIncrement, eng_raw, numSamples);
+		eng_raw = nullptr;
+		numSamples = 0;
+	}
+	while (numSamples > 0) {
+		float own[64];
+		const int32_t n = std::min<int32_t>(numSamples, 64);
+		xia_.gin.renderRaw(s, basePhaseIncrement, own, n);
+		addRaw(buffer, own, n, amplitude, amplitudeIncrement);
+		buffer += n;
+		numSamples -= n;
 	}
 	xiaFinished_ = xia_.gin.finished();
 }
@@ -1906,20 +1942,18 @@ void Voice::renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
 	const ultrakik::Settings& s = made<ultrakik::Settings>([&] { return ultrakikSettings(p, controls); });
-	constexpr int32_t kChunk = 64;
-	std::array<int32_t, kChunk> chunk;
-	int32_t* out = buffer;
-	int32_t remaining = numSamples;
-	while (remaining > 0) {
-		const int32_t n = std::min(remaining, kChunk);
-		xia_.ultrakik.render(s, basePhaseIncrement, static_cast<float>(kSampleRate), chunk.data(), n);
-		for (int32_t i = 0; i < n; i++) {
-			amplitude += amplitudeIncrement;
-			// Halved like the Cyc engines, which leaves it q30 like the LXR engines'
-			out[i] += multiply_32x32_rshift32(chunk[i] >> 1, amplitude) << 2;
-		}
-		out += n;
-		remaining -= n;
+	if (eng_raw != nullptr && numSamples <= 64) {
+		xia_.ultrakik.renderRaw(s, basePhaseIncrement, static_cast<float>(kSampleRate), eng_raw, numSamples);
+		eng_raw = nullptr;
+		numSamples = 0;
+	}
+	while (numSamples > 0) {
+		float own[64];
+		const int32_t n = std::min<int32_t>(numSamples, 64);
+		xia_.ultrakik.renderRaw(s, basePhaseIncrement, static_cast<float>(kSampleRate), own, n);
+		addRaw(buffer, own, n, amplitude, amplitudeIncrement);
+		buffer += n;
+		numSamples -= n;
 	}
 	xiaFinished_ = xia_.ultrakik.finished();
 }

@@ -40,6 +40,26 @@ struct TiaSettings {
 	int32_t release;    ///< Non-zero once the note is released
 };
 
+/// The output stage's numbers, for its pass in floats
+struct Finish {
+	float saturate;   ///< IIA's saturator: its input's gain, 0 for none
+	int32_t hard, limit; ///< The same, 256 to one, and the most it takes, 2^23 to full scale
+	int32_t foldGain; ///< 0: no folder
+	float foldKeep, foldDrop;
+	float foldBy; ///< The folder's gain for a sample that is a float already
+	bool punch;
+};
+
+/// TIA's settings as its blocks use them
+struct TiaMade {
+	TiaSettings from;
+	bool known;
+	uint32_t inc[4];
+	int32_t level[4], depth[3];
+	int32_t fall;
+	Finish finish;
+};
+
 /// TIA's running state. The layout follows the original's, which lets the tests compare it word for word.
 struct TiaState {
 	uint32_t phase[4]; ///< Oscillators 1-3, then the carrier
@@ -49,6 +69,7 @@ struct TiaState {
 	int32_t declick; ///< Gain that fades a voice out over one block before it is retriggered
 	int32_t active;
 	int32_t held;
+	TiaMade made;
 };
 
 /// IIA: inharmonic partials (variants G and I add six of them, H chains eight phase modulated sines), a noise strike
@@ -68,6 +89,23 @@ struct IiaSettings {
 	int32_t release;
 };
 
+struct IiaMade {
+	IiaSettings from;
+	bool known;
+	int32_t attackIndex, strikeLevel;
+	bool slowAttack;
+	int32_t fall, strikeFall;
+	uint32_t base;       ///< The note's increment (variant I's falls: worked out each block)
+	uint32_t incFor;     ///< The base inc is for
+	uint32_t inc[8];
+	int32_t ratio[8];
+	int32_t level[6];    ///< Partials' gains, and whether each sounds at all
+	bool sounds[6];
+	int32_t shape, morph;
+	int32_t depth;
+	Finish finish;
+};
+
 struct IiaState {
 	uint32_t phase[8];  ///< Carrier, partials 1-6, then variant H's modulator
 	int32_t envelope;   ///< Amp decay, q31
@@ -79,6 +117,7 @@ struct IiaState {
 	int32_t declick;
 	int32_t active;
 	int32_t held;
+	IiaMade made;
 };
 
 /// Highest pitch the engines accept, 127 semitones in 16.16
@@ -93,7 +132,17 @@ void reset(IiaState& state);
 
 /// Render one block. trigger starts a note. fadeOut ramps the block to silence, which the Cycles does to a sounding
 /// voice the block before it retriggers it.
-void render(TiaState& state, const TiaSettings& settings, bool trigger, bool fadeOut, int32_t* out);
-void render(IiaState& state, const IiaSettings& settings, bool trigger, bool fadeOut, int32_t* out);
+/// As floats, kFull to the original's full scale (2^31): the scale the FM-1's voices take them at
+constexpr float kFull = 8.f;
+void render(TiaState& state, const TiaSettings& settings, bool trigger, bool fadeOut, float* out);
+void render(IiaState& state, const IiaSettings& settings, bool trigger, bool fadeOut, float* out);
+template <class State, class Settings>
+void render(State& state, const Settings& settings, bool trigger, bool fadeOut, int32_t* out) {
+	float own[kBlockSize];
+	render(state, settings, trigger, fadeOut, own);
+	for (int32_t i = 0; i < kBlockSize; i++) {
+		out[i] = static_cast<int32_t>(own[i] * (2147483648.f / kFull));
+	}
+}
 
 } // namespace deluge::dsp::drum_synth::xia

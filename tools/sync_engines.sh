@@ -76,3 +76,7 @@ python3 tools/eng_fm1_lxr.py
 python3 tools/eng_fm1_cyc.py
 python3 tools/eng_fm1_sat15.py
 python3 tools/eng_fm1_303.py
+python3 tools/eng_fm1_gin.py
+python3 tools/eng_fm1_ultrakik.py
+python3 tools/eng_fm1_xia.py
+python3 tools/eng_fm1_raws.py

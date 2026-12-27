@@ -91,7 +91,21 @@ public:
 
 	/// Render numSamples into out, replacing what is there, as q31, clipped at full scale. phaseIncrement is the note's
 	/// pitch, 2^32 = one cycle per sample. The sample rate is the Deluge's 44.1 kHz.
-	void render(const Settings& settings, uint32_t phaseIncrement, int32_t* out, int32_t numSamples);
+	void render(const Settings& settings, uint32_t phaseIncrement, int32_t* out, int32_t numSamples) {
+		float own[64];
+		while (numSamples > 0) {
+			const int32_t n = numSamples < 64 ? numSamples : 64;
+			renderRaw(settings, phaseIncrement, own, n);
+			for (int32_t i = 0; i < n; i++) {
+				out[i] = static_cast<int32_t>(own[i] * (2147483520.f / kFull));
+			}
+			out += n;
+			numSamples -= n;
+		}
+	}
+	/// The same as floats, 64 samples at most, kFull to full scale: the scale the FM-1's voices take them at
+	static constexpr float kFull = 4.f;
+	void renderRaw(const Settings& settings, uint32_t phaseIncrement, float* out, int32_t numSamples);
 
 	/// True once both envelopes have died away, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return finished_; }
@@ -105,6 +119,7 @@ public:
 private:
 	void prepare(const Settings& s);
 	void start();
+	void tone(float* out, int32_t n, uint32_t phaseIncrement, float level, float coef, bool sharing);
 
 	// What the settings make, worked out again only when they change
 	Settings preparedFor_;

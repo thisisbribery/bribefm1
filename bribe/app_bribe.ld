@@ -34,7 +34,7 @@ SECTIONS
         *lpladder.o(.text*LpLadderFilter9setConfig*) *hpladder.o(.text*HpLadderFilter8doFilter* .text*HpLadderFilter9setConfig*)
         . = ALIGN(4); _hot_end = .; } > HOT AT > HOTIMG
     _hot_load = LOADADDR(.hot_text);
-    .text : { *(.text*) . = ALIGN(4); _text_calls_end = .; *(.rodata*) . = ALIGN(4); _etext = .; } > XIP
+    .text : { *(.text*) *(.rare_text*) . = ALIGN(4); _text_calls_end = .; *(.rodata*) . = ALIGN(4); _etext = .; } > XIP
     _text_load = LOADADDR(.text);
     .ram_text : { _rt_start = .; KEEP(*(.ram_text*)) . = ALIGN(4); _rt_end = .; } > RAMTEXT AT > XIP
     _rt_load = LOADADDR(.ram_text);
