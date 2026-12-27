@@ -24,8 +24,9 @@ SECTIONS
     .start : { KEEP(*(.text.crt0)) . = ALIGN(4); } > XIP
     /* (before .text, which would take it all; its copy in the flash is the last thing there, so the code there is near) */
     .hot_text : { _hot_start = .;
-        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder* .text*leanLadder* .text*leanHpf*)
-        *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter* .text*BroogFilter* .text*Bruno106Filter*)
+        *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder* .text*leanLadder* .text*leanHpf* .text*broogInto* .text*sh101Into* .text*coldInto* .text*sumHpf* .text*BrophetFilter4into*)
+        *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter9setConfig* .text*BroogFilter9setConfig* .text*Bruno106Filter9setConfig*)
+        /* (the filters' Deluge loops stay in the flash: only for an HPF or FEEDBACK with them. The usual way is filters_into.h) */
         *bruno106_osc.o(.text*) *bribe_saws.o(.text*) *bribe_fast_maths.o(.text*)
         /* the kit's, on core 1. (GIN, ULTRAKIK, XIA and RINGS run from the flash whole, so their way in does too) */
         *bribe_voice.o(.text.bribe_kit_job .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice[4-8]* .text*drum_synth5Voice9renderCyc* .text*drum_synth5Voice9lxr* .text*drum_synth5Voice1[1-5]render[BLT]* .text*drum_synth5Voice11controlTick* .text*drum_synth5Voice14updateSettings* .text*7lxrWave* .text*6lxrMix* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*)

@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 
+#include "edges.h"
 namespace deluge::dsp::drum_synth::brash101 {
 
 namespace {
@@ -138,6 +139,61 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	// phase's wrap (one PolyBLEP serves all three, the sub's scaled by its own step); the pulse falls at pwPhase.
 	uint32_t phase = v.phase, count = v.count, pwPhase = v.pwPhase;
 	float aPulse = v.pulse, aSaw = v.saw, aSub = v.sub;
+	const bool noisy = bitsOf(noiseT) != 0u || bitsOf(v.noise) != 0u;
+	if (((bitsOf(dPulse) | bitsOf(dSaw) | bitsOf(dSub)) << 1) == 0u && inc < (1u << 29) && n <= fm1::Edges::kMax
+	    && dPw < static_cast<int32_t>(inc >> 1) && dPw > -static_cast<int32_t>(inc >> 1)) {
+		// Nothing's level moves: the VCO as lines and edges, through the coupling cap in the same pass
+		constexpr float kTake = 2.f * kDcG, kOut = 1.f - kDcG;
+		aPulse *= kOut, aSaw *= kOut, aSub *= kOut;
+		fm1::Edges e;
+		e.clear(n);
+		const float pos = static_cast<float>(phase) * (1.f / 4294967296.f);
+		e.at = aSaw * (2.f * pos - 1.f) + aPulse * kSign[phase >= pwPhase] + aSub * sub[count & 3u];
+		e.slope = 2.f * aSaw * cps;
+		const float rise = 2.f * (aPulse - aSaw);
+		uint32_t c = count;
+		if (phase < inc) {
+			c--; // (that edge is the last block's: its count was taken there)
+		}
+		fm1::Edges::each(phase, inc, invDt * (1.f / 4294967296.f), n, [&](int32_t i, float a) {
+			const float h = rise + aSub * (sub[(c + 1u) & 3u] - sub[c & 3u]);
+			c++;
+			e.step(i, a, h, h);
+			if (i < n) {
+				count = c;
+			}
+		});
+		if (bitsOf(aPulse) << 1) {
+			const float r = static_cast<float>(static_cast<int32_t>(inc) - dPw) * (invDt * (1.f / 4294967296.f)), h = -2.f * aPulse;
+			const uint32_t step = inc - static_cast<uint32_t>(dPw);
+			// (a: how far past, by the oscillator's own step, as its polyBLEP has it)
+			fm1::Edges::each(phase - pwPhase, step, 1.f / static_cast<float>(step), n,
+			                 [&](int32_t i, float a) { e.stepMoving(i, a * r, r, h, h); });
+		}
+		phase += inc * static_cast<uint32_t>(n);
+		float dc = v.dc * kOut;
+		uint32_t seed = v.seed;
+		if (noisy) {
+			float a = v.noise * (kOut / 2147483648.f);
+			const float da = dNoise * (kOut / 2147483648.f);
+			for (int32_t i = 0; i < n; i++) {
+				a += da;
+				seed = seed * 196314165u + 907633515u;
+				out[i] = static_cast<float>(static_cast<int32_t>(seed)) * a;
+			}
+			e.run<true>(out, n, dc, kTake);
+		}
+		else {
+			e.run<false>(out, n, dc, kTake);
+		}
+		v.phase = phase;
+		v.count = count & 3u;
+		v.pwPhase = pwTarget;
+		v.noise = noiseT;
+		v.dc = dc * (1.f / kOut);
+		v.seed = seed;
+		return;
+	}
 	for (int32_t i = 0; i < n; i++) {
 		phase += inc;
 		count += static_cast<uint32_t>(phase < inc);

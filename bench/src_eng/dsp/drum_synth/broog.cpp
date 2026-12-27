@@ -21,6 +21,7 @@
 // ...and the four-at-once oscillator sums left as four (vectorised, they went through the stack)
 #pragma GCC optimize("no-tree-slp-vectorize")
 
+#include "edges.h"
 namespace deluge::dsp::drum_synth::broog {
 
 FilterFm filterFm{};
@@ -66,6 +67,18 @@ struct TriTable {
 	}
 };
 constexpr TriTable kTri{};
+/// The same lines as a + b x (phase / 2): two loads, a multiply and a sum
+struct TriLines {
+	float ab[kTriPoints][2];
+	constexpr TriLines() : ab{} {
+		for (int32_t i = 0; i < kTriPoints; i++) {
+			const double rise = static_cast<double>(kTri.v[i + 1]) - kTri.v[i];
+			ab[i][0] = static_cast<float>(kTri.v[i] - rise * i);
+			ab[i][1] = static_cast<float>(rise * kTriPoints / 2147483648.0);
+		}
+	}
+};
+constexpr TriLines kTriLines{};
 constexpr float kTriJump = -0.069952772f;    ///< At its reset, the step (value(0) - value(1))
 constexpr float kTriResetSlope = -6.902809f; ///< ...and the slope's change, a cycle
 constexpr float kTriCorner = 0.4926f;        ///< Its bottom corner (the second knee's middle)
@@ -269,56 +282,6 @@ float naive(const OscRun& o, uint32_t phase) {
 	}
 }
 
-/// Whether four samples from phase p0 on (p0, p0 + inc, ...) are all clear of the edges shapeAt() band-limits (the
-/// reset, a rectangle's fall, the triangle's corner), by its own tests: a phase p is near an edge e within h when
-/// p - e < h or p - e > ~h, that is when (p - e + h) wraps below 2h; the four, a step inc apart, all clear it when the
-/// first lies in [2h, 2^32 - 1 - 3 inc]. One subtract and compare an edge for the four. Callers keep inc under 2^29.
-template <Shape S>
-[[gnu::always_inline]] inline bool clearOfEdges(const OscRun& o, uint32_t p0) {
-	const uint32_t inc = o.inc;
-	const uint32_t room = ~(7u * inc); // reset and fall: h = 2 inc, so [4 inc, 2^32 - 1 - 3 inc] shifted down by 4 inc
-	bool clear = (p0 - 2u * inc) <= room;
-	if constexpr (S == Shape::RECT) {
-		clear &= (p0 - o.duty - 2u * inc) <= room;
-	}
-	if constexpr (S == Shape::TRIANGLE || S == Shape::SHARK) {
-		// The corner: h = inc
-		clear &= !o.corner | ((p0 - kCornerPhase - inc) <= ~(5u * inc));
-	}
-	return clear;
-}
-
-/// Four samples' waveforms away from their edges, at phases ph (four, as p0 to p3 too): shapeAt() with nothing to
-/// band-limit, the same sums lane by lane
-template <Shape S>
-[[gnu::always_inline]] inline float32x4_t plainAt4(const OscRun& o, uint32x4_t ph, uint32_t p0, uint32_t p1,
-                                                   uint32_t p2, uint32_t p3) {
-	auto tri = [&] {
-		// Each sample's two table points in one load, then the four firsts and the four seconds apart
-		const float32x4x2_t ab = vuzpq_f32(vcombine_f32(vld1_f32(&kTri.v[p0 >> 25]), vld1_f32(&kTri.v[p1 >> 25])),
-		                                   vcombine_f32(vld1_f32(&kTri.v[p2 >> 25]), vld1_f32(&kTri.v[p3 >> 25])));
-		const float32x4_t f = vmulq_n_f32(vcvtq_f32_u32(vandq_u32(ph, vdupq_n_u32(0x01FFFFFF))), 1.f / 33554432.f);
-		return vmlaq_f32(ab.val[0], vsubq_f32(ab.val[1], ab.val[0]), f);
-	};
-	auto saw = [&] { return vmlsq_f32(vdupq_n_f32(1.f), vdupq_n_f32(2.f), vmulq_n_f32(vcvtq_f32_u32(ph), kInvCycle)); };
-	if constexpr (S == Shape::TRIANGLE) {
-		return tri();
-	}
-	else if constexpr (S == Shape::SHARK) {
-		return vmlaq_n_f32(vmulq_n_f32(tri(), kSharkTri), saw(), kSharkSaw);
-	}
-	else if constexpr (S == Shape::SAW) {
-		return saw();
-	}
-	else if constexpr (S == Shape::REVERSE) {
-		return vnegq_f32(saw());
-	}
-	else {
-		const float32x4_t sign = vbslq_f32(vcltq_u32(ph, vdupq_n_u32(o.duty)), vdupq_n_f32(1.f), vdupq_n_f32(-1.f));
-		return vsubq_f32(vmulq_n_f32(sign, o.level), vdupq_n_f32(o.centre));
-	}
-}
-
 /// One oscillator over a buffer: added into out at its channel's gain (ramped), and its own samples into raw (the
 /// modulation's source) when raw isn't null. incs: an increment a sample (the modulation), or null for o.inc.
 /// Unmodulated, it goes four samples at a time where none of the four is near an edge: one test for the four, and
@@ -328,45 +291,13 @@ template <Shape S>
                                float* out, float* raw, int32_t n) {
 	uint32_t phase = phaseRef;
 	const uint32_t inc = o.inc;
-	const bool fast = incs == nullptr && inc < (1u << 29);
-	const uint32x4_t steps = {inc, 2u * inc, 3u * inc, 4u * inc};
-	// dGain != 0 by its bits (either zero's are 0 once the sign's shifted out): an FP compare, which GCC repeats in
-	// the loop, would wait there for the FPU to drain
-	const bool ramp = (std::bit_cast<uint32_t>(dGain) << 1) != 0;
-	int32_t i = 0;
-	while (i < n) {
-		if (fast && i + 4 <= n && clearOfEdges<S>(o, phase + inc)) [[likely]] {
-			const uint32_t p0 = phase + inc, p1 = p0 + inc, p2 = p1 + inc, p3 = p2 + inc;
-			const float32x4_t w = plainAt4<S>(o, vaddq_u32(vdupq_n_u32(phase), steps), p0, p1, p2, p3);
-			float32x4_t g;
-			if (!ramp) {
-				g = vdupq_n_f32(gain);
-			}
-			else {
-				const float g0 = gain + dGain;
-				const float g1 = g0 + dGain;
-				const float g2 = g1 + dGain;
-				gain = g2 + dGain;
-				g = float32x4_t{g0, g1, g2, gain};
-			}
-			vst1q_f32(out + i, vmlaq_f32(vld1q_f32(out + i), g, w));
-			if (raw != nullptr) {
-				vst1q_f32(raw + i, w);
-			}
-			phase = p3;
-			i += 4;
-			continue;
-		}
-		// Modulated, or near an edge (or the last few): one at a time, band-limited
-		const int32_t stop = fast ? std::min(i + 4, n) : n;
-		for (; i < stop; i++) {
-			phase += (incs != nullptr) ? incs[i] : inc;
-			const float w = shapeAt<S>(o, phase);
-			gain += dGain;
-			out[i] += gain * w;
-			if (raw != nullptr) {
-				raw[i] = w;
-			}
+	for (int32_t i = 0; i < n; i++) {
+		phase += (incs != nullptr) ? incs[i] : inc;
+		const float w = shapeAt<S>(o, phase);
+		gain += dGain;
+		out[i] += gain * w;
+		if (raw != nullptr) {
+			raw[i] = w;
 		}
 	}
 	phaseRef = phase;
@@ -513,6 +444,69 @@ int32_t modIndex(Shape s) {
 	return (down / (up + down)) / (up * down / (up + down) + series);
 }
 
+/// An oscillator with nothing moving it: its lines and edges into e, and a triangle's table into out. False: too high
+bool straight(fm1::Edges& e, const OscRun& o, uint32_t& phaseRef, float gain, float* out, int32_t n, bool& any) {
+	const uint32_t p0 = phaseRef, inc = o.inc;
+	if (inc >= (1u << 29)) {
+		return false;
+	}
+	phaseRef = p0 + inc * static_cast<uint32_t>(n);
+	const float p = static_cast<float>(p0) * kInvCycle, invInc = 1.f / static_cast<float>(inc);
+	auto saw = [&](float g) {
+		e.at += g * (1.f - 2.f * p);
+		e.slope -= 2.f * g * o.dt;
+	};
+	if (o.shape == Shape::SAW || o.shape == Shape::REVERSE) {
+		const float g = o.shape == Shape::SAW ? gain : -gain, h = 2.f * g;
+		saw(g);
+		fm1::Edges::each(p0, inc, invInc, n, [&](int32_t i, float a) { e.step(i, a, h, h); });
+		return true;
+	}
+	if (o.shape == Shape::RECT) {
+		const float h = 2.f * gain * o.level;
+		e.at += gain * (o.level * kSign[p0 < o.duty] - o.centre);
+		fm1::Edges::each(p0, inc, invInc, n, [&](int32_t i, float a) { e.step(i, a, h, h); });
+		fm1::Edges::each(p0 - o.duty, inc, invInc, n, [&](int32_t i, float a) { e.step(i, a, -h, -h); });
+		return true;
+	}
+	// The triangle, and the shark tooth: a triangle and a sawtooth
+	const bool shark = o.shape == Shape::SHARK;
+	const float tri = shark ? gain * kSharkTri : gain, jump = shark ? 2.f * gain * kSharkSaw : 0.f, h = jump + tri * kTriJump;
+	if (shark) {
+		saw(gain * kSharkSaw);
+	}
+	const float bend = tri * kTriResetSlope * o.dt * (1.f / 6.f);
+	fm1::Edges::each(p0, inc, invInc, n, [&](int32_t i, float a) {
+		const float b = 1.f - a;
+		e.step(i, a, jump, h);
+		e.corner(i, bend * a * a * a, bend * b * b * b);
+	});
+	if (o.corner) {
+		const float turn = tri * kTriCornerSlope * o.dt * (1.f / 6.f);
+		fm1::Edges::each(p0 - kCornerPhase, inc, invInc, n, [&](int32_t i, float a) {
+			const float b = 1.f - a;
+			e.corner(i, turn * a * a * a, turn * b * b * b);
+		});
+	}
+	uint32_t phase = p0;
+	if (any) {
+		for (int32_t i = 0; i < n; i++) {
+			phase += inc;
+			const float* const ab = kTriLines.ab[phase >> 25];
+			out[i] += (ab[0] + ab[1] * static_cast<float>(static_cast<int32_t>(phase >> 1))) * tri;
+		}
+	}
+	else {
+		for (int32_t i = 0; i < n; i++) {
+			phase += inc;
+			const float* const ab = kTriLines.ab[phase >> 25];
+			out[i] = (ab[0] + ab[1] * static_cast<float>(static_cast<int32_t>(phase >> 1))) * tri;
+		}
+		any = true;
+	}
+	return true;
+}
+
 /// Scratch for one render: oscillator 3's samples, the noise the modulation reads, the modulated increments
 constexpr int32_t kChunk = 64;
 struct Scratch {
@@ -583,6 +577,45 @@ void trigger(Voice& v, float slop, uint32_t seed) {
 
 namespace {
 
+/// The noise into out (overwriting), its level times scale: kKind 0 white in its band, 1 pink in its (red for the
+/// modulation), 2 white, with pink for the modulation
+template <int kKind>
+void noise(Voice& v, float* out, int32_t n, Scratch& sc, float dg, float scale) {
+	constexpr float lpA = kKind == 1 ? kPinkLp : kWhiteLp, hpA = kKind == 1 ? kPinkHp : kWhiteHp;
+	uint32_t seed = v.seed;
+	float pk0 = v.pink[0], pk1 = v.pink[1], pk2 = v.pink[2], red = v.red, band = v.band, bandHp = v.bandHp;
+	float g = v.noiseGain * (scale * hpA);
+	dg *= scale * hpA;
+	for (int32_t i = 0; i < n; i++) {
+		seed ^= seed << 13;
+		seed ^= seed >> 17;
+		seed ^= seed << 5;
+		const float w = static_cast<float>(static_cast<int32_t>(seed)) * (kWhiteScale / 2147483648.f);
+		float src = w;
+		if constexpr (kKind != 0) {
+			pk0 = kPinkPoles[0] * pk0 + w * kPinkGains[0];
+			pk1 = kPinkPoles[1] * pk1 + w * kPinkGains[1];
+			pk2 = kPinkPoles[2] * pk2 + w * kPinkGains[2];
+			const float pink = 0.25f * (pk0 + pk1 + pk2 + w * 0.1848f);
+			red = kRed[0] * red + kRed[1] * pink;
+			sc.modNoise[i] = kKind == 1 ? red : pink;
+			if constexpr (kKind == 1) {
+				src = pink;
+			}
+		}
+		band += (src - band) * lpA;
+		const float d = band - bandHp;
+		bandHp += (1.f - hpA) * d;
+		g += dg;
+		out[i] = g * d;
+	}
+	v.seed = seed;
+	v.pink = {pk0, pk1, pk2};
+	v.red = red;
+	v.band = band;
+	v.bandHp = bandHp;
+}
+
 void renderChunk(Voice& v, const Settings& s, const OscRun& o1, const OscRun& o2, const OscRun& o3, float* out,
                  int32_t n, float* fm, Scratch& sc, const float (&target)[4], const float (&step)[4]) {
 	const float mix = clamp01(s.modMix);
@@ -591,46 +624,48 @@ void renderChunk(Voice& v, const Settings& s, const OscRun& o1, const OscRun& o2
 	const bool noiseHeard = above0(target[3]) || above0(v.noiseGain);
 	const bool modNoise = modulating && above0(mix);
 	const bool run3 = above0(target[2]) || above0(v.gain[2]) || modulating || fmOn;
-	std::fill_n(out, n, 0.f);
+	constexpr float kTake = 2.f * kCouplingG, kOut = 1.f - kCouplingG;
+	const bool hear1 = above0(target[0]) || above0(v.gain[0]);
+	const bool hear2 = above0(target[1]) || above0(v.gain[1]);
+	const auto still = [](float x) { return (std::bit_cast<uint32_t>(x) << 1) == 0; };
+	if (!modulating && !fmOn && !(s.sync && hear2) && still(step[0]) && still(step[1]) && still(step[2])
+	    && o1.inc < (1u << 29) && o2.inc < (1u << 29) && o3.inc < (1u << 29)) {
+		fm1::Edges e;
+		e.clear(n);
+		bool any = false;
+		if (noiseHeard) {
+			s.pink ? noise<1>(v, out, n, sc, step[3], kOut) : noise<0>(v, out, n, sc, step[3], kOut);
+			any = true;
+		}
+		const OscRun* const o[3] = {&o1, &o2, &o3};
+		const bool hear[3] = {hear1, hear2, run3};
+		for (int32_t k = 0; k < 3; k++) {
+			if (hear[k]) {
+				straight(e, *o[k], v.osc[k].phase, v.gain[k] * kOut, out, n, any);
+			}
+			else if (k < 2) { // (3 stops when it isn't heard)
+				v.osc[k].phase += k == 0 ? o1.inc * static_cast<uint32_t>(n) : 0u;
+			}
+		}
+		v.osc3 = run3 ? naive(o3, v.osc[2].phase) : 0.f;
+		v.noiseGain += step[3] * n;
+		float hp = v.hp * kOut;
+		any ? e.run<true>(out, n, hp, kTake) : e.run<false>(out, n, hp, kTake);
+		v.hp = hp * (1.f / kOut);
+		return;
+	}
+	// The noise, and what the modulation takes of it: pink (white selected) or red (pink)
+	if (noiseHeard || modNoise) {
+		s.pink ? noise<1>(v, out, n, sc, step[3], 1.f)
+		: modNoise ? noise<2>(v, out, n, sc, step[3], 1.f) : noise<0>(v, out, n, sc, step[3], 1.f);
+	}
+	else {
+		std::fill_n(out, n, 0.f);
+	}
 
 	// Oscillator 3 first: heard, and the modulation's source
 	if (run3) {
 		oscPass(o3, v.osc[2].phase, v.gain[2], step[2], nullptr, out, sc.osc3.data(), n);
-	}
-
-	// The noise: white in its band, or pink in its; the modulation takes pink (white selected) or red (pink)
-	if (noiseHeard || modNoise) {
-		uint32_t seed = v.seed;
-		float pk0 = v.pink[0], pk1 = v.pink[1], pk2 = v.pink[2], red = v.red, band = v.band, bandHp = v.bandHp;
-		float g = v.noiseGain;
-		const float dg = step[3];
-		const bool pinkPath = s.pink || modNoise;
-		for (int32_t i = 0; i < n; i++) {
-			const float w = uniform(seed) * kWhiteScale;
-			float src = w;
-			if (pinkPath) {
-				pk0 = kPinkPoles[0] * pk0 + w * kPinkGains[0];
-				pk1 = kPinkPoles[1] * pk1 + w * kPinkGains[1];
-				pk2 = kPinkPoles[2] * pk2 + w * kPinkGains[2];
-				const float pink = 0.25f * (pk0 + pk1 + pk2 + w * 0.1848f);
-				red = kRed[0] * red + kRed[1] * pink;
-				sc.modNoise[i] = s.pink ? red : pink;
-				if (s.pink) {
-					src = pink;
-				}
-			}
-			const float lpA = s.pink ? kPinkLp : kWhiteLp;
-			const float hpA = s.pink ? kPinkHp : kWhiteHp;
-			band += (src - band) * lpA;
-			bandHp = hpA * bandHp + (1.f - hpA) * band;
-			g += dg;
-			out[i] += g * (band - bandHp);
-		}
-		v.seed = seed;
-		v.pink = {pk0, pk1, pk2};
-		v.red = red;
-		v.band = band;
-		v.bandHp = bandHp;
 	}
 
 	// The modulation, from oscillator 3's sample before each one (its swing to -1..1) and the noise, through the
@@ -667,8 +702,6 @@ void renderChunk(Voice& v, const Settings& s, const OscRun& o1, const OscRun& o2
 	v.osc3 = run3 ? sc.osc3[n - 1] : 0.f;
 
 	// Oscillators 1 and 2
-	const bool hear1 = above0(target[0]) || above0(v.gain[0]);
-	const bool hear2 = above0(target[1]) || above0(v.gain[1]);
 	const uint32_t phase1 = v.osc[0].phase;
 	if (hear1) {
 		oscPass(o1, v.osc[0].phase, v.gain[0], step[0], incs1, out, nullptr, n);
@@ -695,25 +728,11 @@ void renderChunk(Voice& v, const Settings& s, const OscRun& o1, const OscRun& o2
 	// The coupling: the waveforms' droop. The TPT one pole (lp = hp + g(x - hp), hp moving on by twice that) folded
 	// so only one multiply-add waits on the last sample. Four at a time, the four states first: the A9's in-order
 	// FPU then waits on the state's chain alone, not on the outputs between its links
-	constexpr float kKeep = 1.f - 2.f * kCouplingG, kTake = 2.f * kCouplingG, kOut = 1.f - kCouplingG;
 	float hp = v.hp;
-	int32_t i = 0;
-	for (; i + 4 <= n; i += 4) {
-		const float x0 = out[i], x1 = out[i + 1], x2 = out[i + 2], x3 = out[i + 3];
-		const float h1 = hp * kKeep + kTake * x0;
-		const float h2 = h1 * kKeep + kTake * x1;
-		const float h3 = h2 * kKeep + kTake * x2;
-		const float h4 = h3 * kKeep + kTake * x3;
-		out[i] = (x0 - hp) * kOut;
-		out[i + 1] = (x1 - h1) * kOut;
-		out[i + 2] = (x2 - h2) * kOut;
-		out[i + 3] = (x3 - h3) * kOut;
-		hp = h4;
-	}
-	for (; i < n; i++) {
-		const float x = out[i];
-		out[i] = (x - hp) * kOut;
-		hp = hp * kKeep + kTake * x;
+	for (int32_t i = 0; i < n; i++) {
+		const float y = out[i] - hp;
+		hp += kTake * y;
+		out[i] = y * kOut;
 	}
 	v.hp = hp;
 }

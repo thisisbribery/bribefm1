@@ -13,6 +13,7 @@
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
 #include "dsp/drum_synth/bruno106.h"
+#include "filters_into.h"
 #define private public
 #include "dsp/drum_synth/drum_synth.h"
 #undef private
@@ -1437,12 +1438,16 @@ void throughFilters(Voice& v, int slot, int32_t* x, int32_t n, bool wide) {
 		oscOut[i] = (float)x[i];
 }
 /// BRIBERSAW: osc 1's saws, and osc 2's if it's one too, then the filters, as engineBlock()
-bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const int32_t (&steps)[2], int32_t n, bool wide) {
+bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const int32_t (&steps)[2], int32_t n, bool wide, int& through) {
 	LAP_START;
 	float *const l = chunk, *const r = scratch;
-	for (int32_t i = 0; i < n; i++)
-		l[i] = r[i] = 0.f;
 	bool any = false;
+	const bool still = !steps[0] && !steps[1]; // (nearly always: then both oscillators are one running sum)
+	static fm1::SawSums sums;
+	sums.clear(wide, n);
+	if (!still)
+		for (int32_t i = 0; i < n; i++)
+			l[i] = r[i] = 0.f;
 	for (int k = 0; k < 2 && P.sawOsc[k].density; k++) {
 		if (value[OSC_A_VOLUME + k] == kMin)
 			continue;
@@ -1466,27 +1471,38 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 				panTo(P.unisonPan[u], gl, gr);
 				s.left = (float)gl * (1.f / 1073741824.f), s.right = (float)gr * (1.f / 1073741824.f);
 			}
-			o.saws().osc[k].render(l, wide ? r : nullptr, n, s, from[k], steps[k]);
+			if (still)
+				o.saws().osc[k].add(sums, n, s, (float)from[k] * 0.5f);
+			else
+				o.saws().osc[k].render(l, wide ? r : nullptr, n, s, from[k], steps[k]);
 		}
 	}
 	LAP(2);
 	if (!any)
 		return false;
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	if (sawsLean() && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
-	    && (!fs.HPFOn || bribe_filter::leanHpfFits(fs))) {
-		if (fs.HPFOn) {
-			bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].l, l, n);
-			if (wide)
-				bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].r, r, n);
+	const bool lean = sawsLean() && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
+	                  && (!fs.HPFOn || bribe_filter::leanHpfFits(fs));
+	if (still) {
+		for (int c = 0; c < 1 + wide; c++) {
+			const auto& sum = sums.side[c];
+			float* const x = c ? r : l;
+			if (lean && fs.HPFOn)
+				bribe_filter::sumHpf(fs.hpfilter.ladder, c ? filters[slot].r : filters[slot].l, sum.at, sum.slope, sum.d + 1, x, n);
+			else {
+				float at = sum.at;
+				for (int32_t i = 0; i < n; i++)
+					at += sum.slope, at += sum.d[i + 1], x[i] = at;
+			}
 		}
-		if (wide) {
-			bribe_filter::leanLadder<2>(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
-			bribe_filter::leanLadder<2>(fs, filters[slot].r, r, oscOut + 1, n, 1.f, 0.f);
-		}
-		else
-			bribe_filter::leanLadder(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
 	}
+	else if (lean && fs.HPFOn) {
+		bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].l, l, n);
+		if (wide)
+			bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].r, r, n);
+	}
+	if (lean) // (renderVoice() has the ladder and the voice's level still to do)
+		through = 7;
 	else {
 		int32_t* const x = synthBuffer;
 		for (int32_t i = 0; i < n; i++) {
@@ -1509,8 +1525,9 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 	if constexpr (!kTribe) {
 		const deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
 		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
-		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
-			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2 : 0;
+		if (!wide && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
+			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2
+			        : bribe_filter::broogFits(fs) ? 5 : bribe_filter::sh101Fits(fs) ? 6 : 0;
 	}
 	else {
 		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
@@ -1542,8 +1559,8 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 			e.trigger(patch);
 		}
 		e.setPolyModEnvelope(v.source[ENV_0 + 1]);
-		any = true;
 		if (wide) {
+			any = true;
 			int32_t l, r;
 			panTo(P.unisonPan[u], l, r);
 			for (int32_t i = 0; i < n; i++)
@@ -1555,12 +1572,17 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 			}
 		}
 		else {
+			const bool more = !kTribe && whole && any; // (unison's others, added up as they come)
+			any = true;
 			if (whole)
-				eng_raw = chunk;
+				eng_raw = more ? scratch : chunk;
 #ifdef TRIBE_PROF
 			const uint32_t engAt = bribe_ticks();
 #endif
 			e.render(patch, controls, x, n, inc, v.oscLevel, oscStep);
+			if (more)
+				for (int32_t i = 0; i < n; i++)
+					chunk[i] += scratch[i];
 #ifdef TRIBE_PROF
 			{ // by engine, wrapped: 0 to 2 the LXR's, 5 on (Cycles) 5, 6, 7, 0, ...
 				const uint32_t k = patch.bytes()[dsynth::Patch::ENGINE] & 7u;
@@ -1596,7 +1618,8 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 			tribe_prof_block[0] += bribe_ticks() - wholeAt, tribe_prof_block[1] += (uint32_t)n;
 #endif
 		if constexpr (!kTribe)
-			dsynth::broog::filterFm.numSamples = 0;
+			if (whole != 5) // (broogInto() takes it)
+				dsynth::broog::filterFm.numSamples = 0;
 		return true;
 	}
 #ifdef TRIBE_PROF
@@ -1819,7 +1842,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 			tail = sink && !wide && !stereo ? sink : nullptr;
 		if constexpr (!kTribe) {
 			if (P.saws) {
-				first = !sawBlock(v, slot, pitch, {v.oscLevel, v.oscLevel2}, {oscStep, (oscLevel2 - v.oscLevel2) / n}, n, wide);
+				first = !sawBlock(v, slot, pitch, {v.oscLevel, v.oscLevel2}, {oscStep, (oscLevel2 - v.oscLevel2) / n}, n, wide, through);
 				v.oscLevel2 = oscLevel2;
 			}
 			else
@@ -1953,9 +1976,35 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		if constexpr (!kTribe) {
 			if (through == 2) {
 				auto& brophet = filters[slot].fs().lpfilter.brophet;
-				pan ? brophet.template into<3>(chunk, n, in, inStep, amp, ampStep, gl, gr, outL, outR)
-				: stereo ? brophet.template into<2>(chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outR)
-				         : brophet.template into<1>(chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+				stereo ? brophet.template into<3>(chunk, n, in, inStep, amp, ampStep, pan ? gl : 1.f, pan ? gr : 1.f, outL, outR)
+				       : brophet.template into<1>(chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+			}
+			if (through == 5) {
+				auto& f = filters[slot].fs().lpfilter.broog;
+				stereo ? bribe_filter::broogInto<3>(f, chunk, n, in, inStep, amp, ampStep, pan ? gl : 1.f, pan ? gr : 1.f, outL, outR)
+				    : bribe_filter::broogInto<1>(f, chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+			}
+			if (through == 6) {
+				auto& f = filters[slot].fs().lpfilter.bruno106;
+				stereo ? bribe_filter::sh101Into<3>(f, chunk, n, in, inStep, amp, ampStep, pan ? gl : 1.f, pan ? gr : 1.f, outL, outR)
+				    : bribe_filter::sh101Into<1>(f, chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+			}
+			if (through == 7) { // BRIBERSAW's: chunk, and scratch the other side
+				auto& fs = filters[slot].fs();
+				const float ll = pan ? gl : 1.f, rr = pan ? gr : 1.f;
+				if (wide || !stereo) {
+					bribe_filter::ladderInto(fs, filters[slot].l, chunk, n, amp * ll, ampStep * ll, outL);
+					if (wide)
+						bribe_filter::ladderInto(fs, filters[slot].r, scratch, n, amp * rr, ampStep * rr, outR);
+				}
+				else {
+					bribe_filter::leanLadder(fs, filters[slot].l, chunk, chunk, n, 1.f, 0.f);
+					for (int32_t i = 0; i < n; i++) {
+						amp += ampStep;
+						const float y = chunk[i] * amp;
+						outL[i] += (int32_t)(y * ll), outR[i] += (int32_t)(y * rr);
+					}
+				}
 			}
 			if (through == 3) {
 				float lv = in, a = amp;
