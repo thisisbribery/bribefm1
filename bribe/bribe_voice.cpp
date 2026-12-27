@@ -30,11 +30,13 @@ extern "C" void* memset(void*, int, __SIZE_TYPE__);
 
 #ifdef BRIBE_FM1
 #define BIG __attribute__((section(".pool"))) /* zeroed at boot, as .bss */
+#define RARE __attribute__((noinline, section(".rare_text.bribe"))) /* runs from the flash: the RAM for code is full */
 #define LOW __attribute__((section(".pool.low"))) /* the same, at the bottom of the RAM (app_bribe.ld) */
 #if BRIBE_NANLOG
 extern "C" { uint32_t bribe_nan[28]; }
 #endif
 #else
+#define RARE
 #define BIG
 #define LOW
 #endif
@@ -64,11 +66,14 @@ uint32_t tribe_prof[8][2], tribe_prof_block[2], tribe_prof_sound[2], tribe_prof_
 namespace {
 
 constexpr int32_t kMin = -2147483647 - 1, kMax = 2147483647;
-constexpr int kSlots = 10;      ///< Voices, the ones fading out counted
-constexpr int kPlaying = 8;     ///< Voices before the oldest makes way
-constexpr int kOscsMost = 28;   ///< Oscillators a track may have: one per voice, or per unison part
-constexpr int kPolys = 3;       ///< Tracks of eight voices. They share their oscillators, as each needs them: a voice and a unison part take one
-constexpr int kOscs = 2 * kOscsMost; ///< (the Deluge gives us no more than fit: share_link.cpp there)
+constexpr int kPolys = 3;       ///< Polyphonic tracks. They share the voices and oscillators, as each needs them (feed())
+constexpr int kSlots = 30;      ///< The voices they share, the ones fading out counted
+constexpr int kStartSlots = 10; ///< What a track has to begin with
+constexpr int kPlaying = 8;     ///< asDeluge: voices before the oldest makes way
+constexpr int kOpenFrom = 6;    ///< A sound's Max Voices from here up (the presets' 6 and 8) is no limit here: the load is. Below, it's somebody's choice
+constexpr int kOscs = 56;       ///< One per voice, or per unison part (the Deluge gives us no more than fit: share_link.cpp there)
+constexpr int kUnison = 8;
+constexpr uint8_t kStarved = 5;
 constexpr int kBlock = 64;      ///< Frames a voice renders at a time
 constexpr int kCables = 32;
 
@@ -557,7 +562,7 @@ struct TrackWork {
 /// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
 template <bool kTribe> struct Snd;
 using Bruno = Snd<false>;
-void oscsFor(Bruno& track, int unison);
+void slotsFor(Bruno& track, int unison);
 template <bool kTribe> struct Snd : Pick<kTribe, RowWork, TrackWork>::type {
 	using Work = typename Pick<kTribe, RowWork, TrackWork>::type;
 	using Work::oscOut, Work::chunk, Work::dryOut, Work::scratch, Work::blockIn;
@@ -586,22 +591,39 @@ template <bool kTribe> struct Snd : Pick<kTribe, RowWork, TrackWork>::type {
 	typename Pick<kTribe, Voice[1], Voice*>::type voices;
 	typename Pick<kTribe, OscT[1], OscT*>::type oscs;
 	typename Pick<kTribe, Filters[1], Filters*>::type filters;
-	int slotsHere, oscsHere; ///< A track's: how many it has of them
-	typename Pick<kTribe, uint8_t[1], uint8_t[kOscsMost]>::type oscAt; ///< And which oscillators, a voice's together
+	int slotsHere;           ///< A track's: how many voices are its own,
+	typename Pick<kTribe, uint8_t[1], uint8_t[kSlots]>::type slotAt; ///< and which: the numbers voices and filters have
+	uint8_t (*oscAt)[kUnison]; ///< Each voice's oscillators
 	INLINE OscT& osc(int slot, int u) {
 		if constexpr (kTribe)
 			return oscs[slot];
 		else
-			return oscs[oscAt[slot * P.unison + u]];
+			return oscs[oscAt[slot][u]];
 	}
 	uint8_t oscEach;          ///< And how many a voice
+	uint8_t hungry;           ///< A note's waiting for a voice from the other tracks: for how many halves. kStarved: there's none, its own oldest goes
 	uint8_t place, placeNext; ///< A track's first channel of the stream (bribe.h). It moves between halves
 	INLINE int slots() const { return kTribe ? 1 : slotsHere; }
-	std::span<Voice> all() { return {&voices[0], (size_t)slots()}; }
-	std::span<const Voice> all() const { return {&voices[0], (size_t)slots()}; }
-	int most;     ///< Voices before the oldest makes way
+	INLINE int slot(int k) const {
+		if constexpr (kTribe)
+			return 0;
+		else
+			return slotAt[k];
+	}
+	template <class S, class V> struct All { ///< Its voices, for a for
+		S* of;
+		int k;
+		INLINE V& operator*() const { return of->voices[of->slot(k)]; }
+		INLINE void operator++() { k++; }
+		INLINE bool operator!=(const All& o) const { return k != o.k; }
+		INLINE All begin() const { return *this; }
+		INLINE All end() const { return {of, of->slots()}; }
+	};
+	INLINE All<Snd, Voice> all() { return {this, 0}; }
+	INLINE All<const Snd, const Voice> all() const { return {this, 0}; }
 	uint32_t struck; ///< A kit row's: when its last hit came, in hits of the kit
 	bool monoOut; ///< The stream has one channel for it: the Deluge does its pan
+	uint32_t unheard;    ///< What the notes begun inside the last half didn't cost it yet, about (ticks)
 	uint32_t voiceTicks; ///< What one of its voices takes a half, about (ticks). 0 not known yet
 	// Only for the block being made: the tracks have the same ones, and so do the rows (a core each)
 	alignas(8) uint8_t drumPatch[sizeof(dsynth::Patch)]; ///< P.drumBytes as the engines take them
@@ -1197,7 +1219,21 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 }
 static bool fading(const Voice& v) { return v.env[0].state >= FAST_RELEASE && v.env[0].fastRate >= kSoftCull; }
 static uint32_t rating(const Voice& v) { return ((uint32_t)v.env[0].state << 24) + ((0u - v.env[0].entered) & 0xFFFFFFu); }
-int slotCount() { return kTribe ? 1 : std::min<int>(slotsHere, oscsHere / P.unison); }
+/// The voices it may have at once, one fading out besides
+int limitOf(int slots) const { return std::max(1, std::min(mostVoicesOf(), slots - 1)); }
+int mostVoicesOf() const { return asDeluge ? std::min<int>(P.maxVoices, kPlaying) : P.maxVoices >= kOpenFrom ? kSlots : P.maxVoices; }
+int playingNow() const {
+	int n = 0;
+	for (const Voice& v : all())
+		n += v.used && !fading(v);
+	return n;
+}
+/// Whether its next note needs a voice it hasn't got, and may get
+bool wantsSlot() const {
+	if (self == 1 || hungry >= kStarved)
+		return false;
+	return slotsHere < 2 || (P.polyphony != MONO && P.polyphony != LEGATO && slotsHere < std::min(mostVoicesOf() + 1, kSlots) && playingNow() >= slotsHere - 1);
+}
 
 int32_t placeInStereo(int note) { // nextVoiceSpreadPan()
 	constexpr int32_t kFull = 1073741824;
@@ -1219,25 +1255,27 @@ int32_t placeInStereo(int note) { // nextVoiceSpreadPan()
 }
 /// A chord on a core that's nearly full: the notes furthest gone go within a block, as many as are coming, so that the old
 /// chord and the new one don't both have to fit in this half. Returns how many went
-int makeWay(int coming) {
-	const int slots = slotCount(), limit = std::max(1, std::min<int>(std::min<int>(P.maxVoices, most), slots - 1));
-	int playing = 0, gone = 0;
-	for (int s = 0; s < slots; s++)
-		playing += voices[s].used && !fading(voices[s]);
+RARE int makeWay(int coming) {
+	const int playing = playingNow(), limit = limitOf(slots());
+	int gone = 0;
 	for (int go = std::min(playing + coming - std::min(limit, playing), playing); go > 0; go--) {
 		Voice* worst = nullptr;
-		for (int s = 0; s < slots; s++)
-			if (voices[s].used && !fading(voices[s]) && voices[s].env[0].state >= RELEASE && (!worst || rating(*worst) < rating(voices[s])))
-				worst = &voices[s];
+		for (Voice& v : all())
+			if (v.used && !fading(v) && v.env[0].state >= RELEASE && (!worst || rating(*worst) < rating(v)))
+				worst = &v;
 		if (!worst)
 			break; // (held notes: acquire()'s to choose)
 		worst->env[0].release(FAST_RELEASE);
 		gone++;
 	}
-	for (int s = 0; s < slots; s++)
-		if (voices[s].used && fading(voices[s]))
-			voices[s].env[0].fastRate = 2 * kSoftCull;
+	hurry();
 	return gone;
+}
+/// The ones fading out: one block, 1.5 ms, a ramp to nothing
+RARE void hurry() {
+	for (Voice& v : all())
+		if (v.used && fading(v))
+			v.env[0].fastRate = 2 * kSoftCull;
 }
 bool roomHere(uint32_t ticks) {
 	if constexpr (kTribe)
@@ -1245,6 +1283,7 @@ bool roomHere(uint32_t ticks) {
 	else
 		return roomFor(this->core, ticks);
 }
+void leavingHere();
 bool crowdedHere() {
 	if constexpr (kTribe)
 		return false;
@@ -1252,29 +1291,26 @@ bool crowdedHere() {
 		return crowded(this->core);
 }
 int acquire() {
-	const int slots = slotCount();
-	const int limit = std::max(1, std::min<int>(std::min<int>(P.maxVoices, most), slots - 1));
-	int playing = 0;
-	for (int s = 0; s < slots; s++)
-		playing += voices[s].used && !fading(voices[s]);
+	const int limit = limitOf(slots()), playing = playingNow();
 	if (playing >= limit || (playing && !kTribe && !roomHere(voiceTicks))) {
 		Voice* worst = nullptr;
-		for (int s = 0; s < slots; s++)
-			if (voices[s].used && !fading(voices[s]) && (!worst || rating(*worst) < rating(voices[s])))
-				worst = &voices[s];
+		for (Voice& v : all())
+			if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
+				worst = &v;
 		if (playing < limit && worst->env[0].state < RELEASE)
 			cutSynth = cutSynth + 1;
 		if (worst->started)
 			fade(*worst);
 		else
 			worst->used = false;
+		if constexpr (!kTribe)
+			leavingHere();
 		if (!kTribe && crowdedHere()) // a new chord on a dear sound: the old one's voices and the new one's don't fit in a half
-			for (int s = 0; s < slots; s++)
-				if (voices[s].used && fading(voices[s]))
-					voices[s].env[0].fastRate = 2 * kSoftCull; // (one block, 1.5 ms: a ramp to nothing)
+			hurry();
 	}
 	int best = -1;
-	for (int s = 0; s < slots; s++) {
+	for (int k = 0; k < slots(); k++) {
+		const int s = slot(k);
 		if (!voices[s].used)
 			return s;
 		if (best < 0 || rating(voices[best]) < rating(voices[s]))
@@ -1287,12 +1323,12 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 	onFrom = bribe_ticks();
 #endif
-	const int slots = slotCount();
-	if (!kTribe && slots < 2)
-		return; // (no oscillators yet: another track's giving up its own)
+	if (!kTribe && !slots())
+		return; // (no voices to be had)
 	int reuse = -1, legato = -1;
 	if (P.polyphony != POLY || kTribe) // (a kit row on a drum engine: one voice, struck again)
-		for (int s = 0; s < slots; s++) {
+		for (int k = 0; k < slots(); k++) {
+			const int s = slot(k);
 			Voice& v = voices[s];
 			if (!v.used)
 				continue;
@@ -1369,7 +1405,8 @@ void letGo(Voice& v) { // Voice::noteOff()
 	}
 }
 void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
-	for (int s = 0; s < slotCount(); s++) {
+	for (int k = 0; k < slots(); k++) {
+		const int s = slot(k);
 		Voice& v = voices[s];
 		if (!v.used || v.note != note || v.env[0].state >= RELEASE)
 			continue;
@@ -1397,7 +1434,7 @@ void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
 	}
 }
 /// Every note let go, as their note offs would (a kit row going back to the Deluge: its tails stay ours)
-void letRing() {
+RARE void letRing() {
 	for (Voice& v : all())
 		if (v.used && v.started)
 			letGo(v);
@@ -2218,9 +2255,11 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 	uint32_t after = 0; // (in the order they were played, as the Deluge has them)
 	for (;;) {
 		int next = -1;
-		for (int s = 0; s < slots(); s++)
+		for (int k = 0; k < slots(); k++) {
+			const int s = slot(k);
 			if (voices[s].used && voices[s].order >= after && (next < 0 || voices[s].order < voices[next].order))
 				next = s;
+		}
 		if (next < 0)
 			break;
 		after = voices[next].order + 1;
@@ -2289,7 +2328,7 @@ bool setup(const uint8_t* b, int32_t length) {
 		silence();
 		loaded = false;
 		if constexpr (!kTribe)
-			oscsFor(*this, 0);
+			slotsFor(*this, 0);
 		return true;
 	}
 	const int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
@@ -2382,20 +2421,24 @@ bool setup(const uint8_t* b, int32_t length) {
 			if (cable[old].to == in[c].to && cable[old].from == in[c].from)
 				in[c].amount = cable[old].amount;
 	}
-	if (q.unison != P.unison || another) { // each slot's oscillators move
+	if (q.unison != P.unison || another) // each slot's oscillators move
 		silence();
-		voiceTicks = 0;
-	}
+#ifdef BRIBE_FM1
+	if (q.unison != P.unison || another || !loaded) // (a guess, until it has played: a big chord may be the first thing)
+		voiceTicks = q.saws ? 2000 : 1000 * q.unison;
+#endif
 	if constexpr (!kTribe)
 		if (carry)
-			for (int k = 0; k < slotCount() * q.unison; k++) {
-				Osc& o = oscs[oscAt[k]];
-				dsynth::Voice* const e = new (o.engine, 0) dsynth::Voice{};
-				e->xia_.bruno106 = o.v;
-				e->bruno106Ready_ = true;
-				o.made = 0;
-				if (k < slotCount())
-					memset(&filters[k], 0, sizeof filters[k]), filters[k].takeOver = voices[k].used && voices[k].filter.primed;
+			for (int k = 0; k < slots(); k++) {
+				const int s = slot(k);
+				for (int u = 0; u < q.unison; u++) {
+					Osc& o = oscs[oscAt[s][u]];
+					dsynth::Voice* const e = new (o.engine, 0) dsynth::Voice{};
+					e->xia_.bruno106 = o.v;
+					e->bruno106Ready_ = true;
+					o.made = 0;
+				}
+				memset(&filters[s], 0, sizeof filters[s]), filters[s].takeOver = voices[s].used && voices[s].filter.primed;
 			}
 	uint32_t done = 0;
 	int at = 0;
@@ -2441,7 +2484,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	}
 	P = q;
 	if constexpr (!kTribe) {
-		oscsFor(*this, q.unison);
+		slotsFor(*this, q.unison);
 		if (placed)
 			placeNext = b[length];
 	}
@@ -2456,7 +2499,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	for (Voice& v : all()) {
 		if (v.used) {
 			patchAll(v);
-			setPitch(v, (int)(&v - voices));
+			setPitch(v, (int)(&v - &voices[0]));
 		}
 	}
 	globalChanged = 0xFFFFFFFFu;
@@ -2558,7 +2601,7 @@ void glide(uint32_t n) {
 	glideOn(glides, n, [this](int k) { return value[k]; }, [this](int k, int32_t v) { knobTo(k, v); });
 }
 
-void reset() {
+RARE void reset() {
 	silence();
 	loaded = false;
 	plainKnown = false;
@@ -2578,7 +2621,7 @@ void reset() {
 	commonStale = true;
 }
 /// Fades the note that's furthest gone
-void shed() {
+RARE void shed() {
 	Voice* worst = nullptr;
 	for (Voice& v : all())
 		if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
@@ -2599,36 +2642,114 @@ int count() const {
 constexpr int kTracks = 1 + kPolys;
 enum { POLY_A, LEAD, POLY_B, POLY_C }; ///< Their events' slots, halved (bribe.h): the polys, and a mono or legato sound on one channel
 Bruno tracks[kTracks]; ///< (.bss: the pool is full)
-template <int kSlotsN, int kOscsN> struct Voices { Voice voices[kSlotsN]; Filters filters[kSlotsN]; Osc oscs[kOscsN]; };
-template <int kSlotsN> struct Voices<kSlotsN, 0> { Voice voices[kSlotsN]; Filters filters[kSlotsN]; };
-BIG Voices<kSlots, 0> polyVoices[kPolys];
+BIG Voice polyVoices[kSlots];
+BIG Filters polyFilters[kSlots];
 BIG Osc polyOscs[kOscs];
-BIG Voices<2, 8> leadVoices; ///< (its one note, struck again, and up to 4 oscillators in unison)
-uint8_t oscOf[kOscs];        ///< Whose each of polyOscs is: the track's number plus one, 0 nobody's
-template <int kSlotsN, int kOscsN> void give(Bruno& track, Voices<kSlotsN, kOscsN>& v, Osc* oscs) {
-	track.voices = v.voices, track.filters = v.filters, track.oscs = oscs;
-	track.slotsHere = kSlotsN, track.oscsHere = 0;
-}
-INLINE int oscsWanted(int unison) { return unison ? std::min(kSlots, kOscsMost / unison) * unison : 0; }
-/// The oscillators a track needs for these many a voice, or as many as nobody has (the rest once there are: shareOut()).
-/// Its own from before are only kept if it's as many a voice as it was. On the first core, or with both idle
-void oscsFor(Bruno& track, int unison) {
-	if (track.self == LEAD)
-		return;
-	const int want = oscsWanted(unison);
-	if (track.oscEach != unison) {
-		for (uint8_t& whose : oscOf)
-			whose = whose == track.self + 1 ? 0 : whose;
-		track.oscsHere = 0;
-		track.oscEach = (uint8_t)unison;
+BIG struct { Voice voices[2]; Filters filters[2]; Osc oscs[8]; } leadVoices; ///< (its one note, struck again, and up to 4 oscillators in unison)
+uint8_t slotOf[kSlots], oscOf[kOscs]; ///< Whose each is: the track's number plus one, 0 nobody's
+uint8_t polyOscAt[kSlots][kUnison], leadOscAt[2][kUnison];
+/// One of nobody's voices to a track, and its oscillators. As at boot: what they worked out was another sound's
+bool takeSlot(Bruno& track) {
+	int s = 0, o = 0, u = 0;
+	while (s < kSlots && slotOf[s])
+		s++;
+	if (s == kSlots || !track.oscEach)
+		return false;
+	uint8_t* const at = polyOscAt[s];
+	for (; o < kOscs && u < track.oscEach; o++)
+		if (!oscOf[o])
+			at[u++] = (uint8_t)o;
+	if (u < track.oscEach)
+		return false;
+	while (u--) {
+		oscOf[at[u]] = track.self + 1;
+		polyOscs[at[u]].made = 0;
+		polyOscs[at[u]].playing = false;
 	}
-	for (int o = 0; o < kOscs && track.oscsHere < want; o++)
-		if (!oscOf[o]) {
-			oscOf[o] = track.self + 1;
-			polyOscs[o].made = 0; // (what it worked out was another sound's)
-			polyOscs[o].playing = false;
-			track.oscAt[track.oscsHere++] = (uint8_t)o;
+	memset(&polyVoices[s], 0, sizeof polyVoices[s]);
+	memset(&polyFilters[s], 0, sizeof polyFilters[s]);
+	slotOf[s] = track.self + 1;
+	track.slotAt[track.slotsHere++] = (uint8_t)s;
+	return true;
+}
+void giveSlot(Bruno& track, int k) {
+	const int s = track.slotAt[k];
+	slotOf[s] = 0;
+	for (int u = 0; u < track.oscEach; u++)
+		oscOf[polyOscAt[s][u]] = 0;
+	track.slotAt[k] = track.slotAt[--track.slotsHere];
+}
+/// A track's voices for a sound of these many oscillators each: some of nobody's, the rest when it needs them (feed()).
+/// Its own from before are only kept if it's as many a voice as it was. On the first core, or with both idle
+void slotsFor(Bruno& track, int unison) {
+	if (track.self == LEAD) {
+		track.slotsHere = unison > 4 ? 1 : 2;
+		return;
+	}
+	if (track.oscEach != unison) {
+		while (track.slotsHere)
+			giveSlot(track, track.slotsHere - 1);
+		track.oscEach = (uint8_t)unison;
+		track.hungry = 0;
+	}
+	while (track.slotsHere < kStartSlots && takeSlot(track))
+		;
+}
+int idleIn(const Bruno& track) {
+	int n = 0;
+	for (int k = 0; k < track.slotsHere; k++)
+		n += !polyVoices[track.slotAt[k]].used;
+	return n;
+}
+/// One more voice for a track: nobody's, else off the track with the most to spare
+bool oneMore(Bruno& track) {
+	while (!takeSlot(track)) {
+		Bruno* from = nullptr;
+		int most = 2;
+		for (Bruno& other : tracks)
+			if (&other != &track && other.self != LEAD)
+				if (const int idle = idleIn(other); idle > most)
+					from = &other, most = idle;
+		if (!from)
+			return false;
+		int k = from->slotsHere - 1;
+		while (polyVoices[from->slotAt[k]].used)
+			k--;
+		giveSlot(*from, k);
+	}
+	return true;
+}
+/// The voices to the tracks that need them: before each half, both cores idle. A track that's nearly out gets some of
+/// nobody's, else of the track with the most to spare. With none to spare, one that has less than its share gets it from
+/// the track with the most, whose oldest note goes
+void feed() {
+	int polys = 0;
+	for (const Bruno& track : tracks)
+		polys += track.self != LEAD && track.loaded;
+	for (Bruno& track : tracks) {
+		if (track.self == LEAD || !track.loaded || !track.oscEach || track.slotsHere >= std::min(track.mostVoicesOf() + 2, kSlots))
+			continue;
+		if (!track.hungry && idleIn(track) >= 2)
+			continue;
+		bool got = false;
+		for (int more = 0; more < 8 && track.slotsHere < std::min(track.mostVoicesOf() + 2, kSlots) && oneMore(track); more++)
+			got = true;
+		if (!track.hungry)
+			continue;
+		if (got)
+			track.hungry = 0;
+		else if (track.slotsHere < std::min(kSlots, kOscs / track.oscEach) / polys && track.hungry < kStarved) {
+			Bruno* most = &track;
+			for (Bruno& other : tracks)
+				if (other.self != LEAD && other.slotsHere > most->slotsHere)
+					most = &other;
+			if (most != &track)
+				most->shed();
+			track.hungry++;
 		}
+		else
+			track.hungry = kStarved;
+	}
 }
 constexpr int kRows = 16;
 using Row = Snd<true>;
@@ -3025,22 +3146,26 @@ extern "C" int32_t bribe_margin(void) { return clk.margin; }
 static const uint8_t kPlaces[kTracks] = {2, 0 | 8, 4, 6};
 extern "C" void bribe_reset(int likeDeluge) {
 	asDeluge = likeDeluge;
-	give(tracks[POLY_A], polyVoices[0], polyOscs);
-	give(tracks[POLY_B], polyVoices[1], polyOscs);
-	give(tracks[POLY_C], polyVoices[2], polyOscs);
-	give(tracks[LEAD], leadVoices, leadVoices.oscs);
 	std::fill(oscOf, oscOf + kOscs, 0);
+	std::fill(slotOf, slotOf + kSlots, 0);
 	for (Bruno& track : tracks) {
 		track.self = (uint8_t)(&track - tracks);
+		const bool lead = track.self == LEAD;
+		track.voices = lead ? leadVoices.voices : polyVoices;
+		track.filters = lead ? leadVoices.filters : polyFilters;
+		track.oscs = lead ? leadVoices.oscs : polyOscs;
+		track.oscAt = lead ? leadOscAt : polyOscAt;
+		track.slotsHere = lead ? 2 : 0;
+		track.slotAt[0] = 0, track.slotAt[1] = 1;
 		track.reset();
-		track.most = kPlaying;
-		track.oscEach = 0;
+		track.oscEach = track.hungry = 0;
+		track.unheard = 0;
 		track.placeNext = kPlaces[track.self];
 		toCore(track, 0);
 	}
-	for (uint8_t o = 0; o < 8; o++)
-		tracks[LEAD].oscAt[o] = o;
-	tracks[LEAD].oscsHere = 8;
+	for (int s = 0; s < 2; s++)
+		for (int u = 0; u < kUnison; u++)
+			leadOscAt[s][u] = (uint8_t)((s * 4 + u) & 7);
 	stateCount = 1;
 	slopSeed = 0x6A09E667u;
 	noiseState = 380116160u;
@@ -3083,6 +3208,7 @@ struct Core {
 	int32_t coming; ///< What the notes about to start will take: the last half may have been a quiet one
 	uint32_t events, starts, blocks;
 	bool playing;
+	int32_t leaving; ///< What the notes let go for new ones still take this half
 } cores[2];
 struct Cost {
 	uint32_t steady; ///< The last half's, less its notes' starts and knobs
@@ -3112,6 +3238,12 @@ bool crowded(int core) {
 	const Core& c = cores[core];
 	return c.base + c.begun + c.coming > c.room * 6 / 10;
 }
+template <> INLINE void Snd<false>::leavingHere() { cores[core].leaving += (int32_t)voiceTicks; }
+/// Whether another note still fits in this half, the ones it makes go still sounding
+INLINE bool timeFor(const Bruno& track) {
+	const Core& c = cores[track.core];
+	return c.base + c.begun + c.leaving + (int32_t)(c.events + track.voiceTicks) + kStartTicks <= c.room - (int32_t)(kSpare * 4 / 10);
+}
 } // namespace
 #ifdef BRIBE_FM1
 static uint32_t ticksNow() { return bribe_ticks(); }
@@ -3129,13 +3261,15 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 	auto& pass = passes[slot];
 	const uint8_t mine = (uint8_t)(slot << 5);
 	uint32_t done = 0;
+	int begun = 0;
 	int spare = 99; // notes that may start in this block
 	while (done < n) {
 		// Everything due in the next block: knobs at its start, a note at the 16 samples it's nearest (track.at)
 		uint32_t until = std::min<uint32_t>(n - done, kBlock);
 		spare = 99;
 		int coming = 0;
-		if (track.count() > 2) {
+		const bool had = track.count() > 2;
+		if (pass.from != to) {
 			uint32_t time = pass.eventTime;
 			for (uint32_t at = pass.from; at != to; at += eventLength(at)) {
 				const uint8_t type = ring[at & (kRing - 1)];
@@ -3147,6 +3281,8 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 					coming++;
 			}
 		}
+		if (!had && coming <= 8)
+			coming = 0; // (a chord out of silence, unless it's a big one)
 		core.coming = coming > 2 ? coming * ((int32_t)track.voiceTicks + kStartTicks) : 0;
 		track.blockL = outL + done, track.blockR = outR + done;
 		track.at = 0;
@@ -3199,7 +3335,11 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 				setupWaits[slot] = true;
 				break;
 			}
-			if ((type & 15) == BRIBE_NOTE_ON && spare-- <= 0)
+			if ((type & 15) == BRIBE_NOTE_ON && track.wantsSlot()) {
+				track.hungry = std::max<uint8_t>(track.hungry, 1);
+				break; // (the next half, with one of another track's voices)
+			}
+			if ((type & 15) == BRIBE_NOTE_ON && (spare-- <= 0 || (begun && !timeFor(track))))
 				break; // (the rest of the chord: the next block, 1.5 ms on, when the old one's gone)
 			if ((type & 15) == BRIBE_MARK) {
 				bribe_mark[kitBack] = done + (uint32_t)std::clamp<int32_t>(wait, 0, (int32_t)until - 1) + 1;
@@ -3207,7 +3347,10 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 				continue;
 			}
 			const uint32_t eventAt = ticksNow();
-			core.starts += (type & 15) == BRIBE_NOTE_ON;
+			if ((type & 15) == BRIBE_NOTE_ON) {
+				core.starts++, begun++;
+				track.unheard += track.voiceTicks * (uint32_t)track.at / kBlock;
+			}
 			if ((type & 15) == BRIBE_SETUP) {
 				copyOut(body, at + 3, length - 3);
 				track.setup(body, (int32_t)length - 3);
@@ -3412,12 +3555,11 @@ static void rowMix(int k, const int32_t* l, const int32_t* r, int32_t n, int32_t
 extern "C" { int bribe_share = -1; } ///< console share: -1 so; else a bit for each track that's the second's whatever (a test)
 static void shareOut() {
 	uint32_t load[2] = {0, kitCost.dear};
+	feed();
 	for (int c = 0; c < 2; c++)
-		cores[c] = Core{c ? (int32_t)kitCost.steady : 0, 0, (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare), 0, 0, 0, 0, false};
+		cores[c] = Core{c ? (int32_t)kitCost.steady : 0, 0, (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare), 0, 0, 0, 0, false, 0};
 	uint8_t used = 1 << 1; // (the 303's)
 	for (Bruno& track : tracks) {
-		if (track.self != LEAD && track.oscsHere < oscsWanted(track.oscEach))
-			oscsFor(track, track.oscEach);
 		track.place = track.placeNext;
 		track.monoOut = track.place & 8;
 		used |= (uint8_t)((track.monoOut ? 1 : 3) << (track.place & 7)) * track.loaded; // (else silence)
@@ -3441,7 +3583,8 @@ static void shareOut() {
 		if (tracks[next].core != core)
 			toCore(tracks[next], core);
 		load[core] += dear;
-		cores[core].base += (int32_t)trackCost[next].steady;
+		cores[core].base += (int32_t)(trackCost[next].steady + tracks[next].unheard);
+		tracks[next].unheard = 0;
 		cores[core].playing |= tracks[next].count() != 0;
 	}
 }
