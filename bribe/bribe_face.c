@@ -3,17 +3,17 @@
  * The link comes up: it fades in, grins, the brows come down, the charge shakes it. Then it holds, and charges again
  * every few seconds. Touch anything on the FM-1 and its own page is back; 3 s untouched and the face returns (no
  * intro). Drawn only when the picture changes (a held face costs nothing); the art is bribe_face.h
- * (bribe/face/gen_face.py). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
+ * (bribe/face/gen_face.py). Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
 #include "bribe_face.h"
 
 #define BF_IDLE_MS 3000u          /* untouched this long: the face */
 #define BF_CHARGE_EVERY 6000u
 #define BF_CHARGE_MS 600u
-#if BRIBE_ONLY
-#define BF_STRIP 30u              /* rows drawn at a time: the canvas's (gfx.c CV_MAX) */
-#else
-#define BF_STRIP 120u
-#endif
+#define BF_X 32u                  /* the art and its shadows: these columns and rows; black around them */
+#define BF_W 176u
+#define BF_Y 30u
+#define BF_STRIP 23u              /* rows drawn at a time (the canvas: gfx.c CV_MAX), */
+#define BF_STRIPS 8u              /* and how many: rows 30 to 213 */
 
 static uint8_t bf_on, bf_was_linked;
 static uint32_t bf_link_at, bf_key = 0xFFFFFFFFu;
@@ -55,20 +55,25 @@ static void bf_draw(uint32_t step, uint32_t charge, uint32_t level)
     static const int8_t SRC[3][2] = {{0, 0}, {3, -3}, {-2, 4}};   /* where the cyan / magenta shadows come from */
     uint16_t pal[BRIBE_FACE_NCOL], cyan = bf_rgb(21, 217, 190, level), mag = bf_rgb(230, 28, 193, level);
     bf_dec_t base = {BRIBE_FACE_DATA, 0, 0}, st = {BRIBE_FACE_DATA + BRIBE_FACE_AT[step], 0, 0};
-    uint32_t y0 = BRIBE_FACE_ROWS[step][0], y1 = y0 + BRIBE_FACE_ROWS[step][1], band, y, x, i;
+    uint32_t y0 = BRIBE_FACE_ROWS[step][0], y1 = y0 + BRIBE_FACE_ROWS[step][1], band, y = 0, x, i;
     for (i = 0; i < BRIBE_FACE_NCOL; i++)
         pal[i] = bf_rgb(BRIBE_FACE_RGB[i][0], BRIBE_FACE_RGB[i][1], BRIBE_FACE_RGB[i][2], level);
-    for (band = 0; band < 240u / BF_STRIP; band++) {
-        cv_begin(240, BF_STRIP, 0);
-        for (y = band * BF_STRIP; y < band * BF_STRIP + BF_STRIP; y++) {
+    for (; y < BF_Y; y++) {                        /* (nothing in these, but they come first in the art) */
+        bf_row(&base, bf_row_base);
+        if (step && y >= y0 && y < y1)
+            bf_row(&st, bf_row_step);
+    }
+    for (band = 0; band < BF_STRIPS; band++) {
+        cv_begin(BF_W, BF_STRIP, 0);
+        for (i = 0; i < BF_STRIP; i++, y++) {
             const uint8_t *row = bf_row_base;
-            uint16_t *o = cv_px + (y - band * BF_STRIP) * 240u;
+            uint16_t *o = cv_px + i * BF_W;
             bf_row(&base, bf_row_base);
             if (step && y >= y0 && y < y1) {
                 bf_row(&st, bf_row_step);
                 row = bf_row_step;
             }
-            for (x = 0; x < 240u; x++) {
+            for (x = BF_X; x < BF_X + BF_W; x++) {
                 uint8_t c = row[x];
                 uint16_t v = pal[c];
                 if (charge && !BRIBE_FACE_INK[c]) {
@@ -78,12 +83,96 @@ static void bf_draw(uint32_t step, uint32_t charge, uint32_t level)
                     else if (a >= 0 && a < 240 && BRIBE_FACE_INK[row[a]])
                         v = cyan;
                 }
-                o[x] = v;
+                o[x - BF_X] = v;
             }
         }
-        cv_blit(0, band * BF_STRIP);
+        cv_blit(BF_X, BF_Y + band * BF_STRIP);
     }
 }
+
+#if BRIBE_ONLY
+/* How full the FM-1 is: a bar either side of the face, both the same, and the figure under it. 100 is where notes begin to
+ * be let go (audio.c load_half), so what's dark is the room there is. The most of the last second, so it can be read. A
+ * note let go: FULL, all red, for two seconds. Only what changes is drawn */
+static uint32_t load_take(void)
+{
+    uint32_t f = irq_save(), m = load_most;
+    load_most = 0;
+    irq_restore(f);
+    return m / (LOAD_RUN * (HALF_FRAMES * 544u) / 1000u);
+}
+#define BM_SEGS 20u
+#define BM_W 24u
+#define BM_TOP 780u               /* thousandths of a core: FULL */
+#define BM_EVERY 100u             /* ms: a look */
+#define BM_LOOKS 10u              /* the most of so many */
+#define BM_FULL_MS 2000u
+static uint32_t bm_lit = 99u;
+uint32_t bm_shown = 999u;         /* (console kitstat: load_pc) */
+static void bm_digit(int32_t x, uint32_t on, uint16_t c)   /* seven segments, as the Deluge's: bit 0 the top one, then round */
+{
+    static const uint8_t R[7][4] = {{2, 0, 10, 3}, {11, 2, 3, 9}, {11, 13, 3, 9}, {2, 21, 10, 3}, {0, 13, 3, 9}, {0, 2, 3, 9}, {2, 11, 10, 3}};
+    uint32_t i;
+    for (i = 0; i < 7u; i++)
+        if (on >> i & 1u)
+            cv_rect(x + R[i][0], R[i][1], R[i][2], R[i][3], c);
+}
+static uint16_t bm_rgb(uint32_t r, uint32_t g, uint32_t b) { return swap16(bf_rgb(r, g, b, 16)); }   /* (cv_rect and cv_text swap it themselves) */
+static void bf_meter(void)
+{
+    static uint32_t looks[BM_LOOKS], at, look_at, cuts, cut_at, text_at;
+    static uint8_t full;
+    uint32_t i, most = 0, lit, pc, c = bribe_cut();
+    if (fm1_ms - look_at < BM_EVERY)
+        return;
+    look_at = fm1_ms;
+    looks[at] = load_take();
+    at = (at + 1u) % BM_LOOKS;
+    for (i = 0; i < BM_LOOKS; i++)
+        most = looks[i] > most ? looks[i] : most;
+    if (c != cuts) {
+        full = c > cuts;                               /* (less: begun again) */
+        cuts = c;
+        cut_at = fm1_ms;
+    } else if (fm1_ms - cut_at >= BM_FULL_MS)
+        full = 0;
+    pc = most * 100u / BM_TOP;
+    pc = full ? 100u : pc > 99u ? 99u : pc;            /* (100 is a note let go) */
+    lit = (pc * BM_SEGS + 50u) / 100u + full;          /* 21: FULL */
+    if (lit != bm_lit) {
+        bm_lit = lit;
+        cv_begin(BM_W, BM_SEGS * 10u - 2u, 0);
+        for (i = 0; i < BM_SEGS; i++) {                /* from the bottom: green, from 60 % amber, from 85 % red */
+            const uint32_t on = i < lit, red = full || i >= 17u, amber = i >= 12u;
+            cv_rect(0, (int32_t)((BM_SEGS - 1u - i) * 10u), BM_W, 8,
+                    !on ? bm_rgb(38, 38, 44) : red ? bm_rgb(255, 40, 40) : amber ? bm_rgb(255, 176, 0) : bm_rgb(40, 230, 90));
+        }
+        cv_blit(5, 12);
+        cv_blit(240 - 5 - BM_W, 12);
+    }
+    if (full)
+        pc = 100u;
+    if (pc != bm_shown && (full || bm_shown > 99u || fm1_ms - text_at >= 400u)) {   /* (slow enough to read) */
+        static const uint8_t SEG[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+        const uint16_t c7 = full ? bm_rgb(255, 40, 40) : bm_rgb(255, 255, 255);
+        text_at = fm1_ms;
+        bm_shown = pc;
+        cv_begin(120, 24, 0);
+        if (full) {
+            bm_digit(24, 0x71, c7);                    /* F U L L */
+            bm_digit(43, 0x3E, c7);
+            bm_digit(62, 0x38, c7);
+            bm_digit(81, 0x38, c7);
+        } else {
+            cv_text(17, 3, &AF_M, "LOAD", bm_rgb(170, 170, 180));
+            if (pc >= 10u)
+                bm_digit(70, SEG[pc / 10u], c7);
+            bm_digit(89, SEG[pc % 10u], c7);
+        }
+        cv_blit(60, 215);
+    }
+}
+#endif
 
 /* fa_draw, every pass: 1 = the face is up (the page is not drawn), 0 = the page. busy: something the page must show */
 static int bribe_face(int busy)
@@ -99,9 +188,19 @@ static int bribe_face(int busy)
         }
         return 0;
     }
-    if (!bf_on)
+    if (!bf_on) {
         bf_key = 0xFFFFFFFFu;
+        lcd_fill(0, 0, 240, 240, 0);
+#if BRIBE_ONLY
+        bm_lit = 99u;
+        bm_shown = 999u;
+        load_take();
+#endif
+    }
     bf_on = 1;
+#if BRIBE_ONLY
+    bf_meter();
+#endif
     t = fm1_ms - bf_link_at;
     if (t < BRIBE_FACE_MS[0]) {                    /* the intro */
         for (i = 1; i < BRIBE_FACE_STEPS; i++)

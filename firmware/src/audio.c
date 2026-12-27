@@ -145,12 +145,31 @@ volatile uint32_t kit_lost, kit_wait_most;
 /* console kitstat: the job's own time (ticks of 1/24 us), its sum and halves for the mean, the worst; kitclear */
 volatile uint32_t kit_job_most, kit_job_sum, kit_job_halves, kit_half_most;
 volatile uint32_t syn_job_sum, syn_job_most;            /* the same for the synth tracks, on this core */
+static volatile uint32_t kit_job_last;
+#if BRIBE_ONLY
+/* The screen's load meter (bribe_face.c): the busiest 16 halves in a row (23 ms) of either core since last asked, in
+ * thousandths of what they have. Measured: notes begin to be let go when this passes 780 to 830, whatever the mean says */
+#define LOAD_RUN 16u
+static volatile uint32_t load_most;
+static void load_half(uint32_t first, uint32_t second)
+{
+    static uint32_t ring[2][LOAD_RUN], sum[2], at;
+    sum[0] += first - ring[0][at];
+    sum[1] += second - ring[1][at];
+    ring[0][at] = first;
+    ring[1][at] = second;
+    at = (at + 1u) % LOAD_RUN;
+    first = sum[0] > sum[1] ? sum[0] : sum[1];
+    load_most = first > load_most ? first : load_most;
+}
+#endif
 static void kit_run(uint32_t n)
 {
     const uint32_t t = fm1_ticks();
     bribe_kit_job(n);
     const uint32_t d = fm1_ticks() - t;
     kit_job_sum += d;
+    kit_job_last = d;
     kit_job_halves++;
     kit_job_most = d > kit_job_most ? d : kit_job_most;
 }
@@ -393,6 +412,9 @@ more:;
         fm1_audio_ack_half();
 #endif
         audio_halves++;
+#if BRIBE_ONLY && BRIBE_KIT && !defined(TRIBE_BENCH)
+        load_half(fm1_ticks() - t0, kit_job_last);
+#endif
         us = shed_check(fm1_ticks() - t0);
         if (us > audio_max_us)
             audio_max_us = us;

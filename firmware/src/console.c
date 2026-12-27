@@ -228,6 +228,8 @@ static void con_kitstat(void)
 #if BRIBE_ONLY
     {
         extern uint32_t bribe_syn_worst[6];
+        extern uint32_t bm_shown;
+        con_kv("load_pc", (int32_t)bm_shown);
         con_kv("syn_worst_us", (int32_t)(bribe_syn_worst[0] / 24u));
         con_kv("syn_worst_events_us", (int32_t)(bribe_syn_worst[1] / 24u));
         con_kv("syn_worst_starts", (int32_t)bribe_syn_worst[2]);
