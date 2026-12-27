@@ -91,9 +91,10 @@ static struct {
  * interrupt, whatever the render costs: the fill measured there is what was left at the emptiest. It has to hold a whole
  * packet (45): a half that takes a little too long starts the next one late, and the packet that comes up meanwhile was
  * short with less (24: 3 slips in 4 bars of a full set). So up to 1 ms over is caught up, not heard */
-#define UA_PRIME 72u
-#define UA_LO 48u
-#define UA_HI 96u
+#define UA_PRIME (72u + BRIBE_DEEP)
+#define UA_LO (48u + BRIBE_DEEP)
+#define UA_HI (96u + BRIBE_DEEP)
+static uint32_t half_late;       /* how late this half's interrupt came, ticks (audio.c) */
 #else
 #define UA_PRIME 104u            /* silence ahead of the first rendered frame */
 #define UA_LO 80u                /* a render may start late: keep a packet and more in hand */
@@ -132,7 +133,7 @@ static volatile uint8_t uac_widetest;
 #define UA_STEMS_KEPT UAC_NCH
 #endif
 #define UA_MARK 0x100u
-static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool")));   /* parts 2..4's frames beside ua_ring's part 1 */
+static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool.ua_stem")));   /* parts 2..4's frames beside ua_ring's part 1 */
 #else
 #define UAC_NCH 2u
 #define UAC_SSZ 2u
@@ -1371,9 +1372,14 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         return;
     }
     fill = ua_w - ua_r;
+#if BRIBE_ONLY
+    fill += half_late / 544u;                           /* as it was when this half was due: a late start is no drift */
+#endif
     uac.fill_min = fill;
+#if !BRIBE_ONLY
     if (fill < uac.fill_lo)
         uac.fill_lo = fill;
+#endif
     if (fill > uac.fill_hi)
         uac.fill_hi = fill;
 }
@@ -1524,6 +1530,8 @@ static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch, uin
         uac.overruns++;
         return;
     }
+    if (w - ua_r < uac.fill_lo)
+        uac.fill_lo = w - ua_r;                         /* the emptiest it got: under a packet (45) and one may be short */
     for (c = 0; c < UA_STEMS_KEPT; c++) {
         uint32_t *d = c ? ua_stem[c - 1u] : ua_ring;
         const uint32_t *s = (const uint32_t *)ch[c];

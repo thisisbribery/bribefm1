@@ -220,6 +220,14 @@ FM1_INLINE void fm1_mailbox_clear(void)   /* before fm1_guard_enable (it write-p
 }
 
 /* RAM and the XIP window only: SFR reads can have side effects */
+/* console clk: the clock registers (read only), CLK_CON0..3 and the divider */
+FM1_INLINE uint32_t fm1_clk_reg(uint32_t i) { return ((const volatile uint32_t *)0x10000u)[i & 15u]; }
+/* 100 nops, n times: the core's clock against the 24 MHz timer */
+static __attribute__((noinline)) void fm1_nops(uint32_t n)
+{
+    while (n--)
+        __asm__ volatile(".rept 100\n nop\n .endr" ::: "memory");
+}
 static int fm1_mem_readable(uint32_t a, uint32_t n)
 {
     return (a >= 0x01C00000u && a + n <= 0x01C80000u && a + n >= a) ||

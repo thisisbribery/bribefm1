@@ -717,6 +717,43 @@ static void con_exec(const char *p)
     else if (con_word(&p, "freeze"))                       /* a test of the freeze record: the main loop stops */
         for (;;) ;
 #endif
+    else if (con_word(&p, "clk")) {         /* the clock registers, and the core's speed by the 24 MHz timer */
+        uint32_t i, t0, t1, t2;
+        for (i = 0; i < 8u; i++)
+            con_kx("clk", fm1_clk_reg(i));
+#if BRIBE_ONLY
+        {
+            extern uint32_t bribe_maths(int which, uint32_t n);
+            static const char *const NAME[5] = {"m_none_ns", "m_exp2f_ns", "m_expf_ns", "m_powf_ns", "m_ddiv_ns"};
+            for (i = 0; i < 5u; i++)
+                con_kv(NAME[i], (int32_t)(bribe_maths((int)i, 64u) * 1000u / 24u / 64u));
+        }
+#endif
+        t2 = 0xFFFFFFFFu;                   /* the best of short runs is the clock; a long one, what is left of it */
+        for (i = 0; i < 400u; i++) {
+            t0 = fm1_ticks();
+            fm1_nops(30u);
+            t1 = fm1_ticks() - t0;
+            if (i > 3u && t1 < t2)
+                t2 = t1;
+        }
+        con_kv("best_3000_ticks", (int32_t)t2);
+        {   /* where the time goes: a histogram of 3000-nop runs, in ticks over the best */
+            uint32_t h[8] = {0}, lost = 0;
+            for (i = 0; i < 4000u; i++) {
+                uint32_t o;
+                t0 = fm1_ticks();
+                fm1_nops(30u);
+                o = fm1_ticks() - t0 - t2;
+                lost += o;
+                h[o < 4u ? 0 : o < 24u ? 1 : o < 72u ? 2 : o < 144u ? 3 : o < 288u ? 4 : o < 720u ? 5 : o < 2400u ? 6 : 7]++;
+            }
+            for (i = 0; i < 8u; i++)
+                con_kv("runs", (int32_t)h[i]);
+            con_kv("lost_permille", (int32_t)(lost * 10u / (4u * (t2 * 10u + lost / 400u) / 1u)));
+            con_kv("lost_ticks", (int32_t)lost);
+        }
+    }
     else if (con_word(&p, "crash"))
         con_crash();
     else if (con_word(&p, "inp"))

@@ -1,29 +1,36 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * The memory map of a BRIBE_ONLY build (firmware/app.ld is the FM-1's own): the synth tracks' code runs from RAM, not from
- * the flash, which both cores would wait for.
- * Only core 0's: with both cores running code from RAM at once the FM-1 resets within seconds (2026-12-23; core 1 is
- * known to misread now and then under load, hal/fm1_cpu1.h). So nothing the kit or the 303 calls may be in .hot_text.
+ * The memory map of a BRIBE_ONLY build (firmware/app.ld is the FM-1's own): the synths' code and most of the kit's run from
+ * RAM, not from the flash: code that hasn't run for a moment has to be fetched again, and a drum's first block took up to
+ * four times as long for it (2026-12-27: a Cycles kit's slowest half 82 % > 49 %).
+ * Both cores do. On 2026-12-23 that reset the FM-1 within seconds; since fm1_supply() (hal/fm1_cpu1.h) it doesn't.
+ * LOW: what used to be left for a RAM-run debug build. The room the screen's canvas and the projects took is the code's.
  * A direct call reaches 4 MiB, and the flash (0x02000120) is 4 MiB and a bit above the RAM. So flash code reaches only the
  * RAM at least as far from the RAM's start as it is itself from the flash's start, and the other way round: the RAM code
- * is at the top, and in the flash the code comes first, then the constants.
+ * is at the top, and in the flash the code comes first, then the constants, and the RAM code's own copy last (HOTIMG).
  * STACKS, NOINIT and the reserved top: as in app.ld. */
 MEMORY
 {
-    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x8DFBC
-    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x6000
+    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x5FEE0
+    HOTIMG (r)   : ORIGIN = 0x02060000, LENGTH = 0x2E0DC
+    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x1000
+    LOW    (rw)  : ORIGIN = 0x01C01000, LENGTH = 0x7000
     RAM    (rwx) : ORIGIN = 0x01C08000, LENGTH = 0xC000
-    POOL   (rw)  : ORIGIN = 0x01C14000, LENGTH = 0x42000
-    HOT    (rwx) : ORIGIN = 0x01C56000, LENGTH = 0x1E000
+    POOL   (rw)  : ORIGIN = 0x01C14000, LENGTH = 0x33000
+    HOT    (rwx) : ORIGIN = 0x01C47000, LENGTH = 0x2D000
     NOINIT (rw)  : ORIGIN = 0x01C7C000, LENGTH = 0x3D50
 }
 SECTIONS
 {
     .start : { KEEP(*(.text.crt0)) . = ALIGN(4); } > XIP
-    .hot_text : { /* (before .text, which would take it all) */ _hot_start = .;
+    /* (before .text, which would take it all; its copy in the flash is the last thing there, so the code there is near) */
+    .hot_text : { _hot_start = .;
         *bribe_voice.o(.text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder*ELi*EfE* .text*leanLadder*ELi*Ef*)
         *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter* .text*BroogFilter* .text*Bruno106Filter*)
-        *bruno106_osc.o(.text*) *bribe_saws.o(.text*)
-        . = ALIGN(4); _hot_end = .; } > HOT AT > XIP
+        *bruno106_osc.o(.text*) *bribe_saws.o(.text*) *bribe_fast_maths.o(.text*)
+        /* the kit's, on core 1 */
+        *bribe_voice.o(.text.bribe_kit_job .text*SndILb1E* .text*bribe_filter6ladder*) *eng_drum_synth_cyc.o(.text*) *eng_drum_synth_drum_synth.o(.text*drum_synth5Voice* .text*addFloatChunk*) *eng_drum_synth_tribe.o(.text*)
+        *lpladder.o(.text*LpLadderFilter8doFilter* .text*LpLadderFilter9setConfig*) *hpladder.o(.text*HpLadderFilter8doFilter* .text*HpLadderFilter9setConfig*)
+        . = ALIGN(4); _hot_end = .; } > HOT AT > HOTIMG
     _hot_load = LOADADDR(.hot_text);
     .text : { *(.text*) . = ALIGN(4); _text_calls_end = .; *(.rodata*) . = ALIGN(4); _etext = .; } > XIP
     _text_load = LOADADDR(.text);
@@ -34,6 +41,7 @@ SECTIONS
     .data : { . = ALIGN(4); _data_start = .; *(.data*) *(.sdata*) . = ALIGN(4); _data_end = .; } > RAM AT > XIP
     _data_load = LOADADDR(.data);
     .bss (NOLOAD) : { _bss_start = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _bss_end = .; } > RAM
+    .low (NOLOAD) : { _low_start = .; *(.pool.low) *(.pool.ua_stem) *(.bss.tb303_silence) . = ALIGN(4); _low_end = .; } > LOW
     .pool (NOLOAD) : { _pool_start = .; *(.pool*) . = ALIGN(4); _pool_end = .; } > POOL
     .noinit (NOLOAD) : { *(.noinit*) } > NOINIT
     _guard0 = 0x01C74000; _ustack_lo = 0x01C74100; _ustack_top = 0x01C7A000;

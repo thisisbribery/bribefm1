@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #include "dsp/filter/lpladder.h"
+#include "dsp/filter/exact_divide.h"
 #include "processing/engines/audio_engine.h"
 
 namespace deluge::dsp::filter {
@@ -143,7 +144,7 @@ q31_t LpLadderFilter::setConfig(q31_t lpfFrequency, q31_t lpfResonance, FilterMo
 		        multiply_32x32_rshift32_rounded(
 		            moveability, multiply_32x32_rshift32_rounded(
 		                             moveability, multiply_32x32_rshift32_rounded(moveability, processedResonance)))));
-		divideByTotalMoveabilityAndProcessedResonance = (q31_t)(72057594037927936.0 / (double)onePlusThing);
+		divideByTotalMoveabilityAndProcessedResonance = exactDivide(1ll << 56, (uint32_t)onePlusThing);
 	}
 
 	if (lpfMode != FilterMode::TRANSISTOR_24DB_DRIVE) { // Cold transistor ladder only

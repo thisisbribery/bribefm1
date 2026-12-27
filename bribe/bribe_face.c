@@ -9,6 +9,11 @@
 #define BF_IDLE_MS 3000u          /* untouched this long: the face */
 #define BF_CHARGE_EVERY 6000u
 #define BF_CHARGE_MS 600u
+#if BRIBE_ONLY
+#define BF_STRIP 30u              /* rows drawn at a time: the canvas's (gfx.c CV_MAX) */
+#else
+#define BF_STRIP 120u
+#endif
 
 static uint8_t bf_on, bf_was_linked;
 static uint32_t bf_link_at, bf_key = 0xFFFFFFFFu;
@@ -53,11 +58,11 @@ static void bf_draw(uint32_t step, uint32_t charge, uint32_t level)
     uint32_t y0 = BRIBE_FACE_ROWS[step][0], y1 = y0 + BRIBE_FACE_ROWS[step][1], band, y, x, i;
     for (i = 0; i < BRIBE_FACE_NCOL; i++)
         pal[i] = bf_rgb(BRIBE_FACE_RGB[i][0], BRIBE_FACE_RGB[i][1], BRIBE_FACE_RGB[i][2], level);
-    for (band = 0; band < 2u; band++) {
-        cv_begin(240, 120, 0);
-        for (y = band * 120u; y < band * 120u + 120u; y++) {
+    for (band = 0; band < 240u / BF_STRIP; band++) {
+        cv_begin(240, BF_STRIP, 0);
+        for (y = band * BF_STRIP; y < band * BF_STRIP + BF_STRIP; y++) {
             const uint8_t *row = bf_row_base;
-            uint16_t *o = cv_px + (y - band * 120u) * 240u;
+            uint16_t *o = cv_px + (y - band * BF_STRIP) * 240u;
             bf_row(&base, bf_row_base);
             if (step && y >= y0 && y < y1) {
                 bf_row(&st, bf_row_step);
@@ -76,7 +81,7 @@ static void bf_draw(uint32_t step, uint32_t charge, uint32_t level)
                 o[x] = v;
             }
         }
-        cv_blit(0, band * 120u);
+        cv_blit(0, band * BF_STRIP);
     }
 }
 

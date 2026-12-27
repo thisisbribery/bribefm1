@@ -26,6 +26,12 @@ enum {
 #ifndef BRIBE_HALF
 #define BRIBE_HALF 64           /* frames: the FM-1's half buffer (core.h HALF_FRAMES) */
 #endif
+/* Frames of finished sound kept in the USB ring beyond what the stream itself needs. A half that takes longer than a half
+ * starts the next one late, and this is how late it may get before anyone hears it: a chord's start is spread over the
+ * quiet halves around it. The Deluge measures the way there and back, so what it sends ahead stays on the beat */
+#ifndef BRIBE_DEEP
+#define BRIBE_DEEP 64
+#endif
 #define BRIBE_MARGIN (BRIBE_HALF + 32) /* samples: an event arrives up to a half buffer after the best one */
 #define BRIBE_TIME_AHEAD 0x40   /* in a TIME's first byte: what follows was sent before its time, so it says nothing of the clock */
 #define BRIBE_MARGIN_MOST 700
@@ -52,6 +58,7 @@ uint32_t bribe_spent(int k);
 #if BRIBE_KIT
 extern int32_t bribe_out[2][4][BRIBE_HALF];  /* as the stream's channels: the mono synth, the 303, the synth's left, right */
 extern int32_t bribe_kit_out[2][3][BRIBE_HALF];
+extern uint32_t bribe_behind;             /* how late this half started (ticks of the 24 MHz): audio.c */
 extern uint32_t bribe_mark[2];             /* per half made: the frame a MARK plays at, plus one; 0 none */
 void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: it makes bribe_kit_out[back] */
 void bribe_kit_job(uint32_t n);

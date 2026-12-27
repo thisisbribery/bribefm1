@@ -59,6 +59,9 @@ static void audio_block(int32_t *out, uint32_t n)       /* mix (fx.c), then Q15 
 /* Overload: two halves in a row above 93 % (the render plus TIMER5 nested in it), fade one voice over the
  * next block, and one more each half while it lasts. Keep each part's
  * lowest POLY note and MONO / LEGATO / UNISON lead, as the shared budget does. */
+#if BRIBE_ONLY
+static uint32_t half_due;                              /* when this half's interrupt was due */
+#endif
 static volatile uint8_t shed_req;
 volatile uint32_t cpu_crit;                            /* overloads seen (shed_check): the FMINI pop-up "Warning: CPU High" (fmini_app.c) */
 static uint8_t shed_over;                              /* bit k: the half k halves ago was over 93 % */
@@ -69,7 +72,11 @@ static uint32_t shed_count;
  * both; shed after 2 overloaded halves in a row (out of line: keeps the ISR's render loops as they were) */
 static __attribute__((noinline)) uint32_t shed_check(uint32_t all)
 {
+#if BRIBE_ONLY                                          /* (how late the next half is, against what the ring has spare) */
+    shed_over = (int32_t)(fm1_ticks() - half_due - HALF_FRAMES * 544u) > (int32_t)(BRIBE_DEEP * 544u * 85u / 100u) ? 3u : 0u;
+#else
     shed_over = (uint8_t)(shed_over << 1 | (all > SHED_TICKS));
+#endif
     if ((shed_over & 3u) == 3u) {
         shed_req = 1;
         cpu_crit++;
@@ -149,6 +156,29 @@ static void kit_run(uint32_t n)
 }
 #if BRIBE_ONLY
 _Static_assert(BRIBE_HALF == HALF_FRAMES, "bribe.h, core.h");
+#define DUE_TICKS (HALF_FRAMES * 544u)              /* a half: the output's clock and TIMER4 come from the same crystal */
+uint32_t bribe_behind;
+/* The interrupt is on time, or late by what the halves before it took too long. Its request is one bit: two that came
+ * during one long half are one, so the clock says how many are owed. 0: nothing is */
+static int half_begin(uint32_t now)
+{
+    static uint8_t set;
+    const int32_t late = (int32_t)(now - half_due);
+    if (!set || late > (int32_t)(6u * DUE_TICKS) || late < -(int32_t)(2u * DUE_TICKS)) {
+        set = 1;
+        half_due = now;
+    } else if (late < -(int32_t)(DUE_TICKS / 2u))
+        return 0;                                   /* made already (half_more) */
+    else if (late < 0)
+        half_due = now;                             /* the earliest it has come: that's on time */
+    half_late = now - half_due;
+    return 1;
+}
+static int half_more(void)                          /* after a half: is one owed that no request is left for? */
+{
+    const int32_t late = (int32_t)(fm1_ticks() - half_due);     /* (already the next one's) */
+    return late >= (int32_t)DUE_TICKS || (late > 240 && !(fm1_audio_pending() & FM1_AUDIO_HALF));
+}
 /* Every voice runs a half ahead: what both cores made last half goes into the USB stream now, at a steady moment however
  * long this half's render is (usb.c UA_LO), and this half's work has the whole half on both cores. */
 static __attribute__((noinline)) void bribe_halves(void)
@@ -165,6 +195,10 @@ static __attribute__((noinline)) void bribe_halves(void)
     }
 #endif
     kit_other = 0;
+    t = fm1_ticks() - half_due;                     /* (after the wait: both cores begin now) */
+    bribe_behind = (int32_t)t > 0 ? t : 0u;
+    if (bribe_behind > BRIBE_DEEP * 544u)
+        felucca_dbg.late++;                         /* past what the ring has spare */
     for (c = 0; c < 7u; c++)
         ch[c] = !kit_job ? 0 : c < 4u ? bribe_out[kit_back][c] : bribe_kit_out[kit_back][c - 4u];
     kit_back ^= 1u;
@@ -296,11 +330,18 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
     t0 = fm1_ticks();
     t5_nested_ticks = 0;
     fm1_audio_ack_aux(p);
+#if BRIBE_ONLY
+    if (p & FM1_AUDIO_HALF)
+        fm1_audio_ack_half();
+    if ((p & FM1_AUDIO_HALF) && half_begin(t0)) {
+more:;
+#else
     if (p & FM1_AUDIO_HALF) {
+#endif
         uint32_t half = fm1_audio_free_half(), b, us;
         int32_t *o = &abuf[half * HALF_WORDS];
 #if BRIBE_ONLY
-        fm1_audio_ack_half();                           /* now: a render that runs over is then followed by the next half at
+                                                        /* (acknowledged) now: a render that runs over is then followed by the next half at
                                                          * once. Acknowledged at the end, the next half's request went too and
                                                          * its 64 frames were never made */
 #endif
@@ -363,8 +404,10 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
             song.cpu_q8 = load / CPU_AVG;
             audio_cpu_rem = load % CPU_AVG;
         }
+#if !BRIBE_ONLY
         if (fm1_audio_free_half() != half)
             felucca_dbg.late++;                         /* the DMA moved on while we rendered */
+#endif
         felucca_dbg.halves++;
 #if BRIBE_ONLY
         fm1_beat_halves++;
@@ -373,6 +416,15 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
         if (us > felucca_dbg.max_us)
             felucca_dbg.max_us = us;
         felucca_dbg.cpu_q8 = song.cpu_q8;
+#if BRIBE_ONLY
+        half_due += DUE_TICKS;
+        if (half_more()) {
+            t0 = fm1_ticks();
+            t5_nested_ticks = 0;
+            half_late = t0 - half_due;
+            goto more;
+        }
+#endif
     }
     felucca_dbg.in_audio = 0;
 }

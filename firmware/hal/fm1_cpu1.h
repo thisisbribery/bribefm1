@@ -76,8 +76,10 @@ void __attribute__((section(".c1_text"), noreturn, used)) fm1_c1_main(void)
     for (;;) {
         uint32_t j = fm1_c1_mb.job;
         FM1_C1_SYNC();
-        if (j == done)
+        if (j == done) {                        /* (0.1 us between looks: they cost the other core its place on the bus) */
+            __asm__ volatile(".rept 32\n\tnop\n\t.endr");
             continue;
+        }
         if (j == done + 1u) {
             void (*fn)(uint32_t) = fm1_c1_mb.fn;
             uint32_t arg = fm1_c1_mb.arg;

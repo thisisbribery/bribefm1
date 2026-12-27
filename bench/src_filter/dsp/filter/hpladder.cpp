@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #include "dsp/filter/hpladder.h"
+#include "dsp/filter/exact_divide.h"
 
 namespace deluge::dsp::filter {
 
@@ -52,7 +53,7 @@ q31_t HpLadderFilter::setConfig(q31_t hpfFrequency, q31_t hpfResonance, FilterMo
 
 	uint32_t toDivideBy =
 	    ((int32_t)268435456 - (moveabilityTimesProcessedResonance >> 1) + moveabilitySquaredTimesProcessedResonance);
-	divideByTotalMoveability = (int32_t)((double)hpfProcessedResonance * 67108864.0 / (double)toDivideBy);
+	divideByTotalMoveability = exactDivide((int64_t)hpfProcessedResonance << 26, toDivideBy);
 
 	hpfDoAntialiasing = (hpfProcessedResonance > 900000000);
 

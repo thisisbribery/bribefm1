@@ -5,7 +5,7 @@
 extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 #if BRIBE_HOT
-extern uint32_t _hot_start[], _hot_end[], _hot_load[];
+extern uint32_t _hot_start[], _hot_end[], _hot_load[], _low_start[], _low_end[];
 #endif
 #if FELUCCA_CPU2
 extern uint32_t _c1_start[], _c1_end[], _c1_load[];
@@ -543,6 +543,10 @@ void fm1_cstart(void)
         *d = 0;
     for (d = _pool_start; d < _pool_end; d++)
         *d = 0;
+#if BRIBE_HOT
+    for (d = _low_start; d < _low_end; d++)
+        *d = 0;
+#endif
     for (s = _data_load, d = _data_start; d < _data_end; s++, d++)
         *d = *s;
     for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++)

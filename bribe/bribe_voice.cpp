@@ -29,11 +29,13 @@ extern "C" void* memset(void*, int, __SIZE_TYPE__);
 
 #ifdef BRIBE_FM1
 #define BIG __attribute__((section(".pool"))) /* zeroed at boot, as .bss */
+#define LOW __attribute__((section(".pool.low"))) /* the same, at the bottom of the RAM (app_bribe.ld) */
 #if BRIBE_NANLOG
 extern "C" { uint32_t bribe_nan[28]; }
 #endif
 #else
 #define BIG
+#define LOW
 #endif
 #define INLINE __attribute__((always_inline)) inline
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
@@ -2344,12 +2346,12 @@ BIG Acid acid303;
 
 static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 0, 0, 0, 0};
 constexpr uint32_t kRing = 4096;
-BIG static uint8_t ring[kRing];
+LOW static uint8_t ring[kRing];
 static volatile uint32_t ringTo, ringFrom; ///< Whole events only
 static uint32_t ringAt;
 // Events have their slot in the type's top bits: 0 the track in stereo, 2 the one with a single channel, 1 a kit row (which
 // comes next), 3 the 303. The last two have a ring of their own, read by the other core. The times go to both
-BIG static uint8_t kring[kRing];
+LOW static uint8_t kring[kRing];
 static volatile uint32_t kTo, kFrom;
 static uint32_t kAt;
 static struct {
@@ -2505,7 +2507,7 @@ static void clockLook(uint32_t to) {
 	while (clk.seen != to) {
 		if ((ring[clk.seen & (kRing - 1)] & 15) == BRIBE_TIME) {
 			copyOut(b, clk.seen + 1, 5);
-			const int32_t d = (int32_t)(sampleTime - Bruno::get32(b));
+			const int32_t d = (int32_t)(sampleTime + bribe_behind / 544 - Bruno::get32(b)); // (when we look: a late half sees more)
 			if (b[0] & BRIBE_TIME_AHEAD) { // (a TIME of its own went before it)
 				clk.seen += eventLength(clk.seen);
 				continue;
@@ -2606,21 +2608,28 @@ extern "C" void bribe_shed(void) { (bruno.count() >= second.count() ? bruno : se
 
 // This core's time. A half is 1451 us; a note that would take it past kFull makes one of its own track's go
 constexpr uint32_t kHalfTicks = BRIBE_HALF * 544; ///< A frame is 544 ticks of the 24 MHz
-constexpr uint32_t kFull = kHalfTicks * 70 / 100;
+constexpr uint32_t kSpare = BRIBE_DEEP * 544; ///< What a half may run over: the ring has that much sound left
+constexpr uint32_t kFull = kHalfTicks * 82 / 100;
+#ifndef BRIBE_FM1
+uint32_t bribe_behind;
+#endif
+static uint32_t synEvents, synStarts, synBlocks;
 static uint32_t coreTicks, coreCount; ///< The last half's, and the voices it had. Then those begun since
 static int32_t coreBegun;
+static uint32_t coreEvents; ///< The part of coreTicks that was notes starting and knobs: not again next half
+static int32_t coreRoom = kHalfTicks; ///< What this half may take: itself, and what's spare less how late it is
 uint32_t bribe_syn_worst[6]; ///< console kitstat, the slowest half of this core: ticks, the events' part, notes begun, voice blocks, the second track's ticks, the voices at its end
-static uint32_t synEvents, synStarts, synBlocks;
 namespace {
 bool roomFor(uint32_t ticks) {
-	if ((int32_t)(coreTicks + ticks) + coreBegun > (int32_t)kFull && coreCount)
+	const int32_t with = (int32_t)(coreTicks - coreEvents + ticks) + coreBegun;
+	if ((with > (int32_t)kFull || with + (int32_t)synEvents > coreRoom) && coreCount)
 		return false;
 	coreBegun += (int32_t)ticks;
 	return true;
 }
 int32_t coreComing;                  ///< What the notes about to start will take: the last half may have been a quiet one
 constexpr int32_t kStartTicks = 960; ///< Starting a note, about 40 us
-bool crowded() { return (int32_t)coreTicks + coreBegun + coreComing > (int32_t)(kHalfTicks * 50 / 100); }
+bool crowded() { return (int32_t)(coreTicks - coreEvents) + coreBegun + coreComing > coreRoom * 6 / 10; }
 } // namespace
 #ifdef BRIBE_FM1
 static uint32_t ticksNow() { return bribe_ticks(); }
@@ -2662,7 +2671,7 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			coreBegun -= gone * (int32_t)track.voiceTicks;
 			spare = gone > 2 ? 2 : 99;
 			// (The old chord's note-offs come with the new one, so none may have gone.) As many as fit in this half
-			const int32_t each = (int32_t)track.voiceTicks + kStartTicks, left = kHalfTicks * 85 / 100 - (int32_t)coreTicks - coreBegun;
+			const int32_t each = (int32_t)track.voiceTicks + kStartTicks, left = coreRoom * 9 / 10 - (int32_t)(coreTicks - coreEvents) - coreBegun;
 			if (coming * each > left)
 				spare = std::min(spare, std::max(2, left / each));
 		}
@@ -2746,6 +2755,7 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 	for (uint32_t i = 0; i < n; i++)
 		outL[i] = outR[i] = outM[i] = 0;
 	const uint32_t began = ticksNow();
+	coreRoom = (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare);
 	const uint32_t to = ringTo;
 	BARRIER();
 	clockLook(to);
@@ -2769,6 +2779,7 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 	ringFrom = (int32_t)(passes[0].from - passes[1].from) < 0 ? passes[0].from : passes[1].from;
 	clockAdvance(n);
 	coreTicks = ticksNow() - began;
+	coreEvents = std::min(synEvents, coreTicks);
 	coreCount = (uint32_t)bribe_voices();
 	if (coreTicks > bribe_syn_worst[0]) {
 		const uint32_t w[6] = {coreTicks, synEvents, synStarts, synBlocks, ticks[1], coreCount};
@@ -2787,7 +2798,7 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 // kit's own buffer before the kit's effects, and the send into its reverb.
 
 #ifdef BRIBE_FM1
-extern "C" { BIG int32_t bribe_out[2][4][BRIBE_HALF]; }
+extern "C" { LOW int32_t bribe_out[2][4][BRIBE_HALF]; }
 #endif
 extern "C" {
 int32_t bribe_kit_out[2][3][BRIBE_HALF]; ///< Left, right, reverb send: the half being made, the one going out (RAM: the pool is full)
@@ -2935,7 +2946,7 @@ static void acidJob(uint32_t n, uint32_t to) {
 	}
 }
 static bool kitTight;
-constexpr uint32_t kTight = kHalfTicks * 92 / 100;
+constexpr uint32_t kTight = kHalfTicks * 95 / 100 + kSpare * 6 / 10; ///< From when the half was due
 extern "C" void bribe_kit_job(uint32_t n) {
 	BIG static uint8_t body[BRIBE_SETUP_MOST + 4];
 	BIG static int32_t l[kBlock], r[kBlock];
@@ -3094,7 +3105,7 @@ extern "C" void bribe_kit_job(uint32_t n) {
 	kFrom = (int32_t)(kitFrom - acidFrom) < 0 ? kitFrom : acidFrom;
 #ifdef BRIBE_FM1
 	const uint32_t spent = bribe_ticks() - jobAt;
-	kitTight = spent > kTight;
+	kitTight = spent + bribe_behind > kTight;
 	if (spent > bribe_kit_worst[0]) {
 		bribe_kit_worst[0] = spent;
 		bribe_kit_worst[1] = kitStarts;
@@ -3118,3 +3129,21 @@ extern "C" int bribe_kit_voices(void) {
 	return n;
 }
 extern "C" uint32_t bribe_kit_late(void) { return kitLate; }
+
+#ifdef BRIBE_FM1
+/// console clk: the best time of n calls (ticks of the 24 MHz), 0 nothing, 1 exp2f, 2 expf, 3 powf, 4 a soft double divide
+extern "C" uint32_t bribe_maths(int which, uint32_t n) {
+	uint32_t best = ~0u;
+	volatile float out;
+	volatile int32_t in = 67108864 + 12345678;
+	for (int go = 0; go < 20; go++) {
+		const uint32_t t = bribe_ticks();
+		float x = 0.1f;
+		for (uint32_t i = 0; i < n; i++, x += 0.013f)
+			out = which == 1 ? exp2f(x) : which == 2 ? expf(0.69314718f * x) : which == 3 ? powf(3.7f, x) : which == 4 ? (float)(int32_t)(72057594037927936.0 / (double)(in + (int32_t)i)) : x;
+		best = std::min(best, bribe_ticks() - t);
+	}
+	(void)out;
+	return best;
+}
+#endif

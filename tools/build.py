@@ -286,7 +286,7 @@ def build_app():
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
     if kit:
         ed, fd = SRC / "bench" / "src_eng" / "dsp", SRC / "bench" / "src_filter" / "dsp" / "filter"
-        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o")]   # BRIBERSAW
+        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o"), (SRC / "bribe" / "fast_maths.cpp", OUT / "bribe_fast_maths.o")]   # BRIBERSAW
         voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
             SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
             SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
@@ -352,8 +352,8 @@ def build_app():
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
     img = bytearray((OUT / ("start.bin" if HOT else "text.bin")).read_bytes())
     # .ram_text, .c1_text and .data follow .text at their load addresses; crt0 / main copy them by words
-    for sect, lname in (*((("hot.bin", "_hot_load"), ("text.bin", "_text_load")) if HOT else ()), ("ramtext.bin", "_rt_load"),
-                        ("c1text.bin", "_c1_load"), ("data.bin", "_data_load")):
+    for sect, lname in (*((("text.bin", "_text_load"),) if HOT else ()), ("ramtext.bin", "_rt_load"),
+                        ("c1text.bin", "_c1_load"), ("data.bin", "_data_load"), *((("hot.bin", "_hot_load"),) if HOT else ())):
         load = symv(lname)
         if load % 4:
             raise SystemExit(f"{lname} {load:#x} is not word aligned")
