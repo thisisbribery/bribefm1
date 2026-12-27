@@ -708,6 +708,8 @@ class Voice {
 public:
 	/// Starts a note. It begins on the next render, which brings the controls.
 	void trigger(const Patch& patch);
+	/// The next block (64 at most) goes to `to` as it comes from the engine, before its level
+	void rawTo(float* to) { raw_ = to; }
 	/// A synth engine's voice for another note: as one newly built, but for the settings it worked out for its last
 	void again() {
 		brophetReady_ = bruno106Ready_ = broogReady_ = brash101Ready_ = false;
@@ -804,6 +806,7 @@ private:
 	Settings settings_{};
 	std::array<uint8_t, Patch::NUM_PARAMS> settingsFrom_{}; ///< Effective bytes settings_ was built from
 	bool settingsValid_ = false;
+	float* raw_ = nullptr;
 	uint32_t epochWas_ = 0; ///< eng_epoch when the patch's bytes were last looked at
 	bool stale_ = true;     ///< A knob or the patch has moved since made_ was
 	/// The engine's own settings, made when stale_ (one engine plays at a time, and another one means another patch)

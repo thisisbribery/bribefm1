@@ -13,7 +13,6 @@
 #include <arm_neon.h>
 #endif
 
-extern float* eng_raw; ///< the caller takes the next block as it comes from the engine (set to null once it's there)
 namespace deluge::dsp::drum_synth::cyc {
 namespace {
 template <class T> [[gnu::always_inline]] inline T least(T a, T b) { return b < a ? b : a; }
@@ -1708,7 +1707,7 @@ void Voice::render(Kind kind, const Settings& settings, uint32_t phaseIncrement,
 	// Added at full scale into a cleared buffer: the same samples as replacing it
 	std::fill(out, out + numSamples, 0);
 	int32_t amplitude = static_cast<int32_t>(kFullScale);
-	renderAdd(kind, settings, phaseIncrement, sampleRate, out, numSamples, amplitude, 0);
+	renderAdd(kind, settings, phaseIncrement, sampleRate, out, numSamples, amplitude, 0, nullptr);
 }
 
 /// What a chunk's start asks of each machine's envelopes: where one is, and where it's over
@@ -1895,10 +1894,9 @@ void Voice::renderRaw(Kind kind, const Settings& settings, uint32_t phaseIncreme
 }
 
 void Voice::renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-                      int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement) {
-	if (eng_raw != nullptr) {
-		renderRaw(kind, settings, phaseIncrement, sampleRate, eng_raw, numSamples);
-		eng_raw = nullptr;
+                      int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement, float* raw) {
+	if (raw != nullptr) {
+		renderRaw(kind, settings, phaseIncrement, sampleRate, raw, numSamples);
 		return;
 	}
 	float own[64];

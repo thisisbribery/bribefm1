@@ -623,6 +623,13 @@ static void con_exec(const char *p)
         con_kitstat();
     else if (con_word(&p, "kitclear"))
         con_kitclear();
+    else if (con_word(&p, "share")) {                   /* which synth tracks the kits' core plays: 9 as it sees fit (from power-on), else a bit each */
+        extern int bribe_share;
+        while (*p == ' ')
+            p++;
+        bribe_share = *p >= '0' && *p <= '8' ? *p - '0' : -1;
+        con_kv("share", bribe_share);
+    }
 #endif
 #ifdef TRIBE_PROF
     else if (con_word(&p, "tribeprof")) {   /* where a running kit's time goes: render per kind, prepare, whole block (us, samples) */

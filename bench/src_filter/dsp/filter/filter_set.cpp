@@ -21,7 +21,9 @@
 
 namespace deluge::dsp::filter {
 
-q31_t tempRenderBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2]; // * 2 to accomodate stereo samples
+q31_t tempRenderBuffers[2][SSI_TX_BUFFER_NUM_SAMPLES];
+#define tempRenderBuffer tempRenderBuffers[fm1::thisCore()]
+ // * 2 to accomodate stereo samples
 
 [[gnu::hot]] void FilterSet::renderHPFLong(q31_t* startSample, q31_t* endSample, int32_t sampleIncrement,
                                            q31_t feedback) {

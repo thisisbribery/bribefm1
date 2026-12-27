@@ -13,6 +13,7 @@
  */
 
 #pragma once
+#include "this_core.h"
 
 #include <array>
 #include <cstdint>
@@ -29,11 +30,12 @@ enum class Range : uint8_t { LO, R32, R16, R8, R4, R2, NUM };
 /// octaves added to the cutoff, a sample at a time. One voice renders and filters before the next, so one buffer
 /// serves them all; the first unison part to render fills it, the ladder empties it.
 struct FilterFm {
-	static constexpr int32_t kMaxSamples = 128;
+	static constexpr int32_t kMaxSamples = 64;
 	std::array<float, kMaxSamples> octaves;
 	int32_t numSamples = 0; ///< 0 = nothing waiting
 };
-extern FilterFm filterFm;
+extern FilterFm filterFms[2]; ///< a core's own
+inline FilterFm& filterFmHere() { return filterFms[fm1::thisCore()]; }
 
 /// Everything a render needs, worked out from the patch and controls once per buffer
 struct Settings {

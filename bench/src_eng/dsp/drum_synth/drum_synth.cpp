@@ -39,7 +39,6 @@ extern "C" const int8_t drumSynthTransientData[deluge::dsp::drum_synth::kNumTran
 // The Deluge's 256-point sine, from util/lookuptables. Declared here rather than through util/waves.h so this file
 // stays free of the GUI headers that waves.h drags in, and can be unit tested on its own.
 extern bool eng_reseed;
-extern float* eng_raw; ///< the caller takes the next block as it comes from the engine (set to null once it's there)
 extern const int16_t sineWaveSmall[];
 // The envelope rates, also from util/lookuptables
 extern const int32_t releaseRateTable64[65];
@@ -1711,8 +1710,8 @@ void Voice::renderLxrDriven(int32_t* buffer, int32_t numSamples, uint32_t basePh
 	}
 	const float coef = plain ? 1.f : lxrDecayCoef_, top = plain ? 2.f : 1.99f;
 	float level = plain ? 1.f : lxrLevel_;
-	float* raw = numSamples <= 64 ? eng_raw : nullptr;
-	eng_raw = nullptr;
+	float* raw = numSamples <= 64 ? raw_ : nullptr;
+	raw_ = nullptr;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
 	float own[64];
@@ -1929,8 +1928,8 @@ void Voice::renderXia(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	float own[64];
 	while (numSamples > 0) {
 		const int32_t some = std::min<int32_t>(numSamples, 64);
-		float* const raw = (numSamples <= 64) ? eng_raw : nullptr;
-		eng_raw = nullptr;
+		float* const raw = (numSamples <= 64) ? raw_ : nullptr;
+		raw_ = nullptr;
 		float* const to = (raw != nullptr) ? raw : own;
 		for (int32_t at = 0; at < some;) {
 			if (xiaBlockPos_ >= xia::kBlockSize && some - at >= xia::kBlockSize) {
@@ -1977,7 +1976,8 @@ void Voice::renderCyc(Engine engine, const std::array<uint8_t, Patch::NUM_PARAMS
 	// Like the XIA engines: the Cycles' level halved, which leaves it q30 like the LXR engines'. Added straight into
 	// the buffer at the Deluge's amplitude, in the engine's own output pass.
 	xia_.cyc.renderAdd(cycKind(engine), settings, basePhaseIncrement, static_cast<float>(kSampleRate), buffer,
-	                   numSamples, amplitude, amplitudeIncrement);
+	                   numSamples, amplitude, amplitudeIncrement, raw_);
+	raw_ = nullptr;
 	xiaFinished_ = xia_.cyc.finished();
 }
 
@@ -2020,9 +2020,9 @@ void Voice::renderGin(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const Dru
 	return s;
 	});
 
-	if (eng_raw != nullptr && numSamples <= 64) {
-		xia_.gin.renderRaw(s, basePhaseIncrement, eng_raw, numSamples);
-		eng_raw = nullptr;
+	if (raw_ != nullptr && numSamples <= 64) {
+		xia_.gin.renderRaw(s, basePhaseIncrement, raw_, numSamples);
+		raw_ = nullptr;
 		numSamples = 0;
 	}
 	while (numSamples > 0) {
@@ -2073,9 +2073,9 @@ void Voice::renderUltrakik(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
                            int32_t* buffer, int32_t numSamples, uint32_t basePhaseIncrement, int32_t amplitude,
                            int32_t amplitudeIncrement) {
 	const ultrakik::Settings& s = made<ultrakik::Settings>([&] { return ultrakikSettings(p, controls); });
-	if (eng_raw != nullptr && numSamples <= 64) {
-		xia_.ultrakik.renderRaw(s, basePhaseIncrement, static_cast<float>(kSampleRate), eng_raw, numSamples);
-		eng_raw = nullptr;
+	if (raw_ != nullptr && numSamples <= 64) {
+		xia_.ultrakik.renderRaw(s, basePhaseIncrement, static_cast<float>(kSampleRate), raw_, numSamples);
+		raw_ = nullptr;
 		numSamples = 0;
 	}
 	while (numSamples > 0) {
@@ -2404,8 +2404,8 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 		pitchKnown_ = true;
 	}
 	const brophet::Pitch pitch{brophetPitch_[0], brophetPitch_[1]};
-	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
-		eng_raw = nullptr;
+	if (float* const to = raw_; to != nullptr && numSamples <= 64) {
+		raw_ = nullptr;
 		brophet::render(xia_.brophet, s, pitch, env, to, numSamples);
 		return;
 	}
@@ -2663,7 +2663,7 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	const broog::Settings& s = made<broog::Settings>([&] { return broogSettings(p, controls); });
 	// FILTER MOD for the ladder: this voice's first unison part to render fills it, the ladder takes it (see
 	// broog::FilterFm)
-	auto& fm = broog::filterFm;
+	auto& fm = broog::filterFmHere();
 	float* fmOut = nullptr;
 	if (s.filterMod && s.modDepth > 0.f && fm.numSamples == 0 && numSamples <= broog::FilterFm::kMaxSamples) {
 		fmOut = fm.octaves.data();
@@ -2673,8 +2673,8 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
-		eng_raw = nullptr;
+	if (float* const to = raw_; to != nullptr && numSamples <= 64) {
+		raw_ = nullptr;
 		broog::render(xia_.broog, s, basePhaseIncrement, to, numSamples, fmOut);
 		if (fmOut != nullptr) {
 			fm.numSamples = numSamples;
@@ -2759,8 +2759,8 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
-	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
-		eng_raw = nullptr;
+	if (float* const to = raw_; to != nullptr && numSamples <= 64) {
+		raw_ = nullptr;
 		brash101::render(xia_.brash101, s, basePhaseIncrement, to, numSamples);
 		return;
 	}

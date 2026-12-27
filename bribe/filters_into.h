@@ -36,7 +36,7 @@ __attribute__((noinline)) void broogInto(BroogFilter& f, float* s, int32_t n, fl
                                          float gl, float gr, int32_t* l, int32_t* r) {
 	const float inv = 1.f / (float)n, top = f.top_, invTop = f.invTop_, off = 0.10f * invTop; // (kBias)
 	const float dg = (f.to_.g - f.from_.g) * inv, dk = (f.to_.k - f.from_.k) * inv, di = (f.to_.inv - f.from_.inv) * inv;
-	auto& mod = deluge::dsp::drum_synth::broog::filterFm;
+	auto& mod = deluge::dsp::drum_synth::broog::filterFmHere();
 	const float* const fm = mod.numSamples >= n ? mod.octaves.data() : nullptr;
 	mod.numSamples = 0;
 	if (levelStep != 0.f) { // (seldom)

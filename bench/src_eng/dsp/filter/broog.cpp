@@ -267,7 +267,7 @@ BroogFilter::Run BroogFilter::runFor(int32_t numSamples) {
 	run.outGain = outGain_;
 	run.w = w_;
 	// A BROOG voice's FILTER MOD, if its engine left any for this buffer
-	auto& fm = drum_synth::broog::filterFm;
+	auto& fm = drum_synth::broog::filterFmHere();
 	run.fm = (fm.numSamples >= numSamples && numSamples > 0) ? fm.octaves.data() : nullptr;
 	fm.numSamples = 0;
 	return run;

@@ -16,6 +16,7 @@
  */
 
 #pragma once
+#include "this_core.h"
 
 #include "dsp/filter/voice_feedback.h"
 #include "model/mod_controllable/filters/filter_config.h"
@@ -26,7 +27,8 @@
 namespace deluge::dsp::filter {
 constexpr int32_t ONE_Q16 = 134217728;
 
-extern q31_t blendBuffer[SSI_TX_BUFFER_NUM_SAMPLES * 2];
+extern q31_t blendBuffers[2][SSI_TX_BUFFER_NUM_SAMPLES];
+#define blendBuffer blendBuffers[fm1::thisCore()]
 /**
  *  Interface for filters in the sound engine
  * This is a CRTP base class for all filters used in the sound engine. To implement a new filter,

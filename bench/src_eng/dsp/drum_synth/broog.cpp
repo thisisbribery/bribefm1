@@ -24,7 +24,7 @@
 #include "edges.h"
 namespace deluge::dsp::drum_synth::broog {
 
-FilterFm filterFm{};
+FilterFm filterFms[2]{};
 
 namespace {
 

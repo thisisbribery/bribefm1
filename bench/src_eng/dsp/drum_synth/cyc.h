@@ -75,8 +75,9 @@ public:
 	/// The same, added into out at the Deluge's level rather than replacing it: each sample (1 = full scale) times
 	/// amplitude, which steps on by amplitudeIncrement before each sample. amplitude comes back moved on numSamples.
 	void renderRaw(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, float* raw, int32_t numSamples);
+	/// raw: there instead, before the level
 	void renderAdd(Kind kind, const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out,
-	               int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement);
+	               int32_t numSamples, int32_t& amplitude, int32_t amplitudeIncrement, float* raw);
 
 	/// True once the amp envelope has died away, so the Deluge voice can be freed
 	[[nodiscard]] bool finished() const { return finished_; }
