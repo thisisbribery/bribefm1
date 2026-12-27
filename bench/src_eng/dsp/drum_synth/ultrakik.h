@@ -90,7 +90,21 @@ public:
 
 	/// Render numSamples into out, replacing what is there, q31, peaking a little under full scale at the defaults.
 	/// phaseIncrement is the note's pitch, 2^32 = one cycle per sample.
-	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples);
+	void render(const Settings& settings, uint32_t phaseIncrement, float sampleRate, int32_t* out, int32_t numSamples) {
+		float own[64];
+		while (numSamples > 0) {
+			const int32_t n = numSamples < 64 ? numSamples : 64;
+			renderRaw(settings, phaseIncrement, sampleRate, own, n);
+			for (int32_t i = 0; i < n; i++) {
+				out[i] = static_cast<int32_t>(own[i] * (2147483648.f / kFull));
+			}
+			out += n;
+			numSamples -= n;
+		}
+	}
+	/// The same as floats, to just under kFull: the scale the FM-1's voices take them at
+	static constexpr float kFull = 4.f;
+	void renderRaw(const Settings& settings, uint32_t phaseIncrement, float sampleRate, float* out, int32_t numSamples);
 
 	[[nodiscard]] bool finished() const { return finished_; }
 	/// The amp envelope, 0 to 1. The voice ends once this falls below -60 dB.

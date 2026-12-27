@@ -1514,7 +1514,7 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 	}
 	else {
 		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
-		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isLxr(kind) || dsynth::isCyc(kind)))
+		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isLxr(kind) || dsynth::isCyc(kind) || dsynth::isGin(kind) || dsynth::isUltrakik(kind) || dsynth::isXia(kind)))
 			whole = bribe_filter::coldLadderFits(filters[slot].fs()) ? 4 : 3;
 	}
 	int32_t* const x = kTribe ? rowBuffer : synthBuffer;
