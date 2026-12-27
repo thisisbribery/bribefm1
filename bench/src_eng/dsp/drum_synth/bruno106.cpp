@@ -284,6 +284,69 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	d.pulseAmp = d.pulseLevel * d.pulseGain;
 	d.subLvl = v.sub;
 
+	float nLp = v.noiseLp, nHp = v.noiseHp;
+	uint32_t seed = v.seed;
+	float dc = v.dc;
+#if defined(BRIBE_FM1) || defined(BRIBE_KIT) // the FM-1's way (and its sound check's): eng_fm1_paths.py
+	// It runs an instruction at a time and has no NEON: a sample at a time then, all three passes in one loop. Between
+	// two steps the saw is a line in the phase and the pulse and sub hold still, so those stretches are worked out as
+	// one piece: how many samples to the next step's PolyBLEP, then as many turns of a loop with no tests in it
+	constexpr float kDcIn = 2.f * kDcG, kDcOut = 1.f - kDcG;
+	float noiseLvl = v.noise;
+	const auto rest = [&](float x) __attribute__((always_inline)) { // the noise, then the coupling cap
+		if (noise) {
+			const uint32_t s1 = seed * 196314165u + 907633515u;
+			seed = s1 * 196314165u + 907633515u;
+			nLp = kNoiseLpA * nLp
+			      + (static_cast<float>(static_cast<int32_t>(s1)) + static_cast<float>(static_cast<int32_t>(seed)))
+			            * ((1.f - kNoiseLpA) * 0.7f / 2147483648.f);
+			noiseLvl += dNoise;
+			nHp = kNoiseHpA * nHp + (1.f - kNoiseHpA) * nLp;
+			x += (nLp - nHp) * noiseLvl;
+		}
+		const float t = x - dc;
+		dc += t * kDcIn;
+		return t * kDcOut;
+	};
+	const bool still = !d.sawFade && !(d.pulse && d.pulseFade) && bitsOf(d.dSub) == 0u && d.inc < (1u << 28)
+	                   && (!d.pulse || (d.dPw >= -3 * static_cast<int32_t>(d.inc) && d.dPw < static_cast<int32_t>(d.inc)));
+	const uint32_t room = d.nearTop - d.inc2, pwStep = d.inc - static_cast<uint32_t>(d.dPw);
+	for (int32_t i = 0; i < n;) {
+		uint32_t k = 0;
+		if (still) {
+			const uint32_t first = d.phase + d.inc - d.inc2; // (from the end of the last step's correction)
+			if (first <= room) {
+				k = std::min((room - first) / d.inc + 1u, static_cast<uint32_t>(n - i));
+			}
+			if (k != 0u && d.pulse) {
+				const uint32_t since = d.phase + d.inc - d.pwPhase - d.inc2;
+				k = since <= room ? std::min((room - since) / pwStep + 1u, k) : 0u;
+			}
+		}
+		if (k == 0u) {
+			out[i++] = rest(d.step());
+			continue;
+		}
+		const float slope = d.sawAmp * (1.f / 2147483648.f);
+		const float held = (d.pulse ? (d.phase + d.inc < d.pwPhase ? -d.pulseAmp : d.pulseAmp) : 0.f)
+		                   + (d.sub ? (d.subLow ? -d.subLvl : d.subLvl) : 0.f);
+		uint32_t at = d.phase ^ 0x80000000u; // (the phase from the cycle's middle: -1 to 1, read as signed)
+		float* o = out + i;
+		uint32_t left = k;
+		for (; !noise && left >= 4u; left -= 4u, o += 4) {
+			o[0] = rest(static_cast<float>(static_cast<int32_t>(at += d.inc)) * slope + held);
+			o[1] = rest(static_cast<float>(static_cast<int32_t>(at += d.inc)) * slope + held);
+			o[2] = rest(static_cast<float>(static_cast<int32_t>(at += d.inc)) * slope + held);
+			o[3] = rest(static_cast<float>(static_cast<int32_t>(at += d.inc)) * slope + held);
+		}
+		for (; left != 0u; left--) {
+			*o++ = rest(static_cast<float>(static_cast<int32_t>(at += d.inc)) * slope + held);
+		}
+		d.phase = at ^ 0x80000000u;
+		d.pwPhase += k * static_cast<uint32_t>(d.dPw);
+		i += static_cast<int32_t>(k);
+	}
+#else
 	// Pass 1. Four samples go in NEON when nothing fades or ramps but the width (a step of at most 4 increments a
 	// block, for the edge test), at under fs / 16 (so the tests' sums can't wrap), and no step falls among them:
 	// samples phase + k inc, k = 1 to 4, all clear of the PolyBLEP's 2 samples each side of the wrap, and the pulse's
@@ -342,8 +405,6 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 
 	// Pass 2: the noise. Its white noise four samples at a time in NEON, ahead of its filters, which go one sample at a
 	// time; the low pass's next sample worked out a sample ahead, so the loop doesn't wait on it.
-	float nLp = v.noiseLp, nHp = v.noiseHp;
-	uint32_t seed = v.seed;
 	if (noise) {
 		float noiseLvl = v.noise;
 		float w[kNoisePage];
@@ -371,7 +432,6 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	// dc = dc(1 - 2g') + 2g' x. Its next input's share worked out a sample ahead, so the loop waits only on dc's
 	// multiply-add.
 	constexpr float kDcKeep = 1.f - 2.f * kDcG, kDcIn = 2.f * kDcG, kDcOut = 1.f - kDcG;
-	float dc = v.dc;
 	float x = out[0];
 	float bx = kDcIn * x;
 	if (n >= 2) {
@@ -395,6 +455,7 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	}
 	out[n - 1] = (x - dc) * kDcOut;
 	dc = dc * kDcKeep + bx;
+#endif
 
 	v.phase = d.phase;
 	v.subLow = d.subLow;

@@ -45,6 +45,58 @@ public:
 		float dc;         ///< The DC blocker's running low pass
 	};
 
+	/// Whether into() can take a block: no drive, and no fade in from another filter
+	[[nodiscard]] bool plain() const { return !(wet_ > 0.f) && dryFade < 0.001f; }
+	/// A block of an engine's floats through their level, tick() and the voice's level into the mix, in one pass. OUT: 1 l
+	/// only, 2 both alike, 3 by gl and gr. level and amp move by their steps every sample, before it (full scale: 2^31)
+	template <int OUT>
+	void into(const float* s, int32_t n, float level, float levelStep, float amp, float ampStep, float gl, float gr, int32_t* outL,
+	          int32_t* outR) {
+		const Coefs from = coefsForNoFlags(w_), to = coefsForNoFlags(wTarget_);
+		const float stepF = (to.f - from.f) / static_cast<float>(n), d = d_, scale = outGain_ * 2147483648.f;
+		const int32_t len = stepF != 0.f ? 8 : n; // (kRun)
+		level *= inGain_, levelStep *= inGain_, amp *= scale, ampStep *= scale;
+		float bpf = l.bpf, lpf = l.lpf, nbpf = l.nbpf, nlpf = l.nlpf, sat = l.sat, dc = l.dc;
+		for (int32_t done = 0; done < n; done += len) {
+			int32_t m = n - done < len ? n - done : len;
+			const float f = from.f + stepF * (static_cast<float>(done) + 0.5f * static_cast<float>(m + 1));
+			const auto one = [&](int32_t i) __attribute__((always_inline)) {
+				level += levelStep;
+				bpf += ((s[i] * level - sat) - (bpf * d + lpf)) * f;
+				lpf += bpf * f + 1.0e-7f;
+				nbpf += ((lpf - nbpf) * d - nlpf) * f;
+				nlpf += nbpf * f;
+				const float yc = __builtin_fmaxf(__builtin_fminf(nlpf, 4.f), -4.f);
+				sat = yc * (0.13335f - (0.13335f * 0.125f) * __builtin_fabsf(yc));
+				const float y = nlpf - dc;
+				dc += y * kDcCoef;
+				amp += ampStep;
+				const float v = y * amp;
+				if (OUT == 3) {
+					outL[i] += static_cast<int32_t>(v * gl);
+					outR[i] += static_cast<int32_t>(v * gr);
+				}
+				else {
+					const int32_t x = static_cast<int32_t>(v);
+					outL[i] += x;
+					if (OUT == 2) {
+						outR[i] += x;
+					}
+				}
+			};
+			for (; m >= 2; m -= 2, s += 2, outL += 2, outR += 2) {
+				one(0);
+				one(1);
+			}
+			if (m > 0) {
+				one(0);
+				s++, outL++, outR++;
+			}
+		}
+		l = {bpf, lpf, nbpf, nlpf, sat, dc};
+		w_ = wTarget_;
+	}
+
 	/// Coefficients for one sample: the stages' frequencies (2 pi fc / fs, clamped for stability)
 	struct Coefs {
 		float f, fn;

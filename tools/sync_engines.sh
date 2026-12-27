@@ -56,6 +56,7 @@ for v in ('wave', 'saw', 'square'):
     s = s.replace('const float* ' + v + ' = wavetables::', 'const Wavetable ' + v + ' = wavetables::')
 p.write_text(s)
 P
+cp bench/src/dsp/drum_synth/bruno106.cpp $T/dsp/drum_synth/   # (BRUNO106 with the FM-1's own loop)
 python3 tools/eng_fm1_paths.py
 python3 tools/eng_fm1_settings.py
 # the filters' base without double maths (the FM-1 has no unit for it): the same numbers
@@ -70,3 +71,4 @@ for f in ('bench/src_eng/dsp/filter/filter.h', 'bench/src_filter/dsp/filter/filt
         s = s.replace(a, b)
     p.write_text(s)
 Q
+python3 tools/eng_fm1_through.py

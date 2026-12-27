@@ -42,6 +42,7 @@ inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
 uint32_t eng_epoch = 1;  ///< moves with every setup: an engine looks at its patch again (tools/eng_fm1_settings.py)
 uint32_t eng_alt = 15;   ///< the engines' own ways through on this machine (tools/eng_fm1_paths.py): the same sound
 bool eng_reseed = false;
+float* eng_raw = nullptr; ///< (tools/eng_fm1_through.py)
 
 #ifdef TRIBE_PROF // (FM-1 speed work) where a running kit's time goes: console tribeprof
 extern "C" uint32_t bribe_ticks(void);
@@ -444,7 +445,7 @@ bool sawsLean() { return !asDeluge || bribe_lean; }
 #endif
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 extern "C" uint32_t bribe_ticks(void);
-uint32_t spent[6], laps, mostEvent, mostHalf;
+uint32_t spent[6], laps, mostEvent, mostHalf, onSpent[6], onFrom, onCount; ///< (onSpent: a note's start: finding its voice, LFOs and filters, cables, envelopes, pitch, the engine)
 #define LAP_START uint32_t lapAt = bribe_ticks()
 #define LAP(k) do { const uint32_t t_ = bribe_ticks(); spent[k] += t_ - lapAt; lapAt = t_; } while (0)
 #elif defined(BRIBE_FM1) && defined(TRIBE_PROF) // (the kit's rows only: tribe_lap, console tribeprof)
@@ -533,6 +534,8 @@ template <class Get, class Set> void glideOn(Glide (&glides)[kGlides], uint32_t 
 template <bool B, class T, class F> struct Pick { using type = T; };
 template <class T, class F> struct Pick<false, T, F> { using type = F; };
 
+int32_t plains[3][LOCALS]; ///< Each synth track's finals with no cables: what a new voice starts from, so a note works out only its cables
+
 // --- A sound: a track, or a kit row ----------------------------------------------------------------------------------
 
 /// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
@@ -555,9 +558,10 @@ template <bool kTribe> struct Snd {
 	uint32_t held[4];
 	uint8_t lastVelocity;
 	bool loaded;
-	bool plainKnown; ///< A kit row: its one voice's uncabled finals are current (knobTo() keeps them; setup(), reset() not)
+	bool plainKnown; ///< The uncabled finals are current (knobTo() keeps them; setup(), reset() not): a kit row's in its one voice, a synth's in plains
 	bool leaving; ///< A kit row the Deluge took back: its notes ring out, then it's unloaded
 	uint8_t loadedGeneration;
+	uint8_t self; ///< Which track it is (plains)
 	typename Pick<kTribe, Voice[1], Voice*>::type voices;
 	typename Pick<kTribe, OscT[1], OscT*>::type oscs;
 	typename Pick<kTribe, Filters[1], Filters*>::type filters;
@@ -636,18 +640,19 @@ INLINE bool unread(int p) const {
 }
 void patchAll(Voice& v) {
 	// A kit row's one voice has its uncabled params from knobTo() already (a hit needs only its cables worked out again)
-	if (!(kTribe && plainKnown))
+	if (!plainKnown)
 		for (int p = 0; p < LOCALS; p++)
 			if (!unread(p))
-				v.final[p] = finalOf(p, combine(v, p, nullptr));
+				(kTribe ? v.final : plains[self])[p] = finalOf(p, combine(v, p, nullptr));
+	plainKnown = true;
+	if constexpr (!kTribe)
+		__builtin_memcpy(v.final, plains[self], sizeof v.final);
 	rangesFor(v);
 	for (int i = P.ranges; i < P.groups; i++) {
 		const int p = group[i].to & 0xFF;
 		if (!unread(p))
 			v.final[p] = finalOf(p, combine(v, p, &group[i]));
 	}
-	if constexpr (kTribe)
-		plainKnown = true;
 }
 void patch(Voice& v, uint32_t changed) {
 	changed &= P.sourcesUsed;
@@ -906,6 +911,76 @@ static void filterRun(Channel& f, float* s, int32_t n, bool stereo) {
 	f.g1 = f.g1To;
 	f.invDen = f.invDenTo;
 }
+/// An oscillator's samples s through its level, the filter, the voice's level and into the mix, in one pass: filterRunOne()
+/// with the loops either side of it. This chip takes 2 cycles for a sum, 2 for a load and about 7 for a turn of a loop, so
+/// the constants are folded together until few are left, and two samples go through a turn. OUT: 1 l only, 2 both alike,
+/// 3 by gl and gr. amp moves by its step every sample, before it
+template <int OUT>
+static INLINE void filterIntoRun(ir::State& st, const float* s, int32_t m, float g, float invDen, const ir::Fixed& f, float level,
+                                 float amp, float ampStep, float gl, float gr, int32_t* l, int32_t* r) {
+	float s0 = st.s0, s1 = st.s1, s2 = st.s2, s3 = st.s3;
+	uint32_t seed = st.seed ^ 0x80000000u; // (the same run of numbers, read as signed: -1 to 1 with no sum)
+	const float inFb = f.inRatio * f.kFb, ota = f.k * f.invKFb * invDen;
+	const float hiss = f.noise * inFb * (1.f / 2147483648.f), feed = (1.f - g) * f.kFb;
+	const float direct = ir::kDirectGain * invDen / inFb, soft = ota * (1.f / 9.f), knee = ota * (8.f / 3.f);
+	level *= inFb;
+	const auto one = [&](int32_t i) __attribute__((always_inline)) {
+		seed = seed * 196314165u + 907633515u;
+		const float x = s[i] * level + (float)(int32_t)seed * hiss;
+		const float dd = __builtin_fmaxf(__builtin_fminf(x - (((s0 * g + s1) * g + s2) * g + s3) * feed, 3.f), -3.f);
+		const float u = x * direct + dd * (soft + knee / (3.f + dd * dd)); // dd (27 + dd dd) / (27 + 9 dd dd)
+		const float d0 = g * (u - s0), y1 = s0 + d0;
+		s0 = y1 + d0;
+		const float d1 = g * (y1 - s1), y2 = s1 + d1;
+		s1 = y2 + d1;
+		const float d2 = g * (y2 - s2), y3 = s2 + d2;
+		s2 = y3 + d2;
+		const float d3 = g * (y3 - s3), y4 = s3 + d3;
+		s3 = y4 + d3;
+		amp += ampStep;
+		const float y = y4 * amp;
+		if (OUT == 3) {
+			l[i] += (int32_t)(y * gl);
+			r[i] += (int32_t)(y * gr);
+		}
+		else {
+			const int32_t v = (int32_t)y;
+			l[i] += v;
+			if (OUT == 2)
+				r[i] += v;
+		}
+	};
+	for (; m >= 2; m -= 2, s += 2, l += 2, r += 2) {
+		one(0);
+		one(1);
+	}
+	if (m)
+		one(0);
+	st.s0 = s0, st.s1 = s1, st.s2 = s2, st.s3 = s3;
+	st.seed = seed ^ 0x80000000u;
+}
+template <int OUT>
+static void filterInto(Channel& f, float* s, int32_t n, float level, float levelStep, float amp, float ampStep, float gl,
+                       float gr, int32_t* l, int32_t* r) {
+	const float inv = 1.f / (float)n, out = f.outGain * ir::kOutGain;
+	const float dg = (f.g1To - f.g1) * inv, dd = (f.invDenTo - f.invDen) * inv;
+	const int32_t run = (dg != 0.f || dd != 0.f) ? ir::kParRun : n;
+	if (levelStep != 0.f) { // (seldom)
+		for (int32_t i = 0; i < n; i++)
+			s[i] *= level += levelStep;
+		level = 1.f;
+	}
+	level *= f.inGain, amp *= out, ampStep *= out;
+	f.l.s0 += 1e-20f;
+	for (int32_t done = 0; done < n; done += run) {
+		const int32_t m = std::min(run, n - done);
+		const float mid = (float)done + 0.5f * (float)(m + 1);
+		const float g1 = f.g1 + dg * mid, invDen = f.invDen + dd * mid, at = (float)done;
+		filterIntoRun<OUT>(f.l, s + done, m, g1, invDen, f.fixed, level, amp + ampStep * at, ampStep, gl, gr, l + done, r + done);
+	}
+	f.g1 = f.g1To;
+	f.invDen = f.invDenTo;
+}
 void filterBlock(Channel& f, float* s, int32_t n, bool stereo) {
 	if (f.dry < 0.001f) {
 		filterRun(f, s, n, stereo);
@@ -965,12 +1040,18 @@ int32_t expressionNow(int i) { return shlSat(monoExpression[i] >> 1, 1); }
 
 #if defined(TRIBE_PROF)
 #define ON_LAP(k) if constexpr (kTribe) { const uint32_t t = bribe_ticks(); tribe_prof_on[k] += t - onAt; onAt = t; }
+#elif defined(BRIBE_FM1) && BRIBE_PROFILE
+#define ON_LAP(k) if constexpr (!kTribe) { const uint32_t t = bribe_ticks(); onSpent[k] += t - onAt; onAt = t; }
 #else
 #define ON_LAP(k)
 #endif
 void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 #if defined(TRIBE_PROF)
 	uint32_t onAt = kTribe ? bribe_ticks() : 0;
+#elif defined(BRIBE_FM1) && BRIBE_PROFILE
+	uint32_t onAt = bribe_ticks();
+	if (!kTribe)
+		onSpent[0] += onAt - onFrom, onCount++;
 #endif
 	v.note = (uint8_t)note;
 	v.noteCode = (int16_t)note;
@@ -1031,6 +1112,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		oscs[slot * P.unison + u].playing = true;
 		oscs[slot * P.unison + u].trigger = true;
 	}
+	ON_LAP(5)
 	setPitch(v, slot);
 	ON_LAP(4)
 	v.ignoredOff = false;
@@ -1114,6 +1196,9 @@ int acquire() {
 }
 
 void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+	onFrom = bribe_ticks();
+#endif
 	const int slots = slotCount();
 	int reuse = -1, legato = -1;
 	if (P.polyphony != POLY || kTribe) // (a kit row on a drum engine: one voice, struck again)
@@ -1421,12 +1506,20 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 	return true;
 }
 /// An engine's voice (dsynth::Voice), filters included: a block into oscOut, stereo if wide. False if it made nothing
-bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool wide, bool& ended) {
+bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool wide, bool& ended, int* through) {
 	if (value[OSC_A_VOLUME] == kMin)
 		return false;
+	// A synth engine's samples as they come, in chunk, when what's left can go in one pass (or the ladder's)
+	int whole = 0;
+	if constexpr (!kTribe) {
+		const deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
+		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
+		if (!wide && P.unison == 1 && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
+			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2 : 0;
+	}
 	int32_t* const x = kTribe ? rowBuffer : synthBuffer;
 	int32_t* const part = x + 2 * kBlock;
-	const int32_t count = wide ? 2 * n : n;
+	const int32_t count = whole ? 0 : wide ? 2 * n : n;
 	for (int32_t i = 0; i < count; i++)
 		x[i] = 0;
 	dsynth::DrumControls controls;
@@ -1461,8 +1554,11 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 				x[2 * i + 1] += (int32_t)((uint32_t)mul(part[i], r) << 2);
 			}
 		}
-		else
+		else {
+			if (whole)
+				eng_raw = chunk;
 			e.render(patch, controls, x, n, inc, v.oscLevel, oscStep);
+		}
 		if (P.drum && e.finished())
 			ended = true;
 	}
@@ -1470,6 +1566,15 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		dsynth::broog::filterFm.numSamples = 0;
 		return false;
 	}
+	if constexpr (!kTribe)
+		if (whole) {
+			if (whole == 4)
+				bribe_filter::leanLadder(filters[slot].fs(), filters[slot].l, chunk, oscOut, n, (float)v.oscLevel, (float)oscStep);
+			else
+				*through = whole;
+			dsynth::broog::filterFm.numSamples = 0;
+			return true;
+		}
 	throughFilters(v, slot, x, n, wide);
 	return true;
 }
@@ -1680,6 +1785,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	LAP(1); // levels, filter settings
 	bool first = true; ///< Nothing in oscOut yet
 	bool ended = false; ///< Its drum voice has died away
+	int through = 0; ///< The rest of it in one pass: 1 BRUNO106's (filterInto()), 2 BROPHET's, 3 no filter. 2 and 3 from chunk
 	KitSink* tail = nullptr; ///< A kit row's voice into the kit from oscOut (KitSink), after its filters
 	if (P.engine) {
 		if constexpr (kTribe)
@@ -1690,10 +1796,10 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 				v.oscLevel2 = oscLevel2;
 			}
 			else
-				first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended);
+				first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended, &through);
 		}
 		else
-			first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended);
+			first = !engineBlock(v, slot, pitch, oscStep, n, wide, ended, nullptr);
 	}
 	else if constexpr (kTribe) {
 #ifdef TRIBE_PROF
@@ -1717,6 +1823,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 #endif
 	}
 	else if (value[OSC_A_VOLUME] != kMin) {
+		through = lpf && !wide && v.filter.dry < 0.001f;
 		const osc::Settings set = settingsFor(v);
 		for (int u = 0; u < P.unison; u++) {
 			OscT& o = oscs[slot * P.unison + u];
@@ -1731,8 +1838,16 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 				osc::trigger(o.v, knob(control(v, MOD1_FEEDBACK)), slopSeed);
 			}
 			LAP(1);
-			osc::render(o.v, set, inc, chunk, n);
+			float* const to = through && first ? oscOut : chunk;
+			osc::render(o.v, set, inc, to, n);
 			LAP(2);
+			if (through) { // (its level comes with the filter)
+				if (!first)
+					for (int32_t i = 0; i < n; i++)
+						oscOut[i] += chunk[i];
+				first = false;
+				continue;
+			}
 #if BRIBE_NANLOG
 			for (int32_t i = 0; i < n; i++)
 				if (badF(chunk[i]) || chunk[i] > 100.f || chunk[i] < -100.f) {
@@ -1770,6 +1885,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	if (first)
 		for (int32_t i = 0; i < (wide ? 2 * n : n); i++)
 			oscOut[i] = 0.f;
+	const float oscLevelWas = (float)v.oscLevel;
 	v.oscLevel = oscLevel;
 	LAP(3); // the last of the oscillator's level
 #if BRIBE_NANLOG
@@ -1784,7 +1900,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 				break;
 			}
 #endif
-	if (lpf)
+	if (lpf && !through)
 		filterBlock(v.filter, oscOut, n, wide);
 #if BRIBE_NANLOG
 	if (lpf && bribe_nan[0] == seenWas && (badF(v.filter.l.s0) || badF(v.filter.l.s3) || badF(v.filter.r.s0) || badF(v.filter.r.s3) || badF(v.filter.g1To) || badF(v.filter.invDenTo))) {
@@ -1805,6 +1921,37 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	constexpr float kUnit = 1.f / 2147483648.f;
 	float amp = (float)v.level * kUnit;
 	const float ampStep = (float)step * kUnit;
+	if (through) {
+		const float in = oscLevelWas, inStep = (float)oscStep, gl = (float)l * (1.f / 1073741824.f), gr = (float)r * (1.f / 1073741824.f);
+		if constexpr (!kTribe) {
+			if (through == 2) {
+				auto& brophet = filters[slot].fs().lpfilter.brophet;
+				pan ? brophet.template into<3>(chunk, n, in, inStep, amp, ampStep, gl, gr, outL, outR)
+				: stereo ? brophet.template into<2>(chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outR)
+				         : brophet.template into<1>(chunk, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+			}
+			if (through == 3) {
+				float lv = in, a = amp;
+				for (int32_t i = 0; i < n; i++) {
+					lv += inStep, a += ampStep;
+					const float y = chunk[i] * lv * a;
+					outL[i] += pan ? (int32_t)(y * gl) : (int32_t)y;
+					if (stereo)
+						outR[i] += pan ? (int32_t)(y * gr) : (int32_t)y;
+				}
+			}
+		}
+		if (through == 1)
+			pan ? filterInto<3>(v.filter, oscOut, n, in, inStep, amp, ampStep, gl, gr, outL, outR)
+			: stereo ? filterInto<2>(v.filter, oscOut, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outR)
+			         : filterInto<1>(v.filter, oscOut, n, in, inStep, amp, ampStep, 1.f, 1.f, outL, outL);
+		v.level = level;
+		LAP(5);
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+		laps += n;
+#endif
+		return !over && !ended;
+	}
 	if (tail) { // (wide and pan are off: tail asks for neither)
 		tail->used = true;
 		if (tail->pan)
@@ -2117,6 +2264,8 @@ void knobTo(int p, int32_t to) {
 	const int32_t now = finalOf(p, combine(voices[0], p, nullptr));
 	for (Voice& v : all())
 		v.final[p] = now;
+	if constexpr (!kTribe)
+		plains[self][p] = now;
 }
 
 
@@ -2567,6 +2716,16 @@ static struct { uint32_t from, eventTime; } passes[kTracks];
 static uint32_t kitFrom, acidFrom; ///< The other core's two
 extern "C" int bribe_voices(void) { return tracks[0].count() + tracks[1].count() + tracks[2].count(); }
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
+#if defined(BRIBE_FM1) && BRIBE_PROFILE
+extern "C" uint32_t bribe_on_spent(int k) { // ns a note start, since last asked
+	const uint32_t r = onCount ? (uint32_t)((uint64_t)onSpent[k] * 1000u / 24u / onCount) : 0;
+	onSpent[k] = 0;
+	if (k == 5)
+		onCount = 0;
+	return r;
+}
+extern "C" uint32_t bribe_sizes(int k) { return k == 0 ? sizeof(polyVoices[0].voices[0]) : k == 1 ? sizeof(Filters) : sizeof(dsynth::Voice); }
+#endif
 extern "C" uint32_t bribe_spent(int k) { // ps per voice and sample in each part of the work, since last asked
 	if (k >= 6) { // ns: the longest event, the longest half
 		uint32_t& m = (k == 6) ? mostEvent : mostHalf;
@@ -2602,6 +2761,7 @@ extern "C" void bribe_reset(int likeDeluge) {
 	give(tracks[POLY_B], polyVoices[1]);
 	give(tracks[LEAD], leadVoices);
 	for (Bruno& track : tracks) {
+		track.self = (uint8_t)(&track - tracks);
 		track.reset();
 		track.most = kPlaying;
 	}

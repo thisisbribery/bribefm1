@@ -343,6 +343,14 @@ static void con_status(void)
         con_kv("ps_osc_level", (int32_t)bribe_spent(3));
         con_kv("ps_filter", (int32_t)bribe_spent(4));
         con_kv("ps_mix", (int32_t)bribe_spent(5));
+        {
+            extern uint32_t bribe_on_spent(int k), bribe_sizes(int k);
+            static const char* const on[6] = {"on_find_ns", "on_lfo_filters_ns", "on_cables_ns", "on_env_ns", "on_pitch_ns", "on_engine_ns"};
+            for (int k = 0; k < 6; k++)
+                con_kv(on[k], (int32_t)bribe_on_spent(k));
+            for (int k = 0; k < 3; k++)
+                con_kv("size", (int32_t)bribe_sizes(k));
+        }
 #endif
     }
 #endif

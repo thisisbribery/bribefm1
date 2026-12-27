@@ -39,6 +39,7 @@ extern "C" const int8_t drumSynthTransientData[deluge::dsp::drum_synth::kNumTran
 // The Deluge's 256-point sine, from util/lookuptables. Declared here rather than through util/waves.h so this file
 // stays free of the GUI headers that waves.h drags in, and can be unit tested on its own.
 extern bool eng_reseed;
+extern float* eng_raw; ///< the caller takes the next block as it comes from the engine (set to null once it's there)
 extern const int16_t sineWaveSmall[];
 // The envelope rates, also from util/lookuptables
 extern const int32_t releaseRateTable64[65];
@@ -1986,6 +1987,18 @@ namespace {
 /// is q31_from_float(chunk * amplitude / 2^31), both saturating.
 void addFloatChunk(int32_t* out, const float* chunk, int32_t n, int32_t& amplitude, int32_t amplitudeIncrement) {
 	int32_t i = 0;
+	for (; i + 4 <= n; i += 4, out += 4, chunk += 4) { // (one at a time here, four to a turn of the loop)
+		for (int32_t k = 0; k < 4; k++) {
+			amplitude += amplitudeIncrement;
+			out[k] = add_saturate(out[k], (int32_t)(chunk[k] * static_cast<float>(amplitude)));
+		}
+	}
+	for (; i < n; i++) {
+		amplitude += amplitudeIncrement;
+		*out = add_saturate(*out, (int32_t)(*chunk++ * static_cast<float>(amplitude)));
+		out++;
+	}
+	return;
 	if (n >= 8) {
 		const int32x4_t step8 = vdupq_n_s32(amplitudeIncrement * 8);
 		int32x4_t ampsA = {amplitude + amplitudeIncrement, amplitude + amplitudeIncrement * 2,
@@ -2167,6 +2180,11 @@ void Voice::renderBrophet(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const
 		pitchKnown_ = true;
 	}
 	const brophet::Pitch pitch{brophetPitch_[0], brophetPitch_[1]};
+	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
+		eng_raw = nullptr;
+		brophet::render(xia_.brophet, s, pitch, env, to, numSamples);
+		return;
+	}
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		brophet::render(xia_.brophet, s, pitch, env, chunk.data(), n);
@@ -2431,6 +2449,14 @@ void Voice::renderBroog(const std::array<uint8_t, Patch::NUM_PARAMS>& p, const D
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
+	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
+		eng_raw = nullptr;
+		broog::render(xia_.broog, s, basePhaseIncrement, to, numSamples, fmOut);
+		if (fmOut != nullptr) {
+			fm.numSamples = numSamples;
+		}
+		return;
+	}
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		broog::render(xia_.broog, s, basePhaseIncrement, chunk.data(), n,
@@ -2509,6 +2535,11 @@ void Voice::renderBrash101(const std::array<uint8_t, Patch::NUM_PARAMS>& p, cons
 	std::array<float, kChunk> chunk;
 	int32_t* out = buffer;
 	int32_t remaining = numSamples;
+	if (float* const to = eng_raw; to != nullptr && numSamples <= 64) {
+		eng_raw = nullptr;
+		brash101::render(xia_.brash101, s, basePhaseIncrement, to, numSamples);
+		return;
+	}
 	while (remaining > 0) {
 		const int32_t n = std::min(remaining, kChunk);
 		brash101::render(xia_.brash101, s, basePhaseIncrement, chunk.data(), n);
