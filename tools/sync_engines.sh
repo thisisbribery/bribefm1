@@ -74,6 +74,8 @@ Q
 python3 tools/eng_fm1_through.py
 python3 tools/eng_fm1_lxr.py
 python3 tools/eng_fm1_cyc.py
+python3 tools/eng_fm1_lxr2.py
+python3 tools/eng_fm1_cyc2.py
 python3 tools/eng_fm1_sat15.py
 python3 tools/eng_fm1_303.py
 python3 tools/eng_fm1_gin.py
