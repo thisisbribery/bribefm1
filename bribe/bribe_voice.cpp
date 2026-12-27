@@ -535,8 +535,8 @@ template <class T, class F> struct Pick<false, T, F> { using type = F; };
 
 // --- A sound: a track, or a kit row ----------------------------------------------------------------------------------
 
-template <bool kTribe, int kSlotsN, int kOscsN> struct Snd {
-	static constexpr int kSlots = kSlotsN, kOscs = kOscsN;
+/// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
+template <bool kTribe> struct Snd {
 	using OscT = typename Pick<kTribe, TribeOsc, Osc>::type;
 	Patch P;
 	Cable cable[kCables];
@@ -558,17 +558,19 @@ template <bool kTribe, int kSlotsN, int kOscsN> struct Snd {
 	bool plainKnown; ///< A kit row: its one voice's uncabled finals are current (knobTo() keeps them; setup(), reset() not)
 	bool leaving; ///< A kit row the Deluge took back: its notes ring out, then it's unloaded
 	uint8_t loadedGeneration;
-	Voice voices[kSlots];
-	OscT oscs[kOscs];
-	Filters filters[kSlots];
+	typename Pick<kTribe, Voice[1], Voice*>::type voices;
+	typename Pick<kTribe, OscT[1], OscT*>::type oscs;
+	typename Pick<kTribe, Filters[1], Filters*>::type filters;
+	int slotsHere, oscsHere; ///< A track's: how many it has of them
+	INLINE int slots() const { return kTribe ? 1 : slotsHere; }
+	std::span<Voice> all() { return {&voices[0], (size_t)slots()}; }
+	std::span<const Voice> all() const { return {&voices[0], (size_t)slots()}; }
 	int most;     ///< Voices before the oldest makes way
 	uint32_t struck; ///< A kit row's: when its last hit came, in hits of the kit
 	bool monoOut; ///< The stream has one channel for it: the Deluge does its pan
 	uint32_t voiceTicks; ///< What one of its voices takes a half, about (ticks). 0 not known yet
-	float oscOut[kBlock * 2];
-	float chunk[kBlock];
-	float dryOut[kBlock * 2];
-	float scratch[kBlock];
+	// Only for the block being made: the tracks have the same ones, and so do the rows (a core each)
+	static float oscOut[kBlock * 2], chunk[kBlock], dryOut[kBlock * 2], scratch[kBlock];
 	alignas(8) uint8_t drumPatch[sizeof(dsynth::Patch)]; ///< P.drumBytes as the engines take them
 	Glide glides[kGlides];
 	uint32_t knobAt[PARAMS];
@@ -1037,7 +1039,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 }
 static bool fading(const Voice& v) { return v.env[0].state >= FAST_RELEASE && v.env[0].fastRate >= kSoftCull; }
 static uint32_t rating(const Voice& v) { return ((uint32_t)v.env[0].state << 24) + ((0u - v.env[0].entered) & 0xFFFFFFu); }
-int slotCount() { return std::min<int>(kSlots, kOscs / P.unison); }
+int slotCount() { return kTribe ? 1 : std::min<int>(slotsHere, oscsHere / P.unison); }
 
 int32_t placeInStereo(int note) { // nextVoiceSpreadPan()
 	constexpr int32_t kFull = 1073741824;
@@ -1213,7 +1215,7 @@ void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
 }
 /// Every note let go, as their note offs would (a kit row going back to the Deluge: its tails stay ours)
 void letRing() {
-	for (Voice& v : voices)
+	for (Voice& v : all())
 		if (v.used && v.started)
 			letGo(v);
 		else
@@ -1222,7 +1224,7 @@ void letRing() {
 		h = 0;
 }
 void silence() {
-	for (Voice& v : voices)
+	for (Voice& v : all())
 		v.used = false;
 	for (uint32_t& h : held)
 		h = 0;
@@ -1851,7 +1853,7 @@ bool lpfOn() const { return P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFF
 /// A kit row whose voice will go straight into the kit (KitSink: renderVoice()'s tail), so it needs no clear buffers
 bool goesDirect() const {
 	const bool voicePan = P.panCabled || P.spread;
-	return kTribe && kSlots == 1 && !asDeluge && !voicePan && !P.wide;
+	return kTribe && !asDeluge && !voicePan && !P.wide;
 }
 /// Adds n (up to kBlock) frames of every voice
 void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullptr) {
@@ -1872,14 +1874,14 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 		sink->pan = !voicePan && pan;
 		if (sink->pan)
 			panTo(pan, sink->panL, sink->panR);
-		if (kSlots != 1)
+		if (!kTribe)
 			sink = nullptr;
 	}
 	bool any = false;
 	uint32_t after = 0; // (in the order they were played, as the Deluge has them)
 	for (;;) {
 		int next = -1;
-		for (int s = 0; s < kSlots; s++)
+		for (int s = 0; s < slots(); s++)
 			if (voices[s].used && voices[s].order >= after && (next < 0 || voices[s].order < voices[next].order))
 				next = s;
 		if (next < 0)
@@ -2090,7 +2092,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	plainKnown = false;
 	loaded = true;
 	loadedGeneration = b[0];
-	for (Voice& v : voices) {
+	for (Voice& v : all()) {
 		if (v.used) {
 			patchAll(v);
 			setPitch(v, (int)(&v - voices));
@@ -2113,7 +2115,7 @@ void knobTo(int p, int32_t to) {
 			return;
 		}
 	const int32_t now = finalOf(p, combine(voices[0], p, nullptr));
-	for (Voice& v : voices)
+	for (Voice& v : all())
 		v.final[p] = now;
 }
 
@@ -2174,7 +2176,7 @@ void run(uint8_t type, const uint8_t* b) {
 		tickInverse = get32(b + 10);
 		break;
 	case BRIBE_CHOKE: // another row's hit (SoundDrum::choke() there)
-		for (Voice& v : voices)
+		for (Voice& v : all())
 			if (v.used) {
 				if (v.started)
 					v.env[0].release(FAST_RELEASE);
@@ -2215,7 +2217,7 @@ void reset() {
 /// Fades the note that's furthest gone
 void shed() {
 	Voice* worst = nullptr;
-	for (Voice& v : voices)
+	for (Voice& v : all())
 		if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
 			worst = &v;
 	if (worst) {
@@ -2226,18 +2228,32 @@ void shed() {
 }
 int count() const {
 	int n = 0;
-	for (const Voice& v : voices)
+	for (const Voice& v : all())
 		n += v.used;
 	return n;
 }
 };
-using Bruno = Snd<false, kSlots, kOscs>;
-BIG Bruno bruno; ///< The track in stereo
-BIG Bruno second; ///< The one with a single channel
-constexpr int kRows = 8;
-using Row = Snd<true, 1, 1>;
-BIG Row rows[kRows]; ///< A kit's rows
+using Bruno = Snd<false>;
+#define SCRATCH(T) template <> float T::oscOut[kBlock * 2]{}; template <> float T::chunk[kBlock]{}; template <> float T::dryOut[kBlock * 2]{}; template <> float T::scratch[kBlock]{};
+constexpr int kTracks = 3;
+enum { POLY_A, LEAD, POLY_B }; ///< Their events' slots, halved (bribe.h): two in stereo, and a mono or legato sound on one channel
+BIG Bruno tracks[kTracks];
+template <int kSlotsN, int kOscsN> struct Voices { Voice voices[kSlotsN]; Osc oscs[kOscsN]; Filters filters[kSlotsN]; };
+BIG Voices<kSlots, kOscs> polyVoices[2];
+BIG Voices<2, 8> leadVoices; ///< (its one note, struck again, and up to 4 oscillators in unison)
+template <int kSlotsN, int kOscsN> void give(Bruno& track, Voices<kSlotsN, kOscsN>& v) {
+	track.voices = v.voices, track.oscs = v.oscs, track.filters = v.filters;
+	track.slotsHere = kSlotsN, track.oscsHere = kOscsN;
+}
+constexpr int kRows = 16;
+using Row = Snd<true>;
+BIG Row rows[kRows]; ///< The rows of a kit, or of two
+SCRATCH(Bruno)
+SCRATCH(Row)
+uint8_t rowKit[kRows]; ///< Which kit each is in: 0 or 1
 int32_t postReverbWas[kRows];
+/// Whether a message's row byte means this one: its number, 64 + a kit for all of that kit's, 127 for all
+INLINE bool meant(uint8_t b, int k) { return b == k || b == 127 || (b >= 64 && b - 64 == rowKit[k]); }
 uint8_t kitGeneration;
 uint32_t sampleTime; ///< Now, on the Deluge's clock as the events have it
 
@@ -2415,9 +2431,9 @@ static void take(uint8_t b) {
 			rx.left = 5;
 			rx.state = 9;
 		}
-		else if (b == BRIBE_MSG_SETUP || b == BRIBE_MSG_SETUP_2) {
+		else if (b == BRIBE_MSG_SETUP || b == BRIBE_MSG_SETUP_2 || b == BRIBE_MSG_SETUP_B) {
 			rx.to = 1;
-			put(b == BRIBE_MSG_SETUP ? BRIBE_SETUP : BRIBE_SETUP | 0x20);
+			put(b == BRIBE_MSG_SETUP ? BRIBE_SETUP : b == BRIBE_MSG_SETUP_2 ? BRIBE_SETUP | 0x20 : BRIBE_SETUP | 0x40);
 			rx.lengthAt = ringAt;
 			ringAt += 2;
 			rx.length = 0;
@@ -2435,12 +2451,12 @@ static void take(uint8_t b) {
 	case 8:
 		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
 		// here (a SETUP without its length was 32 KB copied over whatever comes after a buffer), or the message ends
-		if (b >= 0x40 || (b & 15) > BRIBE_MARK || ((b & 15) == BRIBE_TIME && b != BRIBE_TIME)) {
+		if (b >= 0x50 || (b & 15) > BRIBE_MARK || ((b & 15) == BRIBE_TIME && b != BRIBE_TIME)) {
 			drop();
 			rx.state = 0;
 			return;
 		}
-		rx.to = (b & 15) == BRIBE_TIME ? 3 : ((b >> 4) & 1) ? 2 : 1;
+		rx.to = (b & 15) == BRIBE_TIME ? 3 : ((b >> 4) & 1) ? 2 : 1; // (1 a row's, 3 the 303's)
 		put(b);
 		rx.left = kBytes[b & 15] + ((b >> 4) == 1 ? 1 : 0); // (a kit's: its row first)
 		rx.state = 9;
@@ -2547,9 +2563,9 @@ static void clockAdvance(uint32_t n) {
 }
 
 /// How far each of this core's tracks has read the ring, and the time its events there are at
-static struct { uint32_t from, eventTime; } passes[2];
+static struct { uint32_t from, eventTime; } passes[kTracks];
 static uint32_t kitFrom, acidFrom; ///< The other core's two
-extern "C" int bribe_voices(void) { return bruno.count() + second.count(); }
+extern "C" int bribe_voices(void) { return tracks[0].count() + tracks[1].count() + tracks[2].count(); }
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 extern "C" uint32_t bribe_spent(int k) { // ps per voice and sample in each part of the work, since last asked
 	if (k >= 6) { // ns: the longest event, the longest half
@@ -2571,8 +2587,9 @@ extern "C" int bribe_most(void) {
 	mostVoices = 0;
 	return n;
 }
-extern "C" uint32_t bribe_generation(void) { return bruno.loaded ? bruno.loadedGeneration : 0; }
-extern "C" uint32_t bribe_second_generation(void) { return second.loaded ? second.loadedGeneration : 0; }
+extern "C" uint32_t bribe_generation(void) { return tracks[POLY_A].loaded ? tracks[POLY_A].loadedGeneration : 0; }
+extern "C" uint32_t bribe_second_generation(void) { return tracks[LEAD].loaded ? tracks[LEAD].loadedGeneration : 0; }
+extern "C" uint32_t bribe_b_generation(void) { return tracks[POLY_B].loaded ? tracks[POLY_B].loadedGeneration : 0; }
 extern "C" uint32_t bribe_303_generation(void) { return acid303.loaded ? acid303.generation : 0; }
 extern "C" uint32_t bribe_late(uint32_t* worst) {
 	*worst = clk.worst;
@@ -2581,20 +2598,25 @@ extern "C" uint32_t bribe_late(uint32_t* worst) {
 extern "C" int32_t bribe_margin(void) { return clk.margin; }
 extern "C" void bribe_reset(int likeDeluge) {
 	asDeluge = likeDeluge;
-	bruno.reset();
-	second.reset();
-	bruno.most = 8;
-	second.most = 8;
-	second.monoOut = true;
+	give(tracks[POLY_A], polyVoices[0]);
+	give(tracks[POLY_B], polyVoices[1]);
+	give(tracks[LEAD], leadVoices);
+	for (Bruno& track : tracks) {
+		track.reset();
+		track.most = kPlaying;
+	}
+	tracks[LEAD].monoOut = true;
 	stateCount = 1;
 	slopSeed = 0x6A09E667u;
 	noiseState = 380116160u;
 	clk.set = false;
 	ringFrom = clk.seen = ringTo;
-	passes[0].from = passes[1].from = ringTo;
+	for (auto& pass : passes)
+		pass.from = ringTo;
 	for (int k = 0; k < kRows; k++) {
 		rows[k].reset();
 		postReverbWas[k] = 0;
+		rowKit[k] = 0;
 	}
 	kitGeneration = 0;
 	acid303.clear();
@@ -2604,7 +2626,13 @@ extern "C" void bribe_reset(int likeDeluge) {
 uint32_t* bribe_noise() { return &noiseState; } // (harness/fm1voice)
 #endif
 /// Fades the note that's furthest gone: the FM-1 is running late
-extern "C" void bribe_shed(void) { (bruno.count() >= second.count() ? bruno : second).shed(); }
+extern "C" void bribe_shed(void) {
+	Bruno* most = &tracks[0];
+	for (Bruno& track : tracks)
+		if (track.count() > most->count())
+			most = &track;
+	most->shed();
+}
 
 // This core's time. A half is 1451 us; a note that would take it past kFull makes one of its own track's go
 constexpr uint32_t kHalfTicks = BRIBE_HALF * 544; ///< A frame is 544 ticks of the 24 MHz
@@ -2618,7 +2646,7 @@ static uint32_t coreTicks, coreCount; ///< The last half's, and the voices it ha
 static int32_t coreBegun;
 static uint32_t coreEvents; ///< The part of coreTicks that was notes starting and knobs: not again next half
 static int32_t coreRoom = kHalfTicks; ///< What this half may take: itself, and what's spare less how late it is
-uint32_t bribe_syn_worst[6]; ///< console kitstat, the slowest half of this core: ticks, the events' part, notes begun, voice blocks, the second track's ticks, the voices at its end
+uint32_t bribe_syn_worst[6]; ///< console kitstat, the slowest half of this core: ticks, the events' part, notes begun, voice blocks, the lead's and poly B's ticks, the voices at its end
 namespace {
 bool roomFor(uint32_t ticks) {
 	const int32_t with = (int32_t)(coreTicks - coreEvents + ticks) + coreBegun;
@@ -2635,7 +2663,7 @@ bool crowded() { return (int32_t)(coreTicks - coreEvents) + coreBegun + coreComi
 static uint32_t ticksNow() { return bribe_ticks(); }
 #else
 static uint32_t ticksNow() { return 0; }
-int32_t bribe_second_out[BRIBE_HALF];
+int32_t bribe_second_out[BRIBE_HALF], bribe_b_out[2][BRIBE_HALF];
 #endif
 static uint32_t kitBack; ///< The half being made, of bribe_out and bribe_kit_out
 extern "C" { uint32_t bribe_mark[2]; }
@@ -2749,11 +2777,12 @@ now:
 extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 #ifdef BRIBE_FM1
 	int32_t* const outM = bribe_out[kitBack][0];
+	int32_t *const outBL = bribe_out[kitBack][4], *const outBR = bribe_out[kitBack][5];
 #else
-	int32_t* const outM = bribe_second_out;
+	int32_t *const outM = bribe_second_out, *const outBL = bribe_b_out[0], *const outBR = bribe_b_out[1];
 #endif
 	for (uint32_t i = 0; i < n; i++)
-		outL[i] = outR[i] = outM[i] = 0;
+		outL[i] = outR[i] = outM[i] = outBL[i] = outBR[i] = 0;
 	const uint32_t began = ticksNow();
 	coreRoom = (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare);
 	const uint32_t to = ringTo;
@@ -2763,33 +2792,36 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 	coreBegun = 0;
 	bribe_mark[kitBack] = 0;
 	synEvents = synStarts = synBlocks = 0;
-	Bruno* const tracks[2] = {&bruno, &second};
-	uint32_t ticks[2];
-	for (uint32_t t = 0; t < 2; t++) {
+	int32_t* const outs[kTracks][2] = {{outL, outR}, {outM, outM}, {outBL, outBR}};
+	uint32_t ticks[kTracks];
+	for (uint32_t t = 0; t < kTracks; t++) {
 		const uint32_t at = ticksNow();
-		playTrack(*tracks[t], t, to, delay, t ? outM : outL, t ? outM : outR, n);
+		playTrack(tracks[t], t, to, delay, outs[t][0], outs[t][1], n);
 		ticks[t] = ticksNow() - at;
-		if (const int voices = tracks[t]->count()) { // (up at once, down slowly: the dearest halves are what counts)
+		if (const int voices = tracks[t].count()) { // (up at once, down slowly: the dearest halves are what counts)
 			const uint32_t one = ticks[t] / (uint32_t)voices;
-			uint32_t& known = tracks[t]->voiceTicks;
+			uint32_t& known = tracks[t].voiceTicks;
 			known = one > known ? known + (one - known) / 4 : known - (known - one) / 64;
 		}
 	}
 	BARRIER();
-	ringFrom = (int32_t)(passes[0].from - passes[1].from) < 0 ? passes[0].from : passes[1].from;
+	uint32_t least = passes[0].from;
+	for (const auto& pass : passes)
+		least = (int32_t)(pass.from - least) < 0 ? pass.from : least;
+	ringFrom = least;
 	clockAdvance(n);
 	coreTicks = ticksNow() - began;
 	coreEvents = std::min(synEvents, coreTicks);
 	coreCount = (uint32_t)bribe_voices();
 	if (coreTicks > bribe_syn_worst[0]) {
-		const uint32_t w[6] = {coreTicks, synEvents, synStarts, synBlocks, ticks[1], coreCount};
+		const uint32_t w[6] = {coreTicks, synEvents, synStarts, synBlocks, ticks[1] + ticks[2], coreCount};
 		std::copy(w, w + 6, bribe_syn_worst);
 	}
 	mostVoices = std::max<uint32_t>(mostVoices, coreCount);
 #if defined(BRIBE_FM1) && BRIBE_PROFILE
 	mostHalf = std::max(mostHalf, coreTicks);
 #endif
-	return bruno.loaded || second.loaded || acid303.loaded;
+	return tracks[0].loaded || tracks[1].loaded || tracks[2].loaded || acid303.loaded;
 }
 
 // --- A kit, on the other core ------------------------------------------------------------------------------------------
@@ -2798,10 +2830,10 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 // kit's own buffer before the kit's effects, and the send into its reverb.
 
 #ifdef BRIBE_FM1
-extern "C" { LOW int32_t bribe_out[2][4][BRIBE_HALF]; }
+extern "C" { LOW int32_t bribe_out[2][6][BRIBE_HALF]; }
 #endif
 extern "C" {
-int32_t bribe_kit_out[2][3][BRIBE_HALF]; ///< Left, right, reverb send: the half being made, the one going out (RAM: the pool is full)
+int32_t bribe_kit_out[2][5][BRIBE_HALF]; ///< Left, right, both kits' reverb send, the second kit's left, right: the half being made, the one going out (RAM: the pool is full)
 uint32_t bribe_kit_worst[5];              ///< The slowest half: its ticks, hits started, settings worked out, voices, blocks
 extern int bribe_kit_voices(void);
 }
@@ -2828,30 +2860,37 @@ static void kCopy(uint8_t* to, uint32_t at, uint32_t n) {
 	while (n--)
 		*to++ = kring[at++ & (kRing - 1)];
 }
-/// ROW: the row (127 every one), then its settings as SETUP; nothing more, it has no row there any more. One row going
+/// ROW: the row (meant(). With its settings, 16 more for the second kit's), then its settings as SETUP; nothing more, it has no row there any more. One row going
 /// back (a knob moved past what we can play) keeps its tails until they end, so the change is never a gap; all of them
 /// go at once (the kit going)
 static void rowSetup(const uint8_t* b, int32_t length) {
 	if (length < 1)
 		return;
+	if (length > 1) {
+		const int k = b[0] & (kRows - 1);
+		if (b[0] >= 2 * kRows)
+			return;
+		rowKit[k] = b[0] / kRows;
+		rows[k].leaving = false;
+		if (rows[k].setup(b + 1, length - 1))
+			kitGeneration = b[1];
+		return;
+	}
 	for (int k = 0; k < kRows; k++) {
-		if (b[0] != 127 && b[0] != k)
+		if (!meant(b[0], k))
 			continue;
-		if (length == 1 && b[0] != 127 && rows[k].loaded) {
+		if (b[0] < 64 && rows[k].loaded) {
 			rows[k].letRing();
 			rows[k].leaving = true;
 			continue;
 		}
 		rows[k].leaving = false;
-		if (length == 1)
-			rows[k].setup(b, 0);
-		else if (rows[k].setup(b + 1, length - 1))
-			kitGeneration = b[1];
+		rows[k].setup(b, 0);
 	}
 }
 static void rowEvent(uint8_t type, const uint8_t* b) {
 	for (int k = 0; k < kRows; k++)
-		if (b[0] == 127 || b[0] == k) {
+		if (meant(b[0], k)) {
 			rows[k].eventTime = kEventTime;
 			rows[k].run(type & 15, b + 1);
 		}
@@ -2950,11 +2989,11 @@ constexpr uint32_t kTight = kHalfTicks * 95 / 100 + kSpare * 6 / 10; ///< From w
 extern "C" void bribe_kit_job(uint32_t n) {
 	BIG static uint8_t body[BRIBE_SETUP_MOST + 4];
 	BIG static int32_t l[kBlock], r[kBlock];
-	int32_t* const outL = bribe_kit_out[kitBack][0];
-	int32_t* const outR = bribe_kit_out[kitBack][1];
-	int32_t* const outS = bribe_kit_out[kitBack][2];
-	for (uint32_t i = 0; i < n; i++)
-		outL[i] = outR[i] = outS[i] = 0;
+	auto& outs = bribe_kit_out[kitBack];
+	int32_t* const outS = outs[2];
+	for (auto& out : outs)
+		for (uint32_t i = 0; i < n; i++)
+			out[i] = 0;
 	const uint32_t to = kTo;
 	BARRIER();
 	prepares = 1;
@@ -3054,6 +3093,7 @@ extern "C" void bribe_kit_job(uint32_t n) {
 		for (int i = 0; i < plays; i++) {
 			const int k = playing[i];
 			Row& row = rows[k];
+			int32_t *const outL = outs[rowKit[k] ? 3 : 0], *const outR = outs[rowKit[k] ? 4 : 1];
 			KitSink sink;
 			bool direct = rowSink(k, (int32_t)until, outL + done, outR + done, outS + done, sink);
 #ifndef BRIBE_FM1

@@ -114,12 +114,23 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #endif
 #define UAC_MAXP (UA_MAXF * 4u)
 #if FELUCCA_UAC_STEMS
-#if BRIBE_WIDE
-#define UAC_NCH 11u              /* part 1 .. part 4, the kit's left, right, reverb send, then 4 spare (silent; console */
-#define UAC_SSZ 2u               /* widetest: a check pattern); 16 bits, a q31 >> UA_S16_SHIFT (rounded, saturated) */
-#define UA_S16_SHIFT 14          /* 16-bit full scale = -12 dBFS of a q31; its step -102 dBFS. The Deluge: << 14 */
-#define UA_STEMS_KEPT 7u         /* channels with a ring here (the spares have none) */
-static volatile uint8_t uac_widetest;
+#if BRIBE_ONLY && !defined(FELUCCA_LOADER)
+#define UA_WIDE 1
+#define UAC_NCH 11u              /* what each is: bribe.h. 16 bits: ua_code() */
+#define UAC_SSZ 2u
+/* A q31 sample in 16 bits, that the Deluge can turn back (bribe_sat_host.c satGroupFrame()): the sign, 3 bits of exponent
+ * and 12 of mantissa, of the size + 2^22 (so it's a straight line down to nothing). Full scale is -6 dBFS, the smallest
+ * step -126, and the noise goes with the sound: 72 dB or more under it. (16 even steps had a mono bass 35 dB over them) */
+static inline __attribute__((always_inline)) int32_t ua_code(int32_t v)
+{
+    uint32_t a = (uint32_t)(v < 0 ? -v : v), e, c;
+    if (a > 0x3FBDFFFFu)                                 /* (its rounding mustn't reach 2^30) */
+        a = 0x3FBDFFFFu;
+    a += 1u << 22;
+    e = 9u - (uint32_t)__builtin_clz(a);
+    c = (e << 12) + ((a + (512u << e)) >> (e + 10u)) - 4096u;
+    return (int32_t)(v < 0 && c ? c | 0x8000u : c);
+}
 #elif defined(TRIBE_BENCH) || BRIBE_KIT
 #define UAC_NCH 7u               /* part 1 .. part 4, then a TRIBE kit: left, right, reverb send */
 #define UAC_SSZ 3u
@@ -133,7 +144,11 @@ static volatile uint8_t uac_widetest;
 #define UA_STEMS_KEPT UAC_NCH
 #endif
 #define UA_MARK 0x100u
+#if UA_WIDE
+static int16_t ua_wide[UA_N][UAC_NCH] __attribute__((section(".pool.ua_wide"), aligned(4)));   /* whole frames, as the stream has them */
+#else
 static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool.ua_stem")));   /* parts 2..4's frames beside ua_ring's part 1 */
+#endif
 #else
 #define UAC_NCH 2u
 #define UAC_SSZ 2u
@@ -141,7 +156,9 @@ static uint32_t ua_stem[UA_STEMS_KEPT - 1u][UA_N] __attribute__((section(".pool.
 #endif
 #define UAC_IN_MAXP (UA_MAXF * UAC_SSZ * UAC_NCH)
 _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
+#if !UA_WIDE
 static uint32_t ua_ring[UA_N];
+#endif
 static volatile uint32_t ua_w, ua_r;
 static uint32_t ep4tx[(UAC_IN_MAXP + 3u) / 4u] __attribute__((aligned(4)));
 #if FELUCCA_UAC_OUT
@@ -1363,7 +1380,11 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         }
 #endif
         for (i = 0; i < prime; i++)
+#if UA_WIDE
+            memset(ua_wide[(r + i) & (UA_N - 1u)], 0, sizeof ua_wide[0]);
+#else
             ua_ring[(r + i) & (UA_N - 1u)] = 0;
+#endif
         RING_PUBLISH();
         ua_w = r + prime;
         uac.fill_min = prime;
@@ -1520,7 +1541,8 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
 #endif
 #if BRIBE_ONLY && !defined(FELUCCA_LOADER)
 /* audio ISR: a finished half, HALF_FRAMES of each channel (0: silence), all at once */
-/* mark: the frame the Deluge looks for, plus one (0 none): the lowest bit of the last channel's 24, which is otherwise 0 */
+/* mark: the frame the Deluge looks for, plus one (0 none): the lowest bit of the last channel, which is otherwise 0 (it's
+ * the reverb send: -96 dB of one) */
 static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch, uint32_t mark)
 {
     uint32_t w = ua_w, c, i;
@@ -1532,30 +1554,29 @@ static __attribute__((noinline)) void uac_tap_half(const int32_t *const *ch, uin
     }
     if (w - ua_r < uac.fill_lo)
         uac.fill_lo = w - ua_r;                         /* the emptiest it got: under a packet (45) and one may be short */
-    for (c = 0; c < UA_STEMS_KEPT; c++) {
-        uint32_t *d = c ? ua_stem[c - 1u] : ua_ring;
-        const uint32_t *s = (const uint32_t *)ch[c];
+    for (c = 0; c < UAC_NCH; c++) {
+        const int32_t *s = ch[c];
         uint32_t at = w & (UA_N - 1u), n = HALF_FRAMES;
         while (n) {                                     /* (in two runs where the ring wraps) */
             uint32_t k = UA_N - at < n ? UA_N - at : n;
-            uint32_t *t = d + at;
-            if (s && c == UA_STEMS_KEPT - 1u) {
-                for (i = 0; i < k; i++)
-                    t[i] = s[i] & ~UA_MARK;
-                s += k;
-            } else if (s) {
-                for (i = 0; i < k; i++)
-                    t[i] = s[i];
+            int16_t *t = &ua_wide[at][c];
+            if (s) {
+                for (i = 0; i < k; i++, t += UAC_NCH)
+                    *t = (int16_t)ua_code(s[i]);
                 s += k;
             } else
-                for (i = 0; i < k; i++)
-                    t[i] = 0;
+                for (i = 0; i < k; i++, t += UAC_NCH)
+                    *t = 0;
             at = 0;
             n -= k;
         }
     }
+    for (i = 0; i < HALF_FRAMES; i++) {                 /* (the mark's bit. A negative nothing left is still nothing) */
+        int16_t *t = &ua_wide[(w + i) & (UA_N - 1u)][UAC_NCH - 1u];
+        *t = (int16_t)(*t & 0x7FFE ? *t & ~1 : 0);
+    }
     if (mark)
-        ua_stem[UA_STEMS_KEPT - 2u][(w + mark - 1u) & (UA_N - 1u)] |= UA_MARK;
+        ua_wide[(w + mark - 1u) & (UA_N - 1u)][UAC_NCH - 1u] |= 1;
     RING_PUBLISH();
     ua_w = w + HALF_FRAMES;
 }
@@ -1596,26 +1617,15 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
-#if FELUCCA_UAC_STEMS && BRIBE_WIDE
-    {                                                   /* frames of eleven 16-bit samples */
-        int16_t *o = (int16_t *)d;
-        uint32_t c;
-        static uint16_t tick;                           /* (widetest: the spares count frames) */
-        for (i = 0; i < k; i++) {
-            uint32_t x = (r + i) & (UA_N - 1u);
-            for (c = 0; c < UA_STEMS_KEPT; c++) {
-                int32_t v = (int32_t)(c ? ua_stem[c - 1u][x] : ua_ring[x]);
-                v = v > 0x7FFFFFFF - (1 << (UA_S16_SHIFT - 1)) ? 32767 : (v + (1 << (UA_S16_SHIFT - 1))) >> UA_S16_SHIFT;
-                *o++ = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
-            }
-            tick++;
-            for (; c < UAC_NCH; c++)
-                *o++ = uac_widetest ? (int16_t)(uint16_t)(tick * (c - 6u) ^ (c == 10u ? 0xA5A5u : 0u)) : 0;
-        }
+#if UA_WIDE
+    {                                                   /* the ring's frames are the stream's */
+        const uint32_t at = r & (UA_N - 1u), run = UA_N - at < k ? UA_N - at : k;
+        uint8_t *o = (uint8_t *)d;
+        memcpy(o, ua_wide[at], run * sizeof ua_wide[0]);
+        memcpy(o + run * sizeof ua_wide[0], ua_wide[0], (k - run) * sizeof ua_wide[0]);
         if (k < n) {
             uac.underruns++;
-            for (i = (n - k) * UAC_NCH; i; i--)
-                *o++ = 0;
+            memset(o + k * sizeof ua_wide[0], 0, (n - k) * sizeof ua_wide[0]);
         }
     }
 #elif FELUCCA_UAC_STEMS && (defined(TRIBE_BENCH) || BRIBE_KIT)

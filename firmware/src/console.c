@@ -607,14 +607,6 @@ static void con_exec(const char *p)
     else if (con_word(&p, "kitclear"))
         con_kitclear();
 #endif
-#if BRIBE_WIDE
-    else if (con_word(&p, "widetest")) {   /* widetest 1: the 4 spare channels carry a frame count (a bit-exact check) */
-        while (*p == ' ')
-            p++;
-        uac_widetest = *p == '1';
-        con_kv("widetest", uac_widetest);
-    }
-#endif
 #ifdef TRIBE_PROF
     else if (con_word(&p, "tribeprof")) {   /* where a running kit's time goes: render per kind, prepare, whole block (us, samples) */
         extern uint32_t tribe_prof[8][2], tribe_prof_prepare[2], tribe_prof_block[2], tribe_prof_sound[2], tribe_prof_mix;

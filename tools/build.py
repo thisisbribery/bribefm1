@@ -236,8 +236,6 @@ def build_app():
     if os.environ.get("BRIBE_PROFILE") == "1": flags.append("-DBRIBE_PROFILE=1")   # time the parts of a voice (console: status)
     if os.environ.get("TRIBE_PROF") == "1":   # where a running kit's time goes (console tribeprof)
         flags.append("-DTRIBE_PROF=1")
-    if kit and os.environ.get("BRIBE_WIDE") == "1":   # the Deluge stream as 11 channels of 16 bits (usb.c)
-        flags.append("-DBRIBE_WIDE=1")
     v = os.environ.get("FELUCCA_USB_LAYOUT")   # firmware/src/usb.c: how the USB composite presents itself (#67), 0..3
     if v in ("0", "1", "2", "3"):
         flags.append(f"-DFELUCCA_USB_LAYOUT={v}")
