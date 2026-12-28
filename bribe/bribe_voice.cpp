@@ -10,6 +10,7 @@
 #include "bribe.h"
 #include "tables.h"
 #include "saws.h"
+#include "stock.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
 #include "dsp/drum_synth/bruno106.h"
@@ -264,6 +265,17 @@ struct SawOsc {
 	uint8_t density, width, sub, square;
 	uint32_t retrig; ///< RETRIG PHASE, or 0xFFFFFFFF: every saw anywhere
 };
+/// The Deluge's own synths (SUBTRACTIVE, FM, RING MOD): what they have beside a Patch's, in place of an engine's settings
+struct StockSet {
+	enum Mode : uint8_t { SUBTRACTIVE, FM, RING } mode;
+	bool sync, chained;       ///< osc 2 to osc 1; modulator 2 into modulator 1
+	uint8_t wave[2];          ///< fm1::Wave, or one of these
+	enum : uint8_t { BRIBERSAW = 6, CHIP = 7, NONE = 127 };
+	uint32_t retrig[2];       ///< (a BRIBERSAW's in its sawOsc too)
+	int16_t modTranspose[2];
+	int32_t modTune[2];
+	uint32_t modRetrig[2];
+};
 struct Patch {
 	bool saw, pulse, snappy, lpf, filters, tails, arp;
 	uint8_t unison, unisonSpread, spread, spreadMode, polyphony, maxVoices;
@@ -282,6 +294,7 @@ struct Patch {
 	bool env2;           ///< BROPHET: its poly mod hears envelope 2, patched or not
 	bool hpfCabled;
 	bool saws;           ///< BRIBERSAW, on engine's way through the filters: osc 1, and osc 2 if it's one too
+	bool stock;          ///< The Deluge's own oscillators, FM or RING MOD (stockBlock()): the rest in stockSet()
 	bool wide;           ///< Its voices have a left and a right of their own: unison spread, or the saws' WIDTH
 	SawOsc sawOsc[2];
 	int16_t oscTranspose2;
@@ -405,15 +418,30 @@ struct SawPair { ///< In place of an engine's voice
 	fm1::Saws osc[2];
 	uint32_t increment2; ///< Osc 2's note. 0 too high to play
 };
+/// ... and for the Deluge's own synths
+struct StockPair {
+	uint32_t increment2, modIncrement[2]; ///< Osc 2's note and FM's modulators'. 0 too high to play
+	uint32_t pos;                         ///< Osc 1's phase, for osc 2 to be synced to
+	uint32_t modPhase[2];
+	int32_t last[4];                      ///< FM's feedback: the modulators', the carriers'
+	int32_t modLevel[2];                  ///< (in a voice's first: for all of unison)
+	union Src {
+		fm1::StockOsc stock;
+		fm1::Saws saws;
+		Src() {}
+	} src[2];
+};
 struct Osc {
 	osc::Voice v;       ///< BRUNO106's own loop here
 	uint32_t increment; ///< The note's, before bends
 	bool trigger, playing;
-	uint8_t made; ///< What engine[] holds from the note before: 0 nothing, 1 a synth engine's voice, 2 saws
+	uint8_t made; ///< What engine[] holds from the note before: 0 nothing, 1 a synth engine's voice, 2 saws, 3 the Deluge's own
 	alignas(8) uint8_t engine[sizeof(dsynth::Voice)]; ///< The others
 	dsynth::Voice& e() { return *(dsynth::Voice*)engine; }
 	static_assert(sizeof(SawPair) <= sizeof engine);
 	SawPair& saws() { return *(SawPair*)engine; }
+	static_assert(sizeof(StockPair) <= sizeof engine);
+	StockPair& stock() { return *(StockPair*)engine; }
 };
 /// The Deluge's own filters for a voice (FilterSet): the ladders, SVF and HPF with their sample loops in float, the
 /// engines' filters as they are. All zeroes is its reset state
@@ -493,6 +521,7 @@ struct TribeOsc {
 	float knobWas[12];   ///< As TRIBE takes them: 0 to 1
 	alignas(8) uint8_t engine[sizeof(dsynth::Voice)];
 	dsynth::Voice& e() { return *(dsynth::Voice*)engine; }
+	StockPair& stock() { return *(StockPair*)engine; }
 };
 constexpr float kRate = 24000000.f / 544.f; ///< Our sample rate
 /// The params the drum controls live on (drum_synth_params.h there), TRIBE's twelve knobs
@@ -578,6 +607,233 @@ struct Head : Work {
 template <bool kTribe> struct Snd;
 using Bruno = Snd<false>;
 void slotsFor(Bruno& track, int unison);
+/// A block of a voice on the Deluge's own oscillators, whichever core's: one copy of the code for both
+struct StockJob {
+	const StockSet* set;
+	const int32_t *final, *pan, *from, *to, *steps; ///< The voice's params; unison's places; the sources' levels
+	const SawOsc* sawOsc;
+	StockPair* pair[8];
+	uint32_t increment[8]; ///< Osc 1's. 0 too high to play
+	fm1::SawSums* sums;
+	float *l, *r, *part;   ///< Out (r: if wide), and room for two sources
+	int32_t* whole;        ///< Room for FM's whole numbers
+	int32_t pitch, gain, n, unison;
+	bool up[2];            ///< Each source's volume isn't at nothing
+	bool filters, wide, pans, atLevel;
+	bool summed, smooth;   ///< What comes back: there's a running sum to add, and something's in l and r already
+};
+static INLINE void panTo(int32_t pan, int32_t& l, int32_t& r) {
+	pan = std::clamp<int32_t>(pan, -1073741824, 1073741824);
+	r = pan >= 0 ? 1073741823 : 1073741824 + pan;
+	l = pan <= 0 ? 1073741823 : 1073741824 - pan;
+}
+/// False if it's too high to play
+static INLINE bool bend(uint32_t& increment, int32_t by) {
+	if (by != kUnityPitch) {
+		const int32_t out = mulR((int32_t)increment, by);
+		if (out >= (1 << 23))
+			return false;
+		increment = (uint32_t)out << 8;
+	}
+	return true;
+}
+
+
+/// An oscillator's note as it is this block: bends, its own pitch knob, our rate. 0 too high
+INLINE uint32_t bent(uint32_t inc, int32_t pitch, int32_t own) {
+	if (!inc || !bend(inc, pitch) || !bend(inc, own))
+		return 0;
+	return asDeluge ? inc : (uint32_t)(((uint64_t)inc * 4293249309u) >> 32);
+}
+void clearTwo(float* l, float* r, int32_t n) {
+	for (int32_t i = 0; i < n; i++)
+		l[i] = 0.f;
+	if (r)
+		for (int32_t i = 0; i < n; i++)
+			r[i] = 0.f;
+}
+INLINE void placeOf(const StockJob& j, int u, float& left, float& right) {
+	left = right = 1.f;
+	if (j.pans) {
+		int32_t l, r;
+		panTo(j.pan[u], l, r);
+		left = (float)l * (1.f / 1073741824.f), right = (float)r * (1.f / 1073741824.f);
+	}
+}
+/// One source of one of unison into the sums, and what's smooth of it into `to`
+__attribute__((noinline)) void stockSource(StockJob& j, int k, int u, uint32_t inc, uint32_t master, uint32_t masterInc, fm1::SmoothOut& to, float amp, bool placed) {
+	const StockSet& set = *j.set;
+	float left = 1.f, right = 1.f;
+	if (placed)
+		placeOf(j, u, left, right);
+	const int32_t width = shlSat(j.final[A_WIDTH + k], 1);
+	if (set.wave[k] == StockSet::BRIBERSAW) {
+		const SawOsc& own = j.sawOsc[k];
+		fm1::SawSettings s;
+		s.waveIndex = j.final[A_WAVE + k], s.pulseWidth = (uint32_t)width, s.shift = j.final[CARRIER0_FEEDBACK + k];
+		s.density = own.density, s.width = placed && j.wide ? own.width : 0, s.subLevel = own.sub, s.subSquare = own.square;
+		s.phaseIncrement = inc, s.left = left, s.right = right;
+		j.pair[u]->src[k].saws.add(*j.sums, j.n, s, amp * 0.5f);
+		return;
+	}
+	const fm1::StockSettings s{(fm1::Wave)set.wave[k], inc, width, set.retrig[k], masterInc != 0, master, masterInc, left, right};
+	j.pair[u]->src[k].stock.add(*j.sums, to, j.n, s, amp);
+}
+/// SUBTRACTIVE's and RING MOD's, as Voice::render() there has them
+bool stockVoice(StockJob& j) {
+	const StockSet& set = *j.set;
+	const int32_t n = j.n, *const f = j.final;
+	const bool ring = set.mode == StockSet::RING, still = !j.steps[0] && !j.steps[1] && !ring, wide = j.wide;
+	const bool sync = set.sync && (ring || j.up[1]);
+	float *const l = j.l, *const r = j.r;
+	fm1::SmoothOut out{l, r, false};
+	bool any = false;
+	if (f[NOISE_VOLUME] || !still)
+		clearTwo(l, wide ? r : nullptr, n), out.any = true;
+	if (f[NOISE_VOLUME]) {
+		int32_t level = f[NOISE_VOLUME] >> 1;
+		if (j.filters)
+			level = (int32_t)((uint32_t)mul(level, j.gain) << 4);
+		const float amp = (float)(std::min(level, 268435455) >> 2);
+		fm1::noiseAdd(l, n, amp);
+		if (wide && j.pans)
+			fm1::noiseAdd(r, n, amp);
+		else if (wide)
+			for (int32_t i = 0; i < n; i++)
+				r[i] = l[i];
+		any = true;
+	}
+	if (still)
+		j.sums->clear(wide, n);
+	float* const part[2] = {j.part, j.part + kBlock};
+	float level = 0.f;
+	if (ring) { // each at a steady level, one times the other. The Deluge's sines and triangles are twice as big in it, its saws made up for
+		static const uint8_t kSize[8] = {2, 2, 1, 1, 2, 2, 2, 2};
+		int32_t whole = 1 << 27;
+		if (j.filters)
+			whole = (int32_t)((uint32_t)mulR(whole, j.gain) << 4);
+		level = (float)whole * 0.25f * (float)(kSize[set.wave[0] & 7] * kSize[set.wave[1] & 7]);
+	}
+	uint32_t incs[2][8], master[8];
+	for (int u = 0; u < j.unison; u++) {
+		incs[0][u] = bent(j.increment[u], j.pitch, f[A_PITCH]);
+		incs[1][u] = bent(j.pair[u]->increment2, j.pitch, f[B_PITCH]);
+		master[u] = j.pair[u]->pos;
+		j.pair[u]->pos += incs[0][u] * (uint32_t)n;
+	}
+	for (int k = 0; k < 2; k++) {
+		if (ring ? k : !j.up[k] || set.wave[k] == StockSet::NONE)
+			continue;
+		fm1::SmoothOut alone{part[0], part[1], false};
+		if (!still && !ring)
+			j.sums->clear(wide, n);
+		for (int u = 0; u < j.unison; u++) {
+			if (!incs[k][u] || (ring && !incs[1][u]))
+				continue;
+			any = true;
+			if (!ring) {
+				stockSource(j, k, u, incs[k][u], master[u], sync && k ? incs[0][u] : 0, still ? out : alone, still ? (float)j.from[k] : 1.f, true);
+				continue;
+			}
+			for (int c = 0; c < 2; c++) {
+				fm1::SmoothOut to{part[c], part[c], false};
+				j.sums->clear(false, n);
+				stockSource(j, c, u, incs[c][u], master[u], sync && c ? incs[0][u] : 0, to, 1.f, false);
+				fm1::sumOut(j.sums->side[0], part[c], n, to.any);
+			}
+			float left, right;
+			placeOf(j, u, left, right);
+			left *= level, right *= level;
+			for (int32_t i = 0; i < n; i++) {
+				const float x = part[0][i] * part[1][i];
+				l[i] += x * left;
+				if (wide)
+					r[i] += x * right;
+			}
+		}
+		if (!still && !ring)
+			for (int c = 0; c < 1 + wide; c++) {
+				fm1::sumOut(j.sums->side[c], part[c], n, alone.any);
+				float amp = (float)j.from[k];
+				const float step = (float)j.steps[k];
+				float* const to = c ? r : l;
+				for (int32_t i = 0; i < n; i++)
+					amp += step, to[i] += part[c][i] * amp;
+			}
+	}
+	j.summed = still, j.smooth = out.any;
+	return any;
+}
+/// FM, in the Deluge's whole numbers. Its voice's level is in the carriers' already
+bool fmVoice(StockJob& j) {
+	const StockSet& set = *j.set;
+	const int32_t n = j.n, *const f = j.final;
+	const bool wide = j.wide;
+	int32_t *const x = j.whole, *const mods = x + 2 * kBlock, *const carriers = wide ? (int32_t*)j.part : x;
+	for (int32_t i = 0; i < (wide ? 2 * n : n); i++)
+		x[i] = 0;
+	int32_t* const modLevel = j.pair[0]->modLevel;
+	bool heard[2];
+	int32_t modStep[2], modFrom[2];
+	for (int m = 0; m < 2; m++) {
+		const int32_t level = f[MOD0_VOLUME + m];
+		if (j.atLevel)
+			modLevel[m] = level;
+		heard[m] = level || modLevel[m];
+		modFrom[m] = modLevel[m];
+		modStep[m] = (level - modLevel[m]) / n;
+		modLevel[m] = level;
+	}
+	for (int u = 0; u < j.unison; u++) {
+		StockPair& pair = *j.pair[u];
+		fm1::FmOp op[4]; // modulators 1 and 2, carriers 1 and 2
+		for (int m = 0; m < 2; m++) {
+			const uint32_t inc = heard[m] ? bent(pair.modIncrement[m], j.pitch, f[MOD0_PITCH + m]) : 0;
+			op[m] = {pair.modPhase[m], inc, f[MOD0_FEEDBACK + m], pair.last[m], modFrom[m], modStep[m], inc != 0};
+			const uint32_t own = bent(m ? pair.increment2 : j.increment[u], j.pitch, f[A_PITCH + m]);
+			op[2 + m] = {pair.src[m].stock.phase, own, f[CARRIER0_FEEDBACK + m], pair.last[2 + m], j.from[m], j.steps[m], own && (j.to[m] || j.from[m])};
+		}
+		if (wide)
+			for (int32_t i = 0; i < n; i++)
+				carriers[i] = 0;
+		bool modulated = false;
+		if (op[1].on) {
+			if (!set.chained || op[0].on) {
+				modulated = true;
+				fm1::fmSine(op[1], mods, n, false);
+				if (set.chained)
+					fm1::fmThrough(op[0], mods, n);
+				else if (op[0].on)
+					fm1::fmSine(op[0], mods, n, true);
+			}
+		}
+		else if (op[0].on)
+			modulated = true, fm1::fmSine(op[0], mods, n, false);
+		for (int k = 2; k < 4; k++)
+			if (op[k].on)
+				modulated ? fm1::fmAdd(op[k], mods, carriers, n) : fm1::fmSine(op[k], carriers, n, true);
+		for (int m = 0; m < 2; m++) {
+			pair.modPhase[m] = op[m].phase, pair.last[m] = op[m].last;
+			pair.src[m].stock.phase = op[2 + m].phase, pair.last[2 + m] = op[2 + m].last;
+		}
+		if (wide) {
+			int32_t gl = 1073741824, gr = 1073741824;
+			if (j.pans)
+				panTo(j.pan[u], gl, gr);
+			for (int32_t i = 0; i < n; i++) {
+				x[2 * i] += (int32_t)((uint32_t)mul(carriers[i], gl) << 2);
+				x[2 * i + 1] += (int32_t)((uint32_t)mul(carriers[i], gr) << 2);
+			}
+		}
+	}
+	for (int32_t i = 0; i < n; i++) {
+		j.l[i] = (float)x[wide ? 2 * i : i];
+		if (wide)
+			j.r[i] = (float)x[2 * i + 1];
+	}
+	j.summed = false, j.smooth = true;
+	return true;
+}
 template <bool kTribe> struct Snd : Head {
 	using OscT = typename Pick<kTribe, TribeOsc, Osc>::type;
 	Patch P;
@@ -630,6 +886,8 @@ template <bool kTribe> struct Snd : Head {
 	uint32_t struck; ///< A kit row's: when its last hit came, in hits of the kit
 	// Only for the block being made: the tracks have the same ones, and so do the rows (a core each)
 	alignas(8) uint8_t drumPatch[sizeof(dsynth::Patch)]; ///< P.drumBytes as the engines take them
+	static_assert(sizeof(StockSet) <= sizeof(dsynth::Patch));
+	const StockSet& stockSet() const { return *(const StockSet*)drumPatch; }
 	Glide glides[kGlides];
 	uint32_t knobAt[PARAMS];
 	uint32_t eventTime; ///< The event being run's, on the Deluge's clock
@@ -720,6 +978,8 @@ void rangesFor(const Voice& v) { // the depths other cables move: worked out afr
 }
 /// A param nothing here reads
 INLINE bool unread(int p) const {
+	if (P.stock)
+		return p == A_START || p == B_START;
 	if (P.saws && (p == OSC_B_VOLUME || p == CARRIER0_FEEDBACK || p == CARRIER1_FEEDBACK || (p >= A_WIDTH && p < PAN) || p == B_PITCH))
 		return false;
 	return (p >= MOD0_VOLUME && p < LPF_RES) || p == OSC_B_VOLUME || p == NOISE_VOLUME || (p >= A_WIDTH && p < PAN)
@@ -1096,6 +1356,19 @@ void setPitch(Voice& v, int slot) {
 	const int32_t n = v.noteCode + P.transpose + P.oscTranspose;
 	const int32_t within = (int32_t)((uint16_t)(n + 240 - 4) % 12);
 	const int32_t shift = 20 - (n + 120 - 4) / 12;
+	if (P.stock) {
+		const StockSet& set = stockSet();
+		const int32_t second = pitchOf(v, P.oscTranspose2, P.oscTune2);
+		const bool fm = set.mode == StockSet::FM;
+		const int32_t mod[2] = {fm ? pitchOf(v, set.modTranspose[0], set.modTune[0]) : 0, fm ? pitchOf(v, set.modTranspose[1], set.modTune[1]) : 0};
+		for (int u = 0; u < P.unison; u++) {
+			StockPair& o = osc(slot, u).stock();
+			const auto tuned = [&](int32_t inc) { return (uint32_t)(P.unison > 1 && inc ? detune(inc, P.unisonTune[u]) : inc); };
+			o.increment2 = tuned(second);
+			for (int m = 0; m < 2; m++)
+				o.modIncrement[m] = tuned(mod[m]);
+		}
+	}
 	if constexpr (!kTribe)
 		if (P.saws) {
 			const int32_t second = pitchOf(v, P.oscTranspose2, P.oscTune2);
@@ -1133,6 +1406,45 @@ int32_t expressionNow(int i) { return shlSat(monoExpression[i] >> 1, 1); }
 #else
 #define ON_LAP(k)
 #endif
+/// The Deluge's own oscillators at a note's start: where they're retriggered to, or on from where they are (a voice from
+/// silence: anywhere). VoiceUnisonPartSource::noteOn() there
+void startStock(int slot, bool fresh) {
+	const StockSet& set = stockSet();
+	const bool fm = set.mode == StockSet::FM;
+	for (int u = 0; u < P.unison; u++) {
+		auto& o = osc(slot, u);
+		StockPair& pair = o.stock();
+		bool anew = fresh;
+		if constexpr (!kTribe)
+			anew |= o.made != 3, o.made = 3;
+		if (anew)
+			memset(&pair, 0, sizeof pair);
+		for (int k = 0; k < 2; k++) {
+			const uint32_t retrig = set.retrig[k];
+			if (!fm && set.wave[k] == StockSet::BRIBERSAW) {
+				if (anew || retrig != 0xFFFFFFFFu)
+					pair.src[k].saws.start(retrig);
+				continue;
+			}
+			fm1::StockOsc& one = pair.src[k].stock;
+			if (retrig != 0xFFFFFFFFu)
+				one.phase = retrig + (!fm && set.wave[k] == (uint8_t)fm1::Wave::TRIANGLE ? 1073741824u : 0u);
+			else if (anew)
+				one.phase = (uint32_t)noise();
+			if (anew && !k)
+				pair.pos = one.phase;
+			if (!k && retrig != 0xFFFFFFFFu)
+				pair.pos = one.phase;
+			if (fm) {
+				if (set.modRetrig[k] != 0xFFFFFFFFu)
+					pair.modPhase[k] = set.modRetrig[k];
+				else if (anew)
+					pair.modPhase[k] = (uint32_t)noise();
+				pair.last[k] = pair.last[2 + k] = 0;
+			}
+		}
+	}
+}
 void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 #if defined(TRIBE_PROF)
 	uint32_t onAt = kTribe ? bribe_ticks() : 0;
@@ -1187,8 +1499,10 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 				}
 				pair.osc[k].start(P.sawOsc[k].retrig); // (its detuning stays worked out)
 			}
+	if (P.stock)
+		startStock(slot, fresh);
 	for (int u = 0; u < P.unison; u++) {
-		if (P.saws)
+		if (P.saws || P.stock)
 			;
 		else if (P.engine) { // (the Deluge's voice gets a newly built one too. Here it keeps what it worked out for its settings)
 			auto& o = osc(slot, u);
@@ -1464,23 +1778,6 @@ void silence() {
 
 // Rendering
 
-static INLINE void panTo(int32_t pan, int32_t& l, int32_t& r) {
-	pan = std::clamp<int32_t>(pan, -1073741824, 1073741824);
-	r = pan >= 0 ? 1073741823 : 1073741824 + pan;
-	l = pan <= 0 ? 1073741823 : 1073741824 - pan;
-}
-/// False if it's too high to play
-static INLINE bool bend(uint32_t& increment, int32_t by) {
-	if (by != kUnityPitch) {
-		const int32_t out = mulR((int32_t)increment, by);
-		if (out >= (1 << 23))
-			return false;
-		increment = (uint32_t)out << 8;
-	}
-	return true;
-}
-
-
 /// Whether a filter's in, and which, for this block (Voice::render(), Sound::render() there)
 deluge::dsp::filter::FilterSet& filterModes(const Voice& v, int slot, FilterMode& lpf, FilterMode& hpf) {
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
@@ -1628,29 +1925,42 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 	LAP(2);
 	if (!any)
 		return false;
+	sumsThrough(v, slot, sums, still, false, 0, n, wide, through);
+	LAP(4); // (and all of it once more in 3)
+	return true;
+}
+/// Oscillators in chunk (and scratch, the other side), their running sum too if there is one (summed), WAVEFOLDER, then the
+/// filters: all of them into oscOut, or as far as renderVoice() has the rest in one pass (through)
+void sumsThrough(Voice& v, int slot, fm1::SawSums& sums, bool summed, bool smooth, int32_t folded, int32_t n, bool wide, int& through) {
+	float *const l = chunk, *const r = scratch;
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	const bool lean = sawsLean() && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
+	const bool lean = sawsLean() && !(kTribe && wide) && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
 	                  && (!fs.HPFOn || bribe_filter::leanHpfFits(fs));
-	if (still) {
+	bool hpf = lean && fs.HPFOn;
+	if (summed)
 		for (int c = 0; c < 1 + wide; c++) {
 			const auto& sum = sums.side[c];
-			float* const x = c ? r : l;
-			if (lean && fs.HPFOn)
-				bribe_filter::sumHpf(fs.hpfilter.ladder, c ? filters[slot].r : filters[slot].l, sum.at, sum.slope, sum.d + 1, x, n);
-			else {
-				float at = sum.at;
-				for (int32_t i = 0; i < n; i++)
-					at += sum.slope, at += sum.d[i + 1], x[i] = at;
-			}
+			if (hpf && !smooth && !folded)
+				bribe_filter::sumHpf(fs.hpfilter.ladder, c ? filters[slot].r : filters[slot].l, sum.at, sum.slope, sum.d + 1, c ? r : l, n);
+			else
+				fm1::sumOut(sum, c ? r : l, n, smooth);
 		}
-	}
-	else if (lean && fs.HPFOn) {
+	if (folded)
+		for (int c = 0; c < 1 + wide; c++)
+			fm1::fold(c ? r : l, n, folded);
+	if (hpf && (!summed || smooth || folded)) {
 		bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].l, l, n);
 		if (wide)
 			bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].r, r, n);
 	}
-	if (lean) // (renderVoice() has the ladder and the voice's level still to do)
+	if (lean && !kTribe) // (renderVoice() has the ladder and the voice's level still to do)
 		through = 7;
+	else if (lean) {
+		bribe_filter::leanLadder(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
+	}
+	else if (!wide && !filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0)
+		for (int32_t i = 0; i < n; i++)
+			oscOut[i] = l[i];
 	else {
 		int32_t* const x = blockIn;
 		for (int32_t i = 0; i < n; i++) {
@@ -1661,7 +1971,24 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 		}
 		throughFilters(v, slot, x, n, wide);
 	}
-	LAP(4); // (and all of it once more in 3)
+}
+/// SUBTRACTIVE's and RING MOD's oscillators and noise, or FM's operators, then the filters
+bool stockBlock(Voice& v, int slot, int32_t pitch, const int32_t* from, const int32_t* to, const int32_t* steps, int32_t gain, bool atLevel, int32_t n, bool wide, int& through) {
+	StockJob j;
+	j.set = &stockSet(), j.final = v.final, j.sawOsc = P.sawOsc, j.pan = P.unisonPan;
+	j.from = from, j.to = to, j.steps = steps;
+	j.sums = sawSums, j.l = chunk, j.r = scratch, j.part = oscOut, j.whole = blockIn;
+	j.pitch = pitch, j.gain = gain, j.n = n, j.unison = P.unison;
+	j.filters = P.filters, j.wide = wide, j.pans = P.unisonSpread && P.unison > 1, j.atLevel = atLevel;
+	for (int k = 0; k < 2; k++)
+		j.up[k] = value[OSC_A_VOLUME + k] != kMin;
+	for (int u = 0; u < P.unison; u++) {
+		auto& o = osc(slot, u);
+		j.pair[u] = &o.stock(), j.increment[u] = o.playing ? o.increment : 0;
+	}
+	if (!(j.set->mode == StockSet::FM ? fmVoice(j) : stockVoice(j)))
+		return false;
+	sumsThrough(v, slot, *this->sawSums, j.summed, j.smooth, std::max<int32_t>(v.final[FOLD], 0), n, wide, through);
 	return true;
 }
 /// An engine's voice (dsynth::Voice), filters included: a block into oscOut, stereo if wide. False if it made nothing
@@ -1987,8 +2314,13 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		v.filter.wasOff = true;
 	v.filtersWere = lpf;
 	const int32_t gain = ownFilter ? (int32_t)((uint32_t)mul(P.unisonLevel << 1, 1720000000) << 1) : filterGain(v, slot);
-	const int32_t oscLevel = P.filters ? mulR(v.final[OSC_A_VOLUME], gain) : v.final[OSC_A_VOLUME] >> 4;
-	const int32_t oscLevel2 = !P.saws ? 0 : P.filters ? mulR(v.final[OSC_B_VOLUME], gain) : v.final[OSC_B_VOLUME] >> 4;
+	const bool fm = P.stock && stockSet().mode == StockSet::FM;
+	int32_t oscLevel = P.filters ? mulR(v.final[OSC_A_VOLUME], gain) : v.final[OSC_A_VOLUME] >> 4;
+	int32_t oscLevel2 = !P.saws && !P.stock ? 0 : P.filters ? mulR(v.final[OSC_B_VOLUME], gain) : v.final[OSC_B_VOLUME] >> 4;
+	if (fm) { // (the voice's level is in its carriers')
+		const int32_t all = (int32_t)((uint32_t)mulR(level, P.unisonLevel) << 3);
+		oscLevel = std::min(mul(v.final[OSC_A_VOLUME], all), 134217727), oscLevel2 = std::min(mul(v.final[OSC_B_VOLUME], all), 134217727);
+	}
 	if (v.started ? v.gainWas != gain : startAtLevel)
 		v.oscLevel = oscLevel, v.oscLevel2 = oscLevel2;
 	if (startAtLevel)
@@ -2006,6 +2338,12 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	if (P.engine) {
 		if constexpr (kTribe)
 			tail = sink && !wide && !stereo ? sink : nullptr;
+		if (P.stock) {
+			const int32_t from[2] = {v.oscLevel, v.oscLevel2}, to[2] = {oscLevel, oscLevel2}, steps[2] = {oscStep, (oscLevel2 - v.oscLevel2) / n};
+			first = !stockBlock(v, slot, pitch, from, to, steps, gain, startAtLevel, n, wide, through);
+			v.oscLevel2 = oscLevel2;
+		}
+		else
 		if constexpr (!kTribe) {
 			if (P.saws) {
 				first = !sawBlock(v, slot, pitch, {v.oscLevel, v.oscLevel2}, {oscStep, (oscLevel2 - v.oscLevel2) / n}, n, wide, through);
@@ -2135,8 +2473,8 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	if (pan)
 		panTo(pan, l, r);
 	constexpr float kUnit = 1.f / 2147483648.f;
-	float amp = (float)v.level * kUnit;
-	const float ampStep = (float)step * kUnit;
+	float amp = fm ? 1.f : (float)v.level * kUnit;
+	const float ampStep = fm ? 0.f : (float)step * kUnit;
 	if (through) {
 		const float in = oscLevelWas, inStep = (float)oscStep, gl = (float)l * (1.f / 1073741824.f), gr = (float)r * (1.f / 1073741824.f);
 		if constexpr (!kTribe) {
@@ -2345,7 +2683,7 @@ bool setup(const uint8_t* b, int32_t length) {
 	}
 	const int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
 	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || length != kFixed + bytes + 6 * b[40]
-	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : dsynth::Patch::NUM_PARAMS)))
+	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : b[37] == BRIBE_STOCK ? BRIBE_STOCK_BYTES : dsynth::Patch::NUM_PARAMS)))
 		return false;
 	const uint8_t* const cablesAt = b + kFixed + bytes;
 	Patch q;
@@ -2372,8 +2710,9 @@ bool setup(const uint8_t* b, int32_t length) {
 	q.tune = (int32_t)get32(b + 19);
 	q.unisonLevel = (int32_t)get32(b + 24); // volumeNeutralValueForUnison
 	q.saws = b[37] == BRIBE_SAWS;
-	q.engine = b[37] == 9 || q.saws; // (else 0: a track on BRUNO106 as its own loop here has it; 1 to 8: a kit row's TRIBE voice)
-	if ((!q.engine && kTribe != (b[37] != 0)) || b[37] > BRIBE_SAWS || (q.engine && !bytes) || (kTribe && q.saws))
+	q.stock = b[37] == BRIBE_STOCK;
+	q.engine = b[37] == 9 || q.saws || q.stock; // (else 0: a track on BRUNO106 as its own loop here has it; 1 to 8: a kit row's TRIBE voice)
+	if ((!q.engine && kTribe != (b[37] != 0)) || b[37] > BRIBE_STOCK || (q.engine && !bytes) || (kTribe && q.saws))
 		return false;
 	q.kind = (uint8_t)(b[37] && !q.engine ? b[37] - 1 : 0);
 	q.lpfMode = b[41], q.hpfMode = b[42], q.route = b[43];
@@ -2388,21 +2727,40 @@ bool setup(const uint8_t* b, int32_t length) {
 		if (!q.sawOsc[0].density)
 			return false;
 	}
-	else
+	StockSet stock;
+	memset(&stock, 0, sizeof stock);
+	if (q.stock) {
+		stock.mode = (StockSet::Mode)(at2[0] & 3);
+		stock.sync = at2[0] & 4, stock.chained = at2[0] & 8;
+		if (stock.mode > StockSet::RING)
+			return false;
+		at2++;
+		for (int k = 0; k < 2; k++, at2 += 10) {
+			stock.wave[k] = at2[0];
+			if (at2[0] > StockSet::BRIBERSAW && at2[0] != StockSet::NONE)
+				return false;
+			stock.retrig[k] = get32(at2 + 5);
+			q.sawOsc[k] = {std::min<uint8_t>(at2[1], fm1::kMaxSaws), std::min<uint8_t>(at2[2], 50), std::min<uint8_t>(at2[3], 50), at2[4], stock.retrig[k]};
+		}
+		q.oscTranspose2 = (int16_t)get14(at2), q.oscTune2 = (int32_t)get32(at2 + 2), at2 += 7;
+		for (int m = 0; m < 2; m++, at2 += 12)
+			stock.modTranspose[m] = (int16_t)get14(at2), stock.modTune[m] = (int32_t)get32(at2 + 2), stock.modRetrig[m] = get32(at2 + 7);
+	}
+	else if (!q.saws)
 		for (int i = 0; i < bytes; i++)
 			q.drumBytes[i] = at2[i];
-	const dsynth::Engine engine = bytes && !q.saws ? (dsynth::Engine)q.drumBytes[dsynth::Patch::ENGINE] : dsynth::Engine::BRUNO106;
-	q.env2 = q.engine && dsynth::isBrophet(engine);
-	q.kindOf = q.saws ? 255 : (uint8_t)engine;
-	q.drum = q.engine && !q.saws && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
+	const dsynth::Engine engine = bytes && !q.saws && !q.stock ? (dsynth::Engine)q.drumBytes[dsynth::Patch::ENGINE] : dsynth::Engine::BRUNO106;
+	q.env2 = q.engine && !q.stock && dsynth::isBrophet(engine);
+	q.kindOf = q.saws ? 255 : q.stock ? 254 : (uint8_t)engine;
+	q.drum = q.engine && !q.saws && !q.stock && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
 	// BRUNO106 going over to the way with an HPF and FEEDBACK carries on with its notes
-	const bool carry = !kTribe && loaded && q.engine && !q.saws && !P.engine && dsynth::isBruno106(engine) && q.unison == P.unison;
+	const bool carry = !kTribe && loaded && q.engine && !q.saws && !q.stock && !P.engine && dsynth::isBruno106(engine) && q.unison == P.unison;
 	const bool another = !carry && (q.engine != P.engine || q.kindOf != P.kindOf);
 	q.crush = b[38];
 	q.punch = b[39] & 1;
 	if (kTribe)
 		q.unison = 1;
-	q.wide = (q.unisonSpread && q.unison > 1) || (q.saws && (q.sawOsc[0].width || (q.sawOsc[1].density && q.sawOsc[1].width)));
+	q.wide = (q.unisonSpread && q.unison > 1) || ((q.saws || (q.stock && stock.mode == StockSet::SUBTRACTIVE)) && (q.sawOsc[0].width || (q.sawOsc[1].density && q.sawOsc[1].width)));
 	for (int i = 0; i < 4; i++)
 		q.lfo[i] = LfoShape{(uint8_t)(b[29 + i] & 7), (uint8_t)b[33 + i], 0};
 	for (int i = 0; i < 4; i++) // sync type and level share a byte
@@ -2499,6 +2857,8 @@ bool setup(const uint8_t* b, int32_t length) {
 	memset(drumPatch, 0, sizeof drumPatch);
 	for (int i = 0; i < dsynth::Patch::NUM_PARAMS; i++)
 		((dsynth::Patch*)drumPatch)->bytes()[i] = q.drumBytes[i];
+	if (q.stock)
+		memcpy(drumPatch, &stock, sizeof stock);
 	eng_epoch = ((eng_epoch + 2) & ~1u) | (uint32_t)core | (eng_epoch >= 0xFFFFFFFCu ? 2u : 0u); // (never 0, and never what the other core makes it just now)
 	commonStale = true;
 	plainKnown = false;

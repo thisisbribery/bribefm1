@@ -34,11 +34,13 @@ enum {
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
-#define BRIBE_SETUP_VERSION 3
+#define BRIBE_SETUP_VERSION 4
 #define BRIBE_WIRE_VERSION 8         /* in the answer: another one, and the Deluge plays its tracks itself. 8: 32 rows, ten kits, and kits that share a pair */
 #define BRIBE_SETUP_MOST 360
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25
+#define BRIBE_STOCK 11              /* the Deluge's own synths: SUBTRACTIVE, FM, RING MOD (share_setup.h kSetupStock) */
+#define BRIBE_STOCK_BYTES 52
 #define BRIBE_PORTAMENTO 30     /* the Deluge's UNPATCHED_PORTAMENTO */
 #ifndef BRIBE_HALF
 #define BRIBE_HALF 64           /* frames: the FM-1's half buffer (core.h HALF_FRAMES) */
