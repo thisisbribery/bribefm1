@@ -117,6 +117,13 @@ SMALL_ static void shapeOf(Shape& s, const StockSettings& set) {
 void StockOsc::add(SawSums& sums, SmoothOut& out, int n, const StockSettings& s, float amp) {
 	Shape w;
 	shapeOf(w, s);
+	if (s.wave == Wave::SQUARE) { // the Deluge's tables are this much higher than its plain square for low notes, and with WIDTH it multiplies two (WAVEFOLDER hears that)
+		constexpr uint32_t kPlainTo = 7040929;
+		if (!s.width && s.increment > kPlainTo)
+			amp *= 1.0192f;
+		else if (s.width && s.increment > (uint32_t)(kPlainTo / 0.6f))
+			amp *= 1.0375f;
+	}
 	uint32_t inc = s.increment, q = phase, master = 0, masterInc = 0, restart = s.retrig + (s.wave == Wave::SAW ? 0x80000000u : s.wave == Wave::SINE ? 0xC0000000u : 0u);
 	bool synced = s.sync;
 	if (synced)

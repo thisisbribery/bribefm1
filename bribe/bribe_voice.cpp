@@ -184,7 +184,7 @@ enum {
 };
 enum { LFO_G1, LFO_G2, SIDECHAIN, ENV_0, LFO_L1 = ENV_0 + 4, LFO_L2, SRC_X, SRC_Y, AFTERTOUCH, VELOCITY, NOTE, RANDOM, SOURCES };
 enum { ATTACK, HOLD, DECAY, SUSTAIN, RELEASE, FAST_RELEASE, OFF };
-enum { SINE, TRIANGLE, SQUARE, SAW, SAMPLE_HOLD, WALK, WARBLE };
+enum { SINE, TRIANGLE, SQUARE, SAW, SAMPLE_HOLD, WALK, WARBLE, SENT };
 enum { AUTO, POLY, MONO, LEGATO, CHOKE };
 constexpr uint32_t kSoftCull = 65536;
 constexpr int32_t kUnityPitch = 1 << 24;
@@ -2729,9 +2729,9 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 		if (isDx(k))
 			dxPatch(k).run(n);
 	for (int i = 0; i < 2; i++) {
-		if (!(P.sourcesUsed & (1u << i)))
-			continue;
 		const LfoShape& shape = P.lfo[i * 2];
+		if (!(P.sourcesUsed & (1u << i)) || shape.wave == SENT)
+			continue;
 		const int32_t rate = shape.syncLevel ? 0 : finalOf(LFO_RATE_G1 + i, mul(value[LFO_RATE_G1 + i], 1073741824));
 		const int32_t was = globalSource[i];
 		globalSource[i] = lfoRender(globalLfo[i], shape.wave, lfoIncrement(shape, rate), n);
@@ -3123,6 +3123,10 @@ void run(uint8_t type, const uint8_t* b) {
 		}
 		else if (b[0] == 3)
 			bendRange = (int32_t)get32(b + 1);
+		else if (b[0] >= 5 && b[0] < 8) { // a source the Deluge works out (share_setup.cpp's sentSources()): at most every 128 frames, as there
+			globalSource[b[0] - 5] = (int32_t)get32(b + 1);
+			globalChanged |= 1u << (b[0] - 5);
+		}
 		break;
 	case BRIBE_LFO_PHASE: {
 		const uint32_t to = get32(b + 1);
@@ -3166,6 +3170,7 @@ RARE void reset() {
 	portamento = lastNote = kMin;
 	bendRange = 2;
 	globalLfo[0].phase = globalLfo[1].phase = 0;
+	globalSource[SIDECHAIN] = 0;
 	for (Glide& g : glides)
 		g.left = 0;
 	for (int32_t& e : monoExpression)
