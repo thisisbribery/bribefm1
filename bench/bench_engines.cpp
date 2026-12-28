@@ -33,7 +33,6 @@ BIG static uint32_t tables303[kWords303];
 extern const float tb303_scale;
 const float tb303_scale = k303Scale;
 const int16_t* tb303_tables_at = k303Tables;
-BIG float tb303_silence[2052];
 #endif
 
 // ---- one synth voice or drum row

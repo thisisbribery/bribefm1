@@ -2,12 +2,6 @@
 // The 303's voice as the FM-1 runs it (tools/eng_fm1_303.py puts this in open303.cpp): the same sums as renderVoice(),
 // but one part of the voice at a time over the block, so each loop's state fits the chip's 16 registers. renderVoice()
 // stays for the filter FM, which needs each sample's end result before the next.
-#ifdef BRIBE_FM1
-#define T303_BIG __attribute__((section(".pool.low"))) // (off the stack: the second core's is small)
-#else
-#define T303_BIG
-#endif
-
 #ifdef TRIBE_PROF // (tribeprof with no kit playing: kick pitch and envelopes, snare VCA, clap oscillator, tom filter, rim drive, hat decimator, bell the rest)
 } // namespace deluge::dsp::tb303
 extern "C" uint32_t tribe_prof[8][2], bribe_ticks(void);
@@ -19,11 +13,30 @@ namespace deluge::dsp::tb303 {
 
 namespace {
 constexpr int32_t kPart = 64, kPartBlocks = kPart / Open303::kControlInterval;
-T303_BIG float partWave[2 * kPart];  ///< the oversampled signal, in place from the oscillator to the decimator
-T303_BIG float partOut[kPart];       ///< at the output's rate
-T303_BIG float partAmp[kPart];       ///< the main envelope, then the VCA's level
-T303_BIG uint32_t partInc[kPart];    ///< the oscillator's step, while it slides
-T303_BIG TeeBeeFilter::Coefficients partCoef[kPartBlocks];
+/// What a block is worked out in: the scratch of the core it's on, which a synth's voices have when it's their turn
+/// (bribe_voice.cpp). It's never both, and it's off the stack, as the second core's is small
+struct Parts {
+	float wave[2 * kPart];                       ///< the oversampled signal, in place from the oscillator to the decimator
+	float out[kPart];                            ///< at the output's rate
+	float amp[kPart];                            ///< the main envelope, then the VCA's level
+	uint32_t inc[kPart];                         ///< the oscillator's step, while it slides
+	TeeBeeFilter::Coefficients coef[kPartBlocks];
+};
+} // namespace
+} // namespace deluge::dsp::tb303
+#ifdef BRIBE_FM1
+#include "this_core.h"
+extern "C" float bribe_work[2][6 * 64];
+#endif
+namespace deluge::dsp::tb303 {
+namespace {
+#ifdef BRIBE_FM1
+static_assert(sizeof(Parts) <= sizeof bribe_work[0]);
+[[gnu::always_inline]] inline Parts& partsHere() { return *(Parts*)bribe_work[fm1::thisCore()]; }
+#else
+Parts parts;
+inline Parts& partsHere() { return parts; }
+#endif
 
 [[gnu::always_inline]] inline float held(float x, float lo, float hi) { return __builtin_fminf(__builtin_fmaxf(x, lo), hi); }
 
@@ -194,6 +207,7 @@ template <FilterMode mode, bool hot, int32_t os>
 
 /// The VCA and the drive after it, as renderVoice() has them
 [[gnu::noinline]] void driveRun(Open303& v, float* x, int32_t n, int32_t os) {
+	Parts& here = partsHere();
 	const float low = 2.f * kPiF * 250.f / (Open303::kSampleRate * (float)os), pre = v.driveIn, post = v.driveOut, tones = v.driveToneCoeff;
 	float in = v.driveLowIn, out = v.driveLowOut, tone = v.driveTone;
 	const auto one = [&](float y) __attribute__((always_inline)) {
@@ -205,7 +219,7 @@ template <FilterMode mode, bool hot, int32_t os>
 		tone += tones * (clipped - tone);
 		return tone * post;
 	};
-	const float* amp = partAmp;
+	const float* amp = here.amp;
 	for (; n > 0; n--) {
 		const float level = *amp++ * pre;
 		*x = one(*x * level), x++;
@@ -218,6 +232,7 @@ template <FilterMode mode, bool hot, int32_t os>
 
 /// 303 V2: the VCA, then the output's coupling, which comes before the drive and the muffler. The VCA's done, then
 [[gnu::noinline]] void coupleRun(Open303& v, float* x, int32_t n, int32_t os) {
+	Parts& here = partsHere();
 	const float to = 2.f * kPiF / (Open303::kSampleRate * (float)os), c = to * v.couplingHz(), b = to * Open303::kBiteHz, bite = v.bite;
 	float low = v.couplingLow, low2 = v.biteLow;
 	const auto one = [&](float in) __attribute__((always_inline)) {
@@ -225,7 +240,7 @@ template <FilterMode mode, bool hot, int32_t os>
 		low2 += b * (in - low2);
 		return (in - low) + bite * (in - low2);
 	};
-	float* amp = partAmp;
+	float* amp = here.amp;
 	for (; n > 0; n--) {
 		const float level = *amp;
 		*amp++ = 1.f;
@@ -248,13 +263,14 @@ template <FilterMode mode, bool hot, int32_t os>
 }
 /// The VCA's level while a soft attack comes up. Returns the envelope
 [[gnu::noinline]] float softRun(Open303& v, float env, float target, float coeff, float vca, int32_t n) {
+	Parts& here = partsHere();
 	float next = env;
 	for (int32_t i = 0; i < n; i++) {
 		env = next;
-		partAmp[i] = env + vca * partAmp[i];
+		here.amp[i] = env + vca * here.amp[i];
 		if (isBelow(v.attackRamp, 1.f)) {
 			v.attackRamp = held(v.attackRamp + v.attackStep, 0.f, 1.f);
-			partAmp[i] *= v.attackRamp;
+			here.amp[i] *= v.attackRamp;
 		}
 		next = env + coeff * (target - env);
 	}
@@ -262,6 +278,7 @@ template <FilterMode mode, bool hot, int32_t os>
 }
 /// The oscillator's steps through a slide, and the filter's tracking at each control block's start (depth not 0)
 [[gnu::noinline]] void slideRun(Open303& v, int32_t n, float across, float depth, float* track) {
+	Parts& here = partsHere();
 	uint32_t inc = v.phaseIncrement;
 	float at = v.pitchSlew;
 	for (int32_t i = 0; i < n; i++) {
@@ -272,7 +289,7 @@ template <FilterMode mode, bool hot, int32_t os>
 		if (isPositive(at) && isBelow(at, 20000.f)) {
 			inc = (uint32_t)(at * across);
 		}
-		partInc[i] = inc;
+		here.inc[i] = inc;
 	}
 	v.pitchSlew = at;
 	v.phaseIncrement = inc;
@@ -291,7 +308,8 @@ template <FilterMode mode, bool hot, int32_t os>
 }
 /// The filter's settings from the cutoffs: coefficientsFor(), with what doesn't move with the cutoff worked out first
 [[gnu::noinline]] void settingsRun(const TeeBeeFilter& filter, const float* cutoffs, const float* cut) {
-	TeeBeeFilter::Coefficients* to = partCoef;
+	Parts& here = partsHere();
+	TeeBeeFilter::Coefficients* to = here.coef;
 	if (filter.mode() == FilterMode::LP18) {
 		for (const float* c = cutoffs; c != cut; c++) {
 			*to++ = filter.coefficientsFor(*c);
@@ -311,15 +329,17 @@ template <FilterMode mode, bool hot, int32_t os>
 	}
 }
 [[gnu::noinline]] void jumpRun(Open303& v, float from, int32_t n) {
-	v.filter.jumpTo(v.filter.coefficientsFor(from), partCoef[0], std::min(n, Open303::kControlInterval));
+	Parts& here = partsHere();
+	v.filter.jumpTo(v.filter.coefficientsFor(from), here.coef[0], std::min(n, Open303::kControlInterval));
 	v.filterJump = false;
 }
-/// The main envelope into partAmp, the sweep behind it, and the filter's settings at each control block's last sample.
+/// The main envelope into Parts::amp, the sweep behind it, and the filter's settings at each control block's last sample.
 /// up and down: the held sweep's two speeds, else what the sweep takes of the envelope and what it keeps. slid: the
 /// tracking at each control block, or null and it's trackHeld
 enum class Sweep : uint8_t { TAKEN, HELD, CIRCUIT }; ///< (off or NORMAL, FAST or SLOW, 303 V2's NORMAL)
 template <Sweep kind>
 [[gnu::noinline]] void envRun(Open303& v, int32_t n, float cutoffStep, float rcTo, float up, float down, float trackHeld, const float* slid) {
+	Parts& here = partsHere();
 	const float fall = v.mainEnvCoeff, kick = isPositive(v.accentGain) ? v.sweepKickNow : 0.f, scaler = v.envScaler, back0 = scaler * v.envOffset;
 	float env = v.mainEnv, rc = v.rc2, cutoffNow = v.cutoffNow;
 	const auto on = [&]() __attribute__((always_inline)) {
@@ -337,7 +357,7 @@ template <Sweep kind>
 	const float reach = v.accentReach, through = v.sweepThrough;
 	const auto over = [&]() __attribute__((always_inline)) { return __builtin_fmaxf(env * reach - (Open303::kAccentFloor + rc), 0.f); };
 	// The cutoffs first, then the filter's settings from them, each with its own numbers at hand
-	float* at = partAmp;
+	float* at = here.amp;
 	float jumpFrom = 0.f;
 	float cutoffs[kPartBlocks];
 	float* cut = cutoffs;
@@ -386,8 +406,9 @@ template <Sweep kind>
 		jumpRun(v, jumpFrom, n);
 	}
 }
-/// The VCA's level into partAmp (which has the main envelope): the note's decay or its release, the envelope, the declicker
+/// The VCA's level into Parts::amp (which has the main envelope): the note's decay or its release, the envelope, the declicker
 [[gnu::noinline]] void levelRun(Open303& v, int32_t n, float vca) {
+	Parts& here = partsHere();
 	const float target = v.ampNoteOn ? v.controls.ampSustain : 0.f, coeff = v.ampNoteOn ? v.ampDecayCoeff : v.ampReleaseCoeff;
 	float env = v.ampAttackPending ? 1.f : v.ampEnv + coeff * (target - v.ampEnv);
 	v.ampAttackPending = false;
@@ -395,7 +416,7 @@ template <Sweep kind>
 		env = softRun(v, env, target, coeff, vca, n);
 	}
 	else {
-		float* at = partAmp;
+		float* at = here.amp;
 		*at = env + vca * *at;
 		int32_t i = n - 1;
 		for (; i >= 2; i -= 2, at += 2) {
@@ -413,13 +434,13 @@ template <Sweep kind>
 	if (v.controls.v2) {
 		const float level = v.v2Level;
 		for (int32_t i = 0; i < n; i++) {
-			partAmp[i] *= level;
+			here.amp[i] *= level;
 		}
 	}
 	// The declicker, a lowpass (b1 = 2 b0, b2 = b0)
 	const float b0 = v.ampDeClicker.b0, a1 = v.ampDeClicker.a1, a2 = v.ampDeClicker.a2;
 	float x1 = v.ampDeClicker.x1, pair = x1 + v.ampDeClicker.x2, y1 = v.ampDeClicker.y1, y2 = v.ampDeClicker.y2;
-	float* at = partAmp;
+	float* at = here.amp;
 	int32_t i = n;
 	float x2 = v.ampDeClicker.x2;
 	for (; i >= 2; i -= 2, at += 2) {
@@ -444,6 +465,7 @@ template <Sweep kind>
 }
 /// The oscillator and the input highpass
 [[gnu::noinline]] void waveRun(Open303& v, int32_t n, int32_t os, bool sliding, FilterMode mode) {
+	Parts& here = partsHere();
 	const float blend = v.controls.waveform;
 	const bool sawOnly = isZero(blend), squareOnly = floatBits(blend) == floatBits(1.f);
 	const float inGain = inputGain(mode), scale = -inGain * v.highpass1.b0 * tb303_scale * (1.f / 32768.f);
@@ -456,21 +478,22 @@ template <Sweep kind>
 	};
 	const auto run = [&](float* w, int32_t count, uint32_t inc) __attribute__((always_inline)) {
 		const int32_t t = tableFor(inc);
-		return oscRun(w, count, ph, inc, wavetables::tables[first][t], level,
-		              (sawOnly || squareOnly) ? nullptr : wavetables::tables[wavetables::SQUARE][t], level2, a1, p, y);
+		const float heard = t < 10 ? 1.f : 0.f; // (the highest have no table: silence)
+		return oscRun(w, count, ph, inc, wavetables::tables[first][t], level * heard,
+		              (sawOnly || squareOnly) ? nullptr : wavetables::tables[wavetables::SQUARE][t], level2 * heard, a1, p, y);
 	};
 	const bool shaped = Open303::kShapedSquare && v.controls.v2 && !sawOnly;
 	const float sawLevel = scale * (1.f - blend), squareLevel = scale * 0.5f * blend;
-	const uint32_t* inc = sliding ? partInc : &v.phaseIncrement; // (all at one step, or each output sample at its own)
+	const uint32_t* inc = sliding ? here.inc : &v.phaseIncrement; // (all at one step, or each output sample at its own)
 	const int32_t runs = sliding ? n : 1, count = sliding ? os : n * os;
-	float* w = partWave;
+	float* w = here.wave;
 	if (shaped) {
 		for (int32_t i = 0; i < runs; i++, inc++) {
 			const uint32_t shape = v.shapeFor(*inc);
 			if (shape != v.squareShape) {
 				v.setSquare(shape);
 			}
-			w = oscRunV2(w, count, ph, *inc, wavetables::tables[wavetables::SAW][tableFor(*inc)], sawLevel, squareLevel, v.squareHigh,
+			w = oscRunV2(w, count, ph, *inc, wavetables::tables[wavetables::SAW][tableFor(*inc)], tableFor(*inc) < 10 ? sawLevel : 0.f, tableFor(*inc) < 10 ? squareLevel : 0.f, v.squareHigh,
 			             v.squareSag * (float)*inc, a1, p, y, v.sagLow);
 		}
 	}
@@ -486,11 +509,12 @@ template <Sweep kind>
 /// 303 V2: the decimator's halves together and the output's coupling, but when that's been (coupleRun())
 template <int32_t os>
 [[gnu::noinline]] void outRunV2(Open303& v, int32_t n, bool coupled) {
+	Parts& here = partsHere();
 	const float c = coupled ? 0.f : Open303::lowpassFor(v.couplingHz(), Open303::kSampleRate), b = coupled ? 0.f : Open303::lowpassFor(Open303::kBiteHz, Open303::kSampleRate),
 	            bite = coupled ? 0.f : v.bite;
 	float low = coupled ? 0.f : v.couplingLow, low2 = coupled ? 0.f : v.biteLow;
-	const float* from = partWave;
-	for (float *at = partOut, *const end = at + n; at != end; at++) {
+	const float* from = here.wave;
+	for (float *at = here.out, *const end = at + n; at != end; at++) {
 		const float in = os == 2 ? (from[0] + from[1]) * 0.5f : from[0];
 		from += os;
 		low += c * (in - low);
@@ -504,10 +528,11 @@ template <int32_t os>
 /// The decimator's halves together and the output's two highpasses
 template <int32_t os>
 [[gnu::noinline]] void outRun(Open303& v, int32_t n) {
+	Parts& here = partsHere();
 	const float ab = v.allpass.b0, hb = v.highpass2.b0, ha = v.highpass2.a1;
 	float x1 = v.allpass.x1, y1 = v.allpass.y1, p = v.highpass2.x1 * hb, h = v.highpass2.y1;
-	const float* from = partWave;
-	float* at = partOut;
+	const float* from = here.wave;
+	float* at = here.out;
 	const auto next = [&]() __attribute__((always_inline)) {
 		const float in = os == 2 ? (from[0] + from[1]) * 0.5f : from[0];
 		from += os;
@@ -539,15 +564,16 @@ template <int32_t os>
 }
 /// The notch and the VCA (unity: it's been), added to the output
 [[gnu::noinline]] void endRun(Open303& v, int32_t* to, int32_t n, float gain, bool unity) {
+	Parts& here = partsHere();
 	if (unity) {
 		for (int32_t i = 0; i < n; i++) {
-			partAmp[i] = 1.f;
+			here.amp[i] = 1.f;
 		}
 	}
 	{
 		const float b0 = v.notch.b0, a1 = v.notch.a1, a2 = v.notch.a2; // (b1 = -a1, b2 = b0)
 		float x1 = v.notch.x1, x2 = v.notch.x2, y1 = v.notch.y1, y2 = v.notch.y2;
-		const float *at = partOut, *amp = partAmp;
+		const float *at = here.out, *amp = here.amp;
 		int32_t i = n;
 		for (; i >= 2; i -= 2, at += 2, amp += 2, to += 2) {
 			const float in = at[0];
@@ -565,7 +591,7 @@ template <int32_t os>
 			x2 = x1, x1 = in, y2 = y1, y1 = y;
 		}
 		v.notch.x1 = x1, v.notch.x2 = x2, v.notch.y1 = y1, v.notch.y2 = y2;
-		v.fmLast = y1 * partAmp[n - 1];
+		v.fmLast = y1 * here.amp[n - 1];
 	}
 }
 } // namespace
@@ -591,6 +617,7 @@ template <int32_t os>
 
 /// The buffer a part (up to 64 samples) at a time
 void Open303::renderParts(int32_t* to, int32_t size, float gain) {
+	Parts& here = partsHere();
 	const float cutoffStep = (controls.cutoff - cutoffNow) / (float)size;
 	const int32_t os = oversampling_ == 2 ? 2 : 1;
 	const FilterMode mode = filter.mode();
@@ -655,35 +682,35 @@ void Open303::renderParts(int32_t* to, int32_t size, float gain) {
 		    {ladderRun<FilterMode::LP18, false, 2>, ladderRun<FilterMode::LP18, true, 2>, ladderRun<FilterMode::LP18, false, 1>, ladderRun<FilterMode::LP18, true, 1>},
 		    {ladderRun<FilterMode::DIRT, false, 2>, ladderRun<FilterMode::DIRT, true, 2>, ladderRun<FilterMode::DIRT, false, 1>, ladderRun<FilterMode::DIRT, true, 1>}};
 		static_assert((int)FilterMode::CLASSIC == 0 && (int)FilterMode::LP18 == 1 && (int)FilterMode::DIRT == 2);
-		kLadders[(int)mode][(os == 2 ? 0 : 2) + (filter.hot_ ? 1 : 0)](filter, partWave, partCoef, n);
+		kLadders[(int)mode][(os == 2 ? 0 : 2) + (filter.hot_ ? 1 : 0)](filter, here.wave, here.coef, n);
 
 		T303_LAP(3);
 		// The drive (with the VCA before it), and the muffler
 		const bool coupled = v2 && (driven || muffled);
 		if (coupled) {
-			coupleRun(*this, partWave, n, os);
+			coupleRun(*this, here.wave, n, os);
 		}
 		if (driven) {
-			driveRun(*this, partWave, n, os);
+			driveRun(*this, here.wave, n, os);
 		}
 		else if (muffled && !coupled) {
-			float* w = partWave;
+			float* w = here.wave;
 			for (int32_t i = 0; i < n; i++) {
-				*w++ *= partAmp[i];
+				*w++ *= here.amp[i];
 				if (os == 2) {
-					*w++ *= partAmp[i];
+					*w++ *= here.amp[i];
 				}
 			}
 		}
 		if (muffled) {
-			mufflerRun(partWave, n * os, 2.f * kPiF * 200.f / (kSampleRate * (float)os), controls.muffler == Muffler::HARD, mufflerLow);
+			mufflerRun(here.wave, n * os, 2.f * kPiF * 200.f / (kSampleRate * (float)os), controls.muffler == Muffler::HARD, mufflerLow);
 		}
 
 		T303_LAP(4);
 		// Back to the output's rate
 		if (os == 2) {
-			halfbandRun(partWave + 1, n, decimator, 0); // (the later sample of each pair)
-			halfbandRun(partWave, n, decimator, 1);
+			halfbandRun(here.wave + 1, n, decimator, 0); // (the later sample of each pair)
+			halfbandRun(here.wave, n, decimator, 1);
 		}
 
 		T303_LAP(5);

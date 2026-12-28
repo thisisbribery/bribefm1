@@ -202,8 +202,7 @@ static int half_more(void)                          /* after a half: is one owed
  * long this half's render is (usb.c UA_LO), and this half's work has the whole half on both cores. */
 static __attribute__((noinline)) void bribe_halves(void)
 {
-    const int32_t *ch[11];
-    static const uint8_t KIT_CH[5] = {3, 4, 0, 1, 2};   /* the second kit's left, right, the first's, the send (bribe.h) */
+    const int32_t *ch[BRIBE_CHANNELS];
     uint32_t c, t;
 #if FELUCCA_CPU2
     if (kit_other) {                                /* last half's job: done by now */
@@ -219,8 +218,9 @@ static __attribute__((noinline)) void bribe_halves(void)
     bribe_behind = (int32_t)t > 0 ? t : 0u;
     if (bribe_behind > BRIBE_DEEP * 544u)
         felucca_dbg.late++;                         /* past what the ring has spare */
-    for (c = 0; c < 11u; c++)
-        ch[c] = !kit_job ? 0 : c < 8u && (bribe_used[kit_back] >> c & 1u) ? bribe_out[kit_back][c] : c < 6u ? 0 : bribe_kit_out[kit_back][KIT_CH[c - 6u]]; /* (a poly may have the second kit's) */
+    bribe_kit_sum();
+    for (c = 0; c < BRIBE_CHANNELS; c++)
+        ch[c] = kit_job && (bribe_used[kit_back] >> c & 1u) ? bribe_out[kit_back][c] : 0;
     kit_back ^= 1u;
     kit_job = uac.feed != 0;
     if (!kit_job) {                                 /* nobody reads: forget everything (the other core is idle) */
@@ -237,7 +237,7 @@ static __attribute__((noinline)) void bribe_halves(void)
     uac_tap_half(ch, bribe_mark[kit_back ^ 1u]);
     bribe_on = 1;
     t = fm1_ticks();
-    bribe_render(bribe_out[kit_back][2], bribe_out[kit_back][3], HALF_FRAMES);
+    bribe_render(0, 0, HALF_FRAMES);
     t = fm1_ticks() - t;
     syn_job_sum += t;
     syn_job_most = t > syn_job_most ? t : syn_job_most;

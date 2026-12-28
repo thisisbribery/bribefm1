@@ -233,11 +233,13 @@ static void con_kitstat(void)
         con_kv("mirror", mir_want);
         con_kv("mirror_pieces", (int32_t)mir_pieces);
         con_kv("mirror_bad", (int32_t)mir_bad);
+        extern uint32_t bribe_share_worst;
+        con_kv("share_worst_us", (int32_t)(bribe_share_worst / 24u));
         con_kv("syn_worst_us", (int32_t)(bribe_syn_worst[0] / 24u));
         con_kv("syn_worst_events_us", (int32_t)(bribe_syn_worst[1] / 24u));
         con_kv("syn_worst_starts", (int32_t)bribe_syn_worst[2]);
         con_kv("syn_worst_voice_blocks", (int32_t)bribe_syn_worst[3]);
-        con_kv("syn_worst_second_us", (int32_t)(bribe_syn_worst[4] / 24u));
+        con_kv("syn_worst_row_blocks", (int32_t)bribe_syn_worst[4]);
         con_kv("syn_worst_voices", (int32_t)bribe_syn_worst[5]);
 #ifdef SYN_PROF
         {
@@ -275,6 +277,8 @@ static void con_kitclear(void)
         extern uint32_t bribe_kit_worst[5];
 #if BRIBE_ONLY
         extern uint32_t bribe_syn_worst[6];
+        extern uint32_t bribe_share_worst;
+        bribe_share_worst = 0;
         bribe_syn_worst[0] = 0;
 #endif
         bribe_kit_worst[0] = bribe_kit_worst[1] = bribe_kit_worst[2] = bribe_kit_worst[3] = bribe_kit_worst[4] = 0;
@@ -639,11 +643,13 @@ static void con_exec(const char *p)
     else if (con_word(&p, "home"))
         mir_want = 0;
 #endif
-    else if (con_word(&p, "share")) {                   /* which synth tracks the kits' core plays: 9 as it sees fit (from power-on), else a bit each */
+    else if (con_word(&p, "share")) {                   /* which tracks the second core plays: nothing, as it sees fit (from power-on), else a number: a bit each, 1024 all the kits' rows on the first, 2048 every other one */
         extern int bribe_share;
         while (*p == ' ')
             p++;
-        bribe_share = *p >= '0' && *p <= '8' ? *p - '0' : -1;
+        bribe_share = *p >= '0' && *p <= '9' ? 0 : -1;
+        while (*p >= '0' && *p <= '9')
+            bribe_share = bribe_share * 10 + (*p++ - '0');
         con_kv("share", bribe_share);
     }
 #endif

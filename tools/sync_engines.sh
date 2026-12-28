@@ -26,7 +26,7 @@ from pathlib import Path
 p = Path('bench/src_eng/dsp/tb303/open303.cpp'); s = p.read_text()
 a = s.index('constexpr int32_t kStride = kLength + 4;'); d = s.index('const float* get(Wave wave, int32_t table) {'); e = s.index('} // namespace wavetables', d)
 fm = '''#if defined(BRIBE_FM1) || defined(T303_READY)
-struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
+struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return tb303_tables_at + (w * 10 + (t < 10 ? t : 9)) * (kLength + 4); } }; // (from 11 kHz up there is silence there: waveRun())
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {
@@ -38,7 +38,7 @@ bool built() { return true; }
 '''
 s = s[:a] + fm + s[a:e] + '#endif\n' + s[e:]
 s = s.replace('#include <complex>\n', '#ifndef BRIBE_FM1\n#include <complex>\n#endif\n')
-s = s.replace('namespace deluge::dsp::tb303 {', '#if defined(BRIBE_FM1) || defined(T303_READY)\nextern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM\nextern const float tb303_scale;\nextern int16_t tb303_silence[];\n#endif\nnamespace deluge::dsp::tb303 {', 1)
+s = s.replace('namespace deluge::dsp::tb303 {', '#if defined(BRIBE_FM1) || defined(T303_READY)\nextern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM\nextern const float tb303_scale;\n#endif\nnamespace deluge::dsp::tb303 {', 1)
 s = s.replace('''/// Linear interpolation into a wavetable
 ''', '''#if defined(BRIBE_FM1) || defined(T303_READY)
 using Wavetable = const int16_t*;

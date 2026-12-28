@@ -10,8 +10,8 @@
  * STACKS, NOINIT and the reserved top: as in app.ld. */
 MEMORY
 {
-    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x5FEE0
-    HOTIMG (r)   : ORIGIN = 0x02060000, LENGTH = 0x2E0DC
+    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x60AE0
+    HOTIMG (r)   : ORIGIN = 0x02060C00, LENGTH = 0x2D4DC
     RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x1000
     LOW    (rw)  : ORIGIN = 0x01C01000, LENGTH = 0x7000
     RAM    (rwx) : ORIGIN = 0x01C08000, LENGTH = 0xC000
@@ -43,7 +43,7 @@ SECTIONS
     .data : { . = ALIGN(4); _data_start = .; *(.data*) *(.sdata*) . = ALIGN(4); _data_end = .; } > RAM AT > XIP
     _data_load = LOADADDR(.data);
     .bss (NOLOAD) : { _bss_start = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _bss_end = .; } > RAM
-    .low (NOLOAD) : { _low_start = .; *(.pool.low) *(.pool.ua_wide) *(.pool.tb303_silence) . = ALIGN(4); _low_end = .; } > LOW
+    .low (NOLOAD) : { _low_start = .; *(.pool.low) *(.pool.ua_wide) . = ALIGN(4); _low_end = .; } > LOW
     .pool (NOLOAD) : { _pool_start = .; *(.pool*) . = ALIGN(4); _pool_end = .; } > POOL
     .noinit (NOLOAD) : { *(.noinit*) } > NOINIT
     _guard0 = 0x01C74000; _ustack_lo = 0x01C74100; _ustack_top = 0x01C7A000;

@@ -63,8 +63,8 @@ bad:
     mir_bad++;
 }
 /* The Deluge's SATELLITE tracks (SEL, bribe_face.c): a line's number, how many there are, what plays it (share_link.cpp
- * LineKind: a track of ours, a kit, or why it's not here), a kit's rows here, its name. Or 127, and which are sounding */
-#define NAM_MOST 9u
+ * LineKind: a poly, a mono, a 303, a kit, or why it's not here), a kit's rows here, its name. Or 127, and which are sounding */
+#define NAM_MOST 12u
 #define NAM_LEN 24u
 typedef struct { uint8_t kind, rows; char name[NAM_LEN + 1u]; } nam_line_t;
 static nam_line_t nam_line[NAM_MOST];
@@ -131,21 +131,24 @@ static void bribe_service(void)
         kit_sum = sum;
         kit_halves = halves;
 #endif
-        uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_generation(),
+        uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_voices(),
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
                        (uint8_t)(bribe_kit_generation() & 0x7Fu), /* the kit rows' settings that are in */
 #else
                        0,
 #endif
-                       BRIBE_WIRE_VERSION, (uint8_t)(load > 127u ? 127u : load), (uint8_t)bribe_voices(),
-#if BRIBE_KIT && !defined(TRIBE_BENCH)
-                       (uint8_t)bribe_second_generation(), (uint8_t)bribe_303_generation(), /* the mono track, the 303 */
-#endif
+                       BRIBE_WIRE_VERSION, (uint8_t)(load > 127u ? 127u : load),
 #if BRIBE_ONLY
                        (uint8_t)(second > 127u ? 127u : second), (uint8_t)(bribe_cut() & 0x7Fu),
-                       (uint8_t)bribe_b_generation(), (uint8_t)bribe_c_generation(), mir_want,
+                       mir_want,
+#else
+                       0, 0, 0,
 #endif
+                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* each track's settings that are in */
                        0xF7};
+        uint32_t t;
+        for (t = 0; t < BRIBE_TRACKS; t++)
+            b[sizeof b - 1u - BRIBE_TRACKS + t] = (uint8_t)bribe_track_generation(t);
         sent_at = fm1_ms;
         ota_wire_send(b, sizeof b);
     }

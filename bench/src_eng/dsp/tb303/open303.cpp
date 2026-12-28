@@ -39,7 +39,6 @@
 #if defined(BRIBE_FM1) || defined(T303_READY)
 extern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM
 extern const float tb303_scale;
-extern int16_t tb303_silence[];
 #endif
 namespace deluge::dsp::tb303 {
 
@@ -102,7 +101,7 @@ SweepCoeffs sweepCoeffs{};
 namespace wavetables {
 namespace {
 #if defined(BRIBE_FM1) || defined(T303_READY)
-struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return t < 10 ? tb303_tables_at + (w * 10 + t) * (kLength + 4) : tb303_silence; } };
+struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return tb303_tables_at + (w * 10 + (t < 10 ? t : 9)) * (kLength + 4); } }; // (from 11 kHz up there is silence there: waveRun())
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {

@@ -1,6 +1,6 @@
 // Made by bench/eng/gen303.cpp. Do not edit.
 #pragma once
-constexpr int k303Sounding = 10; // (the two highest tables of each wave are silence: tb303_silence)
+constexpr int k303Sounding = 10; // (the two highest tables of each wave are silence)
 constexpr float k303Scale = 3.86657587e-05f; // of a table's 16 bit step
 static const int16_t k303Tables[2 * k303Sounding * 2052] = {
 0,25,51,76,101,126,152,177,202,228,253,278,303,329,354,379,

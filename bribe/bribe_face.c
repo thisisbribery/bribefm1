@@ -248,33 +248,34 @@ static void bf_mirror_draw(int fresh)
             bf_mirror_row(i);
 }
 /* SEL: the Deluge's SATELLITE tracks. A light for its notes, the name, and what plays it; one that has no place here is dim */
-#define BL_H 23u
+#define BL_H (nam_count > 9u ? 17u : 23u)                /* (more than nine: closer together, and smaller) */
 static void bl_line(uint32_t i, uint32_t lit)
 {
-    static const char *const WHERE[9] = {"POLY 1", "POLY 2", "POLY 3", "MONO", "303", 0, 0, "NO ROOM", "CAN'T PLAY"};
+    static const char *const WHERE[6] = {"POLY", "MONO", "303", 0, "NO ROOM", "CAN'T PLAY"};
+    const uint32_t h = BL_H, small = h < 23u;
     nam_line_t l;
     char b[8], d[NAM_LEN + 2u];
     const char *where = b;
     uint32_t f = irq_save(), here, k, w;
     l = nam_line[i];
     irq_restore(f);
-    here = l.kind < 7u;
-    if (l.kind == 5u || l.kind == 6u) {                 /* a kit: its rows */
+    here = l.kind < 4u;
+    if (l.kind == 3u) {                 /* a kit: its rows */
         k = 0;
         if (l.rows >= 10u)
             b[k++] = (char)('0' + l.rows / 10u % 10u);
         b[k++] = (char)('0' + l.rows % 10u);
         memcpy(b + k, l.rows == 1u ? " ROW" : " ROWS", l.rows == 1u ? 5u : 6u);
     } else
-        where = WHERE[l.kind < 9u ? l.kind : 8u];
+        where = WHERE[l.kind < 6u ? l.kind : 5u];
     w = (uint32_t)text_w(&AF_S, where);
-    cv_begin(240, BL_H, 0);
+    cv_begin(240, h, 0);
     if (here)
-        cv_rect(5, 7, 9, 9, lit ? bm_rgb(255, 212, 0) : bm_rgb(52, 48, 30));
-    text_fit(d, sizeof d, l.name, &AF_M, (int32_t)(240u - 6u - w - 8u - 21u));
-    cv_text(21, 3, &AF_M, d[0] ? d : "(NO NAME)", here ? bm_rgb(255, 255, 255) : bm_rgb(120, 120, 128));
-    cv_text((int32_t)(240u - 6u - w), 5, &AF_S, where, here ? bm_rgb(170, 170, 180) : l.kind == 7u ? bm_rgb(255, 120, 60) : bm_rgb(120, 120, 128));
-    cv_blit(0, 4u + i * BL_H);
+        cv_rect(5, small ? 4 : 7, 9, 9, lit ? bm_rgb(255, 212, 0) : bm_rgb(52, 48, 30));
+    text_fit(d, sizeof d, l.name, small ? &AF_S : &AF_M, (int32_t)(240u - 6u - w - 8u - 21u));
+    cv_text(21, small ? 2 : 3, small ? &AF_S : &AF_M, d[0] ? d : "(NO NAME)", here ? bm_rgb(255, 255, 255) : bm_rgb(120, 120, 128));
+    cv_text((int32_t)(240u - 6u - w), small ? 2 : 5, &AF_S, where, here ? bm_rgb(170, 170, 180) : l.kind == 4u ? bm_rgb(255, 120, 60) : bm_rgb(120, 120, 128));
+    cv_blit(0, 4u + i * h);
 }
 static void bf_list_draw(int fresh)
 {

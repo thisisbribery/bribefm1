@@ -118,6 +118,6 @@ namespace deluge::dsp::filter {
 #ifdef __APPLE__ // (the Mac null test, harness/fm1filter)
 q31_t blendBuffers[2][SSI_TX_BUFFER_NUM_SAMPLES];
 #else
-__attribute__((section(".pool"))) q31_t blendBuffers[2][SSI_TX_BUFFER_NUM_SAMPLES];
+q31_t blendBuffers[2][SSI_TX_BUFFER_NUM_SAMPLES];
 #endif
 }
