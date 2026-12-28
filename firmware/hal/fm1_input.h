@@ -117,7 +117,11 @@
 #ifndef FM1_LED_DIM_DIV
 #define FM1_LED_DIM_DIV 1u        /* a dim LED: the pulse on 1 frame in DIV (1: every frame, ~910 Hz) */
 #endif
+#if BRIBE_ONLY
+#define FM1_LED_BREATH_FRAMES 2048u   /* (a slow one, ~2.3 s) */
+#else
 #define FM1_LED_BREATH_FRAMES 1024u   /* a breath: frames dark -> the peak -> dark (~1.13 s; a power of 2) */
+#endif
 #ifndef FM1_LED_BREATH_PK
 #define FM1_LED_BREATH_PK 154u        /* the breath's peak, /256 of lit: ~60 % (DIM HI, OFF, INV) */
 #endif
@@ -441,9 +445,11 @@ static void fm1__breath_frame(void)               /* (a new frame, before column
     x = x * 512u / FM1_LED_BREATH_FRAMES;          /* 0..511 */
     x = x & 256u ? 511u - x : x;                   /* a triangle 0..255 */
     x = x * x * (768u - 2u * x) >> 16;             /* smoothstep, 0..255 */
-    x = x * x * q[0] >> 8;                         /* squared (the eye), x the peak: B, of lit /65536 */
 #if BRIBE_ONLY
-    x += q[1];                                     /* (never dark: from the glow the other buttons have) */
+    x = 1616u + (x * 71u >> 4);                    /* 16 % to 45 % of lit, even to the eye. Never less: under 1 lit frame */
+    x = x * x >> 8;                                /* in 8 (~114 Hz) each is a flash of its own, closer and closer */
+#else
+    x = x * x * q[0] >> 8;                         /* squared (the eye), x the peak: B, of lit /65536 */
 #endif
     if (x <= q[1]) {                               /* up to the glow: a share of the pulse */
         fm1__br_lv = (uint16_t)(x * q[2] >> 16);
