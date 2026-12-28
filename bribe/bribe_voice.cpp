@@ -2711,9 +2711,23 @@ int idleIn(const Bruno& track) {
 /// One more voice for a track: nobody's, else off the track with the most to spare. One that hasn't two yet may have what
 /// the others only keep ready
 bool oneMore(Bruno& track) {
+	if (takeSlot(track))
+		return true;
+	const int least = track.slotsHere < 2 ? 0 : 2;
+	int slotsLeft = 0, oscsLeft = 0; // (all there is to have: if it's not enough, nobody gives any up for nothing)
+	for (uint8_t of : slotOf)
+		slotsLeft += !of;
+	for (uint8_t of : oscOf)
+		oscsLeft += !of;
+	for (Bruno& other : tracks)
+		if (&other != &track)
+			if (const int spare = std::min(idleIn(other) - least, other.slotsHere - 2); spare > 0)
+				slotsLeft += spare, oscsLeft += spare * other.oscEach;
+	if (!slotsLeft || oscsLeft < track.oscEach)
+		return false;
 	while (!takeSlot(track)) {
 		Bruno* from = nullptr;
-		int most = track.slotsHere < 2 ? 0 : 2;
+		int most = least;
 		for (Bruno& other : tracks)
 			if (&other != &track && other.slotsHere > 2)
 				if (const int idle = idleIn(other); idle > most)
@@ -2753,7 +2767,7 @@ void feed() {
 			continue;
 		const int share = track.oneNote() ? 2 : std::max(2, std::min(free, kOscs / track.oscEach) / polys);
 		if (got)
-			track.hungry = 0;
+			track.hungry = track.wantsSlot() ? track.hungry + 1 : 0;
 		else if (track.slotsHere < share && track.hungry < kStarved) {
 			Bruno* most = &track;
 			for (Bruno& other : tracks)
