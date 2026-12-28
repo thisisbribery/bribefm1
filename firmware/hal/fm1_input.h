@@ -117,11 +117,7 @@
 #ifndef FM1_LED_DIM_DIV
 #define FM1_LED_DIM_DIV 1u        /* a dim LED: the pulse on 1 frame in DIV (1: every frame, ~910 Hz) */
 #endif
-#if BRIBE_ONLY
-#define FM1_LED_BREATH_FRAMES 2048u   /* (a slow one, ~2.3 s) */
-#else
 #define FM1_LED_BREATH_FRAMES 1024u   /* a breath: frames dark -> the peak -> dark (~1.13 s; a power of 2) */
-#endif
 #ifndef FM1_LED_BREATH_PK
 #define FM1_LED_BREATH_PK 154u        /* the breath's peak, /256 of lit: ~60 % (DIM HI, OFF, INV) */
 #endif
@@ -423,14 +419,31 @@ static void fm1_led_dim_level(uint32_t lo)
     fm1__mid_n = (uint8_t)(lo ? FM1_LED_MID_N_LO : FM1_LED_MID_N);
 }
 /* column c's lit lines this frame: lit, a breath's lit frame (not dim), the mid level's lit frame */
+#if BRIBE_ONLY
+/* the satellite scans at 1 kHz: a frame is 11 ms (91 Hz), so nothing here may be made of whole frames, lit or not (a
+ * dim or breathing LED made that way flashes). fm1_led_soft[col] come on with the lit ones, on every frame, and
+ * go off first: fm1_led_soft_off, FM1_LED_SOFT_TICKS of the 10 kHz timer later (main.c). Steady: 30 % of the light,
+ * about half as bright to the eye */
+#define FM1_LED_SOFT_TICKS 3u
+static uint8_t fm1_led_soft[FM1_NCOL];
+#define FM1__LIT(c) (fm1_led[c] | fm1_led_soft[c])
+static void fm1_led_soft_off(void)
+{
+    fm1__led_lines(fm1_led[fm1__tick_col]);
+    fm1_in_stat.dim_n++;                           /* (console `inp`, dim_pulse_ns: how long they really were on) */
+    fm1_in_stat.dim_sum += fm1_ticks() - fm1_in_stat.last;
+}
+#else
 #define FM1__LIT(c) (fm1_led[c] | (fm1__br_lit ? fm1_led_breath[c] & ~fm1_led_dim[c] : 0u) | \
                      (!fm1__mid_ph ? fm1_led_mid[c] : 0u))
+#endif
 #if FM1_LED_DIM_DIV > 1
 static uint8_t fm1__dim_ph;
 #endif
 static uint16_t fm1__br_ph;                       /* the breath: frames into it (0 and 1023 dark, 512 the peak) */
 static uint16_t fm1__br_lv, fm1__br_acc;          /* this frame: the pulse's share 0..256; the sigma-delta */
 static uint8_t fm1__br_on, fm1__br_d, fm1__br_lit;   /* this frame: any LED breathing, the dither, lit */
+#if !BRIBE_ONLY
 static void fm1__breath_frame(void)               /* (a new frame, before column 0's pulse) */
 {
     const uint32_t *q = FM1__BR_K[fm1__br_sel];
@@ -445,12 +458,7 @@ static void fm1__breath_frame(void)               /* (a new frame, before column
     x = x * 512u / FM1_LED_BREATH_FRAMES;          /* 0..511 */
     x = x & 256u ? 511u - x : x;                   /* a triangle 0..255 */
     x = x * x * (768u - 2u * x) >> 16;             /* smoothstep, 0..255 */
-#if BRIBE_ONLY
-    x = 1616u + (x * 71u >> 4);                    /* 16 % to 45 % of lit, even to the eye. Never less: under 1 lit frame */
-    x = x * x >> 8;                                /* in 8 (~114 Hz) each is a flash of its own, closer and closer */
-#else
     x = x * x * q[0] >> 8;                         /* squared (the eye), x the peak: B, of lit /65536 */
-#endif
     if (x <= q[1]) {                               /* up to the glow: a share of the pulse */
         fm1__br_lv = (uint16_t)(x * q[2] >> 16);
         fm1__br_lit = 0;
@@ -461,6 +469,7 @@ static void fm1__breath_frame(void)               /* (a new frame, before column
         fm1__br_lv = 256u;
     }
 }
+#endif
 /* the power-on sweep (hal/fm1_led_anim.h; see top): while it runs (fm1__an_f = its frame + 1) it owns fm1_led and
  * fm1_led_dim (the UI leaves them alone: fm1_led_anim_on), once a frame from the scan, at the end of the tick that
  * lights column 0 (after the lit write: no on-time lost; column 0 written again with the new frame's). Not inlined:
@@ -547,8 +556,10 @@ static void fm1_input_tick(void)
     if (g > fm1_in_stat.on_max[p])
         fm1_in_stat.on_max[p] = g;
     fm1_in.raw[p] = (uint8_t)fm1__rows();          /* column p has been latched one tick (the lines dark) */
+#if !BRIBE_ONLY
     if (p == 0u)
         fm1__breath_frame();
+#endif
     lit = FM1__LIT(p);                             /* (a lit frame: as lit) */
 #if FM1_LED_DIM_DIV > 1
     if (p == 0u)                                   /* a new frame: the dim LEDs' turn on 1 in FM1_LED_DIM_DIV */

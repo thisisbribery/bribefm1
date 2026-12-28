@@ -33,6 +33,8 @@ void fm1_timer5_irq(void)
 #endif
     felucca_dbg.timer_irqs++;
 #if BRIBE_ONLY
+    if (sub == FM1_LED_SOFT_TICKS)
+        fm1_led_soft_off();
     if (!sub)                                   /* 1 kHz: OCT- + OCT+ held is all anyone reads */
 #endif
     fm1_input_tick();

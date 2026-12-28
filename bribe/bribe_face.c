@@ -319,21 +319,21 @@ static void bf_list_draw(int fresh)
         if (todo >> i & 1u)
             bl_line(i, now >> i & 1u);
 }
-/* The lights: the button whose screen is up is lit, the other two breathe (the rest are dark, as they do nothing) */
+/* The lights: the button whose screen is up is lit, the other two steady and about half as bright (the rest are dark, as they do nothing) */
 static void bf_leds(void)
 {
     uint32_t p, r;
     for (p = 0; p < FM1_NCOL; p++) {
-        uint32_t lit = 0, breath = 0;
+        uint32_t lit = 0, soft = 0;
         for (r = 1; r < 5u; r++) {
             const int8_t id = FM1_KEYMAP[r][p];         /* (B_SCL is printed SEL) */
             const uint32_t it = id == PANEL_DEFAULT.btn[B_HOME] ? 0u : id == PANEL_DEFAULT.btn[B_GLO] ? 1u : id == PANEL_DEFAULT.btn[B_SCL] ? 2u : 3u;
             if (it == mir_want)
                 lit |= 1u << r;
             else if (it < 3u)
-                breath |= 1u << r;
+                soft |= 1u << r;
         }
-        fm1_led_breath[p] = (uint8_t)breath;
+        fm1_led_soft[p] = (uint8_t)soft;
         fm1_led[p] = (uint8_t)lit;
     }
 }
