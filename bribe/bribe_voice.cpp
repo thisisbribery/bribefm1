@@ -11,6 +11,7 @@
 #include "tables.h"
 #include "saws.h"
 #include "chip.h"
+#include "dx.h"
 #include "stock.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
@@ -271,13 +272,13 @@ struct StockSet {
 	enum Mode : uint8_t { SUBTRACTIVE, FM, RING } mode;
 	bool sync, chained;       ///< osc 2 to osc 1; modulator 2 into modulator 1
 	uint8_t wave[2];          ///< fm1::Wave, or one of these
-	enum : uint8_t { BRIBERSAW = 6, CHIP = 7, NONE = 127 };
+	enum : uint8_t { BRIBERSAW = 6, CHIP = 7, DX7 = 8, NONE = 127 };
 	uint32_t retrig[2];       ///< (a BRIBERSAW's in its sawOsc too)
 	int16_t modTranspose[2];
 	int32_t modTune[2];
 	uint32_t modRetrig[2];
 	struct { uint8_t model, macro, speed; bool steps; } chip[2]; ///< CHIP's MODEL, MACRO, SPEED and VOL STEPS
-	INLINE bool late(int k) const { return wave[k] != CHIP && wave[k] != NONE; } ///< Comes 3.5 samples late (stock.h)
+	INLINE bool late(int k) const { return wave[k] < CHIP; } ///< Comes 3.5 samples late (stock.h)
 };
 struct Patch {
 	bool saw, pulse, snappy, lpf, filters, tails, arp;
@@ -433,6 +434,7 @@ struct StockPair {
 		fm1::StockOsc stock;
 		fm1::Saws saws;
 		fm1::Chip chip;
+		fm1::Dx dx;
 		Src() {}
 	} src[2];
 };
@@ -617,6 +619,7 @@ struct StockJob {
 	const StockSet* set;
 	const int32_t *final, *pan, *from, *to, *steps; ///< The voice's params; unison's places; the sources' levels
 	const SawOsc* sawOsc;
+	const fm1::DxPatch* dx[2];
 	StockPair* pair[8];
 	uint32_t increment[8]; ///< Osc 1's. 0 too high to play
 	fm1::SawSums* sums;
@@ -626,6 +629,7 @@ struct StockJob {
 	bool up[2];            ///< Each source's volume isn't at nothing
 	bool filters, wide, pans, atLevel;
 	bool summed, smooth;   ///< What comes back: there's a running sum to add, and something's in l and r already
+	bool ended;            ///< ... and a DX7 has died away: so does the voice
 };
 static INLINE void panTo(int32_t pan, int32_t& l, int32_t& r) {
 	pan = std::clamp<int32_t>(pan, -1073741824, 1073741824);
@@ -681,16 +685,28 @@ __attribute__((noinline)) void stockSource(StockJob& j, int k, int u, uint32_t i
 		j.pair[u]->src[k].saws.add(*j.sums, j.n, s, amp * 0.5f);
 		return;
 	}
-	if (set.wave[k] == StockSet::CHIP) {
-		fm1::Chip& chip = j.pair[u]->src[k].chip;
-		if (j.pair[u]->chipNew[k]) {
-			j.pair[u]->chipNew[k] = false;
-			if (set.late(1 - k) && (set.mode == StockSet::RING || j.up[1 - k]))
-				chip.back((inc >> 1) * 7u);
+	if (set.wave[k] >= StockSet::CHIP) { // (whole numbers, from a loop of their own)
+		float unit = 1.f / 1073741824.f;
+		if (set.wave[k] == StockSet::DX7) {
+			for (int32_t i = 0; i < j.n; i++)
+				j.whole[i] = 0;
+			if (!j.pair[u]->src[k].dx.render(*j.dx[k], j.whole, j.whole + kBlock, j.n, inc, j.final[A_WIDTH + k] >> 13)) {
+				j.ended = true;
+				return;
+			}
+			unit = 1.f / 67108864.f;
 		}
-		const fm1::Chip::Settings s{inc, j.final[A_WAVE + k], (uint32_t)width, j.final[CARRIER0_FEEDBACK + k], set.chip[k].model, set.chip[k].macro, set.chip[k].speed};
-		chip.render(j.whole, j.n, s);
-		left *= amp * (1.f / 1073741824.f), right *= amp * (1.f / 1073741824.f);
+		else {
+			fm1::Chip& chip = j.pair[u]->src[k].chip;
+			if (j.pair[u]->chipNew[k]) {
+				j.pair[u]->chipNew[k] = false;
+				if (set.late(1 - k) && (set.mode == StockSet::RING || j.up[1 - k]))
+					chip.back((inc >> 1) * 7u);
+			}
+			const fm1::Chip::Settings s{inc, j.final[A_WAVE + k], (uint32_t)width, j.final[CARRIER0_FEEDBACK + k], set.chip[k].model, set.chip[k].macro, set.chip[k].speed};
+			chip.render(j.whole, j.n, s);
+		}
+		left *= amp * unit, right *= amp * unit;
 		const bool more = to.any;
 		for (int32_t i = 0; i < j.n; i++)
 			to.l[i] = more ? to.l[i] + (float)j.whole[i] * left : (float)j.whole[i] * left;
@@ -912,6 +928,12 @@ template <bool kTribe> struct Snd : Head {
 	alignas(8) uint8_t drumPatch[sizeof(dsynth::Patch)]; ///< P.drumBytes as the engines take them
 	static_assert(sizeof(StockSet) <= sizeof(dsynth::Patch));
 	const StockSet& stockSet() const { return *(const StockSet*)drumPatch; }
+	/// A DX7's patch, for either osc: at the end of the cables' and their groups' room, which a sound with one may not
+	/// use all of (setup())
+	static constexpr int kDxCables = (int)(sizeof(fm1::DxPatch) / sizeof(Cable));
+	static_assert(sizeof(Cable) == sizeof(Group) && kDxCables * sizeof(Cable) == sizeof(fm1::DxPatch));
+	fm1::DxPatch& dxPatch(int k) { return *(fm1::DxPatch*)(k ? (void*)(group + kCables - kDxCables) : (void*)(cable + kCables - kDxCables)); }
+	bool isDx(int k) const { return P.stock && stockSet().mode == StockSet::SUBTRACTIVE && stockSet().wave[k] == StockSet::DX7; }
 	Glide glides[kGlides];
 	uint32_t knobAt[PARAMS];
 	uint32_t eventTime; ///< The event being run's, on the Deluge's clock
@@ -1455,6 +1477,10 @@ void startStock(int slot, bool fresh) {
 				pair.chipNew[k] = true;
 				continue;
 			}
+			if (!fm && set.wave[k] == StockSet::DX7) {
+				pair.src[k].dx.start(dxPatch(k), voices[slot].noteCode, (voices[slot].source[VELOCITY] >> 25) + 64, noise);
+				continue;
+			}
 			fm1::StockOsc& one = pair.src[k].stock;
 			if (retrig != 0xFFFFFFFFu)
 				one.phase = retrig + (!fm && set.wave[k] == (uint8_t)fm1::Wave::TRIANGLE ? 1073741824u : 0u);
@@ -1741,6 +1767,10 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 	lastNote = note;
 }
 void letGo(Voice& v) { // Voice::noteOff()
+	for (int k = 0; k < 2; k++)
+		if (isDx(k))
+			for (int u = 0; u < P.unison; u++)
+				osc((int)(&v - &voices[0]), u).stock().src[k].dx.release(dxPatch(k));
 	if (!P.tails) {
 		v.ignoredOff = true;
 		return;
@@ -2001,8 +2031,9 @@ void sumsThrough(Voice& v, int slot, fm1::SawSums& sums, bool summed, bool smoot
 	}
 }
 /// SUBTRACTIVE's and RING MOD's oscillators and noise, or FM's operators, then the filters
-bool stockBlock(Voice& v, int slot, int32_t pitch, const int32_t* from, const int32_t* to, const int32_t* steps, int32_t gain, bool atLevel, int32_t n, bool wide, int& through) {
+bool stockBlock(Voice& v, int slot, int32_t pitch, const int32_t* from, const int32_t* to, const int32_t* steps, int32_t gain, bool atLevel, int32_t n, bool wide, bool& ended, int& through) {
 	StockJob j;
+	j.ended = false, j.dx[0] = &dxPatch(0), j.dx[1] = &dxPatch(1);
 	j.set = &stockSet(), j.final = v.final, j.sawOsc = P.sawOsc, j.pan = P.unisonPan;
 	j.from = from, j.to = to, j.steps = steps;
 	j.sums = sawSums, j.l = chunk, j.r = scratch, j.part = oscOut, j.whole = blockIn;
@@ -2014,7 +2045,9 @@ bool stockBlock(Voice& v, int slot, int32_t pitch, const int32_t* from, const in
 		auto& o = osc(slot, u);
 		j.pair[u] = &o.stock(), j.increment[u] = o.playing ? o.increment : 0;
 	}
-	if (!(j.set->mode == StockSet::FM ? fmVoice(j) : stockVoice(j)))
+	const bool any = j.set->mode == StockSet::FM ? fmVoice(j) : stockVoice(j);
+	ended = j.ended;
+	if (!any || ended)
 		return false;
 	sumsThrough(v, slot, *this->sawSums, j.summed, j.smooth, std::max<int32_t>(v.final[FOLD], 0), n, wide, through);
 	return true;
@@ -2375,7 +2408,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 			tail = sink && !wide && !stereo ? sink : nullptr;
 		if (P.stock) {
 			const int32_t from[2] = {v.oscLevel, v.oscLevel2}, to[2] = {oscLevel, oscLevel2}, steps[2] = {oscStep, (oscLevel2 - v.oscLevel2) / n};
-			first = !stockBlock(v, slot, pitch, from, to, steps, gain, startAtLevel, n, wide, through);
+			first = !stockBlock(v, slot, pitch, from, to, steps, gain, startAtLevel, n, wide, ended, through);
 			v.oscLevel2 = oscLevel2;
 		}
 		else
@@ -2615,6 +2648,9 @@ bool goesDirect() const {
 }
 /// Adds n (up to kBlock) frames of every voice
 void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullptr) {
+	for (int k = 0; k < 2; k++)
+		if (isDx(k))
+			dxPatch(k).run(n);
 	for (int i = 0; i < 2; i++) {
 		if (!(P.sourcesUsed & (1u << i)))
 			continue;
@@ -2716,9 +2752,14 @@ bool setup(const uint8_t* b, int32_t length) {
 			slotsFor(*this, 0);
 		return true;
 	}
-	const int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
-	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > kCables || length != kFixed + bytes + 6 * b[40]
-	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : b[37] == BRIBE_STOCK ? BRIBE_STOCK_BYTES : dsynth::Patch::NUM_PARAMS)))
+	int32_t bytes = length >= kFixed ? b[44] : 0; // the engine's settings, before the cables
+	const uint8_t* dx[2] = {}; // each DX7's patch, after a stock synth's settings
+	if (length > kFixed + BRIBE_STOCK_BYTES && b[37] == BRIBE_STOCK && bytes == BRIBE_STOCK_BYTES)
+		for (int k = 0; k < 2; k++)
+			if (b[kFixed + 1 + 10 * k] == StockSet::DX7)
+				dx[k] = b + kFixed + bytes, bytes += fm1::DxPatch::BYTES;
+	if (length < kFixed || b[1] != BRIBE_SETUP_VERSION || b[40] > (dx[0] || dx[1] ? kCables - kDxCables : kCables) || length != kFixed + bytes + 6 * b[40]
+	    || (bytes && bytes != (b[37] == BRIBE_SAWS ? BRIBE_SAW_BYTES : b[37] == BRIBE_STOCK ? bytes : dsynth::Patch::NUM_PARAMS)))
 		return false;
 	const uint8_t* const cablesAt = b + kFixed + bytes;
 	Patch q;
@@ -2772,7 +2813,7 @@ bool setup(const uint8_t* b, int32_t length) {
 		at2++;
 		for (int k = 0; k < 2; k++, at2 += 10) {
 			stock.wave[k] = at2[0];
-			if (at2[0] > StockSet::CHIP && at2[0] != StockSet::NONE)
+			if ((at2[0] > StockSet::DX7 && at2[0] != StockSet::NONE) || (at2[0] == StockSet::DX7 && stock.mode != StockSet::SUBTRACTIVE))
 				return false;
 			stock.retrig[k] = get32(at2 + 5);
 			if (at2[0] == StockSet::CHIP)
@@ -2897,6 +2938,12 @@ bool setup(const uint8_t* b, int32_t length) {
 		((dsynth::Patch*)drumPatch)->bytes()[i] = q.drumBytes[i];
 	if (q.stock)
 		memcpy(drumPatch, &stock, sizeof stock);
+	for (int k = 0; k < 2; k++)
+		if (dx[k]) {
+			fm1::DxPatch& own = dxPatch(k);
+			own.edition += __builtin_memcmp(own.p, dx[k], sizeof own.p) != 0;
+			memcpy(own.p, dx[k], sizeof own.p);
+		}
 	eng_epoch = ((eng_epoch + 2) & ~1u) | (uint32_t)core | (eng_epoch >= 0xFFFFFFFCu ? 2u : 0u); // (never 0, and never what the other core makes it just now)
 	commonStale = true;
 	plainKnown = false;
