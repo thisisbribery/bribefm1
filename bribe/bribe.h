@@ -9,7 +9,8 @@ extern "C" {
 /* Messages: F0 00 21 7B 01 02 60 <kind> ... F7, as share_link.cpp in the Deluge firmware sends them */
 enum { BRIBE_MSG_TRACKS = 1, BRIBE_MSG_PRESET = 2, BRIBE_MSG_EVENTS = 3, BRIBE_MSG_SYNC = 4, BRIBE_MSG_SETUP = 5, BRIBE_MSG_ROW = 6,
        BRIBE_MSG_SETUP_2 = 7, BRIBE_MSG_SETUP_303 = 8, BRIBE_MSG_SETUP_B = 9, BRIBE_MSG_SETUP_C = 10,
-       BRIBE_MSG_MIRROR = 11 /* a piece of its OLED picture: bribe_mirror_in() */ };
+       BRIBE_MSG_MIRROR = 11, /* a piece of its OLED picture: bribe_mirror_in() */
+       BRIBE_MSG_NAMES = 12   /* its SATELLITE tracks, a line at a time: bribe_names_in() */ };
 #define BRIBE_MIRROR_MOST 48
 /* Events have their slot in the top bits: 0 poly A, 2 the lead (one channel), 4 poly B, 6 poly C; 1 a kit row (its number
  * next), 3 the 303. The stream (usb.c): the lead, the 303, three pairs for the polys, the first kit's left, right, both kits'
@@ -25,7 +26,7 @@ enum {
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
 #define BRIBE_SETUP_VERSION 3
-#define BRIBE_WIRE_VERSION 5         /* in the answer: another one, and the Deluge plays its tracks itself. 5: poly C, polys say their channels */
+#define BRIBE_WIRE_VERSION 6         /* in the answer: another one, and the Deluge plays its tracks itself. 6: 303 V2, the tracks' names */
 #define BRIBE_SETUP_MOST 360
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25

@@ -2796,7 +2796,7 @@ struct Acid {
 	uint32_t eventTime;
 	float pitch;
 	bool built, loaded, stale;
-	bool mapped, rangeWas; ///< controls holds what valueWas came to
+	bool mapped, rangeWas, v2Was; ///< controls holds what valueWas came to
 	int32_t valueWas[6];
 	uint8_t generation;
 
@@ -2807,7 +2807,7 @@ struct Acid {
 	void map() {
 		stale = false;
 		acid::Controls& c = controls;
-		const bool all = !mapped || rangeWas != c.fishRange;
+		const bool all = !mapped || rangeWas != c.fishRange || v2Was != c.v2;
 		int32_t* was = valueWas;
 		const auto moved = [&](int p) { const bool m = all || value[p] != *was; *was++ = value[p]; return m; }; // (always asked for in the same order)
 		if (moved(LPF_FREQ))
@@ -2818,7 +2818,7 @@ struct Acid {
 		if (decay)
 			c.decay = -115.f / logf(0.03f + (0.96f - 0.03f) * knob(MOD1_VOLUME));
 		if (decay || accentDecay)
-			c.accentDecay = std::clamp(0.5f * c.decay * exp2f(6.f * (knob(B_WAVE) - 0.5f)), 10.f, 3000.f);
+			c.accentDecay = std::clamp((c.v2 ? 71.f : 0.5f * c.decay) * exp2f(6.f * (knob(B_WAVE) - 0.5f)), 10.f, 3000.f);
 		c.accent = 100.f * knob(CARRIER0_FEEDBACK);
 		c.waveform = knob(CARRIER1_FEEDBACK);
 		if (moved(MOD0_FEEDBACK))
@@ -2835,10 +2835,10 @@ struct Acid {
 		const float tracking = 2.f * knob(A_WIDTH) - 1.f, fm = 2.f * knob(B_WIDTH) - 1.f;
 		c.tracking = tracking > 0.f ? 1.5f * tracking : tracking;
 		c.filterFm = 8.f * fm * (fm < 0.f ? -fm : fm);
-		mapped = true, rangeWas = c.fishRange;
+		mapped = true, rangeWas = c.fishRange, v2Was = c.v2;
 		v().setControls(c);
 	}
-	/// Settings: generation, version, filter model, muffler, sweep, 1 accent sweep + 2 high resonance + 4 fish range,
+	/// Settings: generation, version, filter model, muffler, sweep, 1 accent sweep + 2 high resonance + 4 fish range + 8 V2,
 	/// oversampling, then the pitch in 1/65536 of a semitone
 	void setup(const uint8_t* b, int32_t length) {
 		if (length != 12 || b[1] != BRIBE_SETUP_VERSION) {
@@ -2858,6 +2858,7 @@ struct Acid {
 		controls.accentSweep = b[5] & 1;
 		controls.hiResonance = b[5] & 2;
 		controls.fishRange = b[5] & 4;
+		controls.v2 = b[5] & 8;
 		controls.oversampling = b[6] == 1 ? 1 : 2;
 		pitch = (float)(int32_t)Bruno::get32(b + 7) * (1.f / 65536.f) - (asDeluge ? 0.f : 0.0069286f); // (our rate)
 		v().setPitchOffset(pitch);
@@ -2920,9 +2921,11 @@ static struct {
 	uint8_t to; ///< The rings it goes to: 1 the track's, 2 the kit's
 	uint16_t length;
 	uint32_t lengthAt;
+	bool names; ///< (11's: a line, not a piece)
 } rx;
 static volatile uint32_t messages;
 extern "C" void bribe_mirror_in(const uint8_t* p, uint32_t n);
+extern "C" void bribe_names_in(const uint8_t* p, uint32_t n);
 static uint8_t piece[BRIBE_MIRROR_MOST];
 #define BARRIER() __asm__ volatile("" ::: "memory")
 
@@ -2961,7 +2964,7 @@ static void take(uint8_t b) {
 		}
 #ifdef BRIBE_FM1
 		if (b == 0xF7 && rx.state == 11 && rx.length <= sizeof piece)
-			bribe_mirror_in(piece, rx.length);
+			(rx.names ? bribe_names_in : bribe_mirror_in)(piece, rx.length);
 #endif
 		if (b >= 0x80 && b < 0xF8) {
 			drop();
@@ -2997,7 +3000,8 @@ static void take(uint8_t b) {
 			rx.length = 0;
 			rx.state = 10;
 		}
-		else if (b == BRIBE_MSG_MIRROR) {
+		else if (b == BRIBE_MSG_MIRROR || b == BRIBE_MSG_NAMES) {
+			rx.names = b == BRIBE_MSG_NAMES;
 			rx.length = 0;
 			rx.state = 11;
 		}

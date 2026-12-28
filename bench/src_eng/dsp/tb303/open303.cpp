@@ -374,6 +374,13 @@ void Open303::applyControls(Controls const& newControls, bool all) {
 	                           || changed(newControls.cutoff, controls.cutoff)
 	                           || newControls.fishRange != controls.fishRange;
 	bool resonanceChanged = changed(newControls.resonance, controls.resonance);
+	const bool v2Changed = newControls.v2 != controls.v2;
+	const bool v2Moved = all || v2Changed || resonanceChanged || changed(newControls.cutoff, controls.cutoff);
+	if (v2Changed) {
+		rc2 = 0.f; // (it's another thing on the other one)
+		clearV2();
+		filterJump = true;
+	}
 	if (newControls.hiResonance != controls.hiResonance || newControls.fishRange != controls.fishRange) {
 		filterJump = true;
 	}
@@ -408,6 +415,9 @@ void Open303::applyControls(Controls const& newControls, bool all) {
 	}
 	if (envModChanged) {
 		calculateEnvModScalerAndOffset();
+	}
+	if (v2Moved) {
+		setV2();
 	}
 }
 
@@ -456,6 +466,7 @@ void Open303::setDrive(float drive) {
 void Open303::setAccentState(bool accent) {
 	accented = accent;
 	accentGain = accent ? 0.01f * controls.accent : 0.f;
+	accentReach = accent ? kAccentFloor + (1.f - kAccentFloor) * accentGain : 0.f;
 	// Accented notes' filter decay is the ACC DECAY knob's: by default half the Decay knob's, 200 ms at its default,
 	// as on a 303
 	mainEnvCoeff = std::exp(-1.f / (0.001f * (accent ? controls.accentDecay : controls.decay) * kSampleRate));
@@ -474,6 +485,7 @@ void Open303::setAccentState(bool accent) {
 void Open303::triggerNote(int32_t note, bool accent) {
 	// Only start the filters afresh from silence, to avoid clicks. The oscillator runs free, as on a 303.
 	if (!sounding) {
+		clearV2();
 		filter.reset();
 		highpass1.reset();
 		highpass2.reset();
@@ -569,6 +581,7 @@ void Open303::reset() {
 	mainEnv = 0.f;
 	rc2 = 0.f;
 	phase = 0;
+	clearV2();
 	filter.reset();
 	highpass1.reset();
 	highpass2.reset();
@@ -606,6 +619,15 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 
 	// Fully saw or fully square only needs the one wavetable
 	const float blend = controls.waveform;
+	const bool v2 = controls.v2;
+	const bool coupledFirst = v2 && (driven || controls.muffler != Muffler::OFF); // (else after the decimator)
+	const float coupleCoeff = coupledFirst ? 2.f * kPiF * couplingHz() / oversampledRate() : lowpassFor(couplingHz(), kSampleRate);
+	const float biteCoeff = coupledFirst ? 2.f * kPiF * kBiteHz / oversampledRate() : lowpassFor(kBiteHz, kSampleRate);
+	const auto couple = [&](float x) __attribute__((always_inline)) {
+		couplingLow += coupleCoeff * (x - couplingLow);
+		biteLow += biteCoeff * (x - biteLow);
+		return (x - couplingLow) + bite * (x - biteLow);
+	};
 	const bool sawOnly = isZero(blend);
 	const bool squareOnly = floatBits(blend) == floatBits(1.f);
 	const float sawLevel = 1.f - blend;
@@ -680,7 +702,14 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			cutoffNow += cutoffStep;
 			mainEnv *= mainEnvCoeff;
 			float sweep = 0.f;
-			if (sweepMode == kSweepNormal) {
+			if (v2 && sweepMode == kSweepNormal) {
+				const float over = __builtin_fmaxf(mainEnv * accentReach - (kAccentFloor + rc2), 0.f);
+				sweep = kSweepOctaves * (rc2 + over * sweepThrough);
+				if (i == n - 1) {
+					rc2 += (float)n * (sweepCharge * over - sweepDrain * rc2);
+				}
+			}
+			else if (sweepMode == kSweepNormal) {
 				rc2 = (accentOn ? mainEnv : 0.f) * (1.f - rc2Coeff) + rc2Coeff * rc2;
 				sweep = accentGain * rc2;
 			}
@@ -797,7 +826,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
 					amp *= attackRamp;
 				}
-				amp = ampDeClicker.process(amp);
+				amp = ampDeClicker.process(amp * v2Level);
 
 				// Like Open303: choose the table from the increment, with an octave of headroom. At 2x that keeps the
 				// harmonics between 22 and 44 kHz, for the decimator to take off. 1x has no decimator, so the octave
@@ -818,8 +847,17 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				for (int32_t j = 0; j < oversampling; j++) {
 					int32_t index = phaseNow >> fracBits;
 					float frac = (float)(phaseNow & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits));
-					phaseNow += increment;
-					if (sawOnly) {
+					if (kShapedSquare && v2 && !sawOnly) {
+						if (shapeFor(increment) != squareShape) {
+							setSquare(shapeFor(increment));
+						}
+						const uint32_t other = phaseNow + squareHigh;
+						const float a = readTable(saw, index, frac);
+						const float wave = a - readTable(saw, other >> fracBits, (float)(other & ((1u << fracBits) - 1)) * (1.f / (1u << fracBits)));
+						sagLow += squareSag * (float)increment * (wave - sagLow);
+						out = sawLevel * a + squareLevel * (wave - sagLow);
+					}
+					else if (sawOnly) {
 						out = readTable(saw, index, frac);
 					}
 					else if (squareOnly) {
@@ -828,10 +866,15 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 					else {
 						out = sawLevel * readTable(saw, index, frac) + squareLevel * readTable(square, index, frac);
 					}
+					phaseNow += increment;
 					out = inputHighpass.process(-out);
 					out = ladder.process<mode>(out);
+					const float level = coupledFirst ? 1.f : amp;
+					if (coupledFirst) {
+						out = couple(out * amp);
+					}
 					if (driven) {
-						float x = out * amp * drivePre;
+						float x = out * level * drivePre;
 						lowIn += kDriveLowCoeff * (x - lowIn);
 						x = overdrive(x - kDriveLowCut * lowIn);
 						x += kDriveLowCut * lowOut;
@@ -840,7 +883,7 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 						out = tone * drivePost;
 					}
 					else if (muffled) {
-						out *= amp;
+						out *= level;
 					}
 					if (muffled) {
 						// The bass goes round the clipper
@@ -858,8 +901,13 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 						}
 					}
 				}
-				out = allpass.process(out);
-				out = highpass2.process(out);
+				if (!v2) {
+					out = allpass.process(out);
+					out = highpass2.process(out);
+				}
+				else if (!coupledFirst) {
+					out = couple(out);
+				}
 				out = notch.process(out);
 				if (!driven && !muffled) {
 					out *= amp;

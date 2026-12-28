@@ -632,6 +632,10 @@ static void con_exec(const char *p)
 #if BRIBE_ONLY
     else if (con_word(&p, "glo"))                       /* (as the buttons do) */
         mir_want = 1;
+    else if (con_word(&p, "sel"))
+        mir_want = 2;
+    else if (con_word(&p, "buttons"))                   /* which are down: a bit each, by matrix number */
+        con_kv("buttons", (int32_t)fm1_in.buttons);
     else if (con_word(&p, "home"))
         mir_want = 0;
 #endif

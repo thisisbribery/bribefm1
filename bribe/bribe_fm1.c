@@ -21,7 +21,7 @@ extern volatile uint32_t kit_job_sum, kit_job_halves;   /* audio.c */
 /* The Deluge's OLED picture, 128 x 48 (GLO, bribe_face.c): six rows of 128 bytes, a byte eight pixels down, bit 0 the top. We
  * say in the answer when we want it, and it sends what changes: a block of eight bytes to start at, then they, as its
  * pack.c pack_8to7_rle() has them */
-static uint8_t mir_want;
+static uint8_t mir_want;                                /* the screen: 0 the face (HOME), 1 its picture (GLO), 2 its tracks (SEL) */
 static uint8_t mir_img[768];
 static volatile uint8_t mir_new;                       /* a bit for each row with something new in it */
 static volatile uint32_t mir_pieces, mir_bad;
@@ -62,7 +62,39 @@ void bribe_mirror_in(const uint8_t *p, uint32_t n)     /* (from the USB interrup
 bad:
     mir_bad++;
 }
+/* The Deluge's SATELLITE tracks (SEL, bribe_face.c): a line's number, how many there are, what plays it (share_link.cpp
+ * LineKind: a track of ours, a kit, or why it's not here), a kit's rows here, its name. Or 127, and which are sounding */
+#define NAM_MOST 9u
+#define NAM_LEN 24u
+typedef struct { uint8_t kind, rows; char name[NAM_LEN + 1u]; } nam_line_t;
+static nam_line_t nam_line[NAM_MOST];
+static volatile uint8_t nam_count = 255u;              /* 255 not told yet */
+static volatile uint16_t nam_new, nam_lights;          /* (nam_new: bit 15, how many) */
+void bribe_names_in(const uint8_t *p, uint32_t n)      /* (from the USB interrupt) */
+{
+    nam_line_t *l;
+    uint32_t i;
+    if (n == 3u && p[0] == 127u) {
+        nam_lights = (uint16_t)(p[1] | p[2] << 7);
+        return;
+    }
+    if (n < 4u || n > 4u + NAM_LEN || p[0] >= NAM_MOST || p[1] > NAM_MOST || (p[1] && p[0] >= p[1]))
+        return;
+    if (p[1] != nam_count) {
+        nam_count = p[1];
+        nam_new |= 0x8000u;
+    }
+    if (!p[1])
+        return;
+    l = nam_line + p[0];
+    l->kind = p[2];
+    l->rows = p[3];
+    for (i = 0; i < NAM_LEN; i++)
+        l->name[i] = (char)(4u + i < n ? p[4u + i] : 0u);
+    nam_new |= (uint16_t)(1u << p[0]);
+}
 #else
+void bribe_names_in(const uint8_t *p, uint32_t n) { (void)p; (void)n; }
 void bribe_mirror_in(const uint8_t *p, uint32_t n) { (void)p; (void)n; }
 #endif
 static void bribe_service(void)
@@ -73,6 +105,13 @@ static void bribe_service(void)
     if (said != mir_want) {
         said = mir_want;
         sent_at = fm1_ms - 100u;
+        if (said == 2u) {                               /* (it sends them all again, once it's heard this) */
+            uint32_t i;
+            nam_count = 255u;
+            nam_lights = 0;
+            for (i = 0; i < NAM_MOST; i++)
+                nam_line[i].kind = 255u;
+        }
     }
 #endif
     uint32_t m = bribe_messages();

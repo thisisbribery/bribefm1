@@ -160,6 +160,10 @@ struct Controls {
 
 	/// How many times over the oscillator, filter and drive run per output sample: 2 or 1 (Open303 ran 4)
 	int32_t oversampling = 2;
+
+	/// 303 V2: the same voice with the 303's own output coupling, accent circuit (on SweepSpeed::NORMAL) and square, and
+	/// level made up as the cutoff closes
+	bool v2 = false;
 };
 
 class OnePole {
@@ -434,6 +438,8 @@ public: // (open303_fm1.h works on their states)
 	void setAccentState(bool accent);
 	void calculateEnvModScalerAndOffset();
 	void setDrive(float drive);
+	void setV2(); ///< What V2 has that goes by the cutoff and resonance
+	void setSquare(uint32_t shape); ///< V2's square, for a pitch
 	/// The overdrive's clipper: a tanh-like soft clip, flat at +-1 from +-3, with an offset for even harmonics (the
 	/// offset's DC is taken back out, so silence stays silent)
 	[[gnu::always_inline]] static inline float overdrive(float x) {
@@ -517,6 +523,34 @@ public: // (open303_fm1.h works on their states)
 	float mufflerLow = 0.f;    // The muffler's bass, which goes round the clipper
 	bool fishBass = false;     // The input highpasses are set for the FISH range
 	int32_t oversampling_ = 2; // 1 or 2
+
+	// 303 V2
+	static constexpr bool kShapedSquare = false; ///< (as the Deluge: tools/eng_fm1_303v2.py)
+	static constexpr float kAccentFloor = 0.362f, kSweepOctaves = 11.92f;
+	/// 1 - exp(-2 pi hz / rate), hz well under the rate
+	static constexpr float lowpassFor(float hz, float rate) {
+		const float x = 6.2831853f * hz / rate;
+		return x * (1.f - x * (0.5f - x * (1.f / 6.f)));
+	}
+	float couplingHz() const { return fishBass ? 12.f : 62.5f; }
+	static constexpr float kBiteHz = 162.3f;
+	float accentReach = 0.f;   ///< How far the accent goes into the sweep circuit
+	float sweepThrough = 0.f;  ///< How much of it passes the circuit's capacitor by
+	float sweepCharge = 0.f;   ///< The capacitor's rates, per sample (it's rc2)
+	float sweepDrain = 0.f;
+	float v2Level = 1.f;       ///< Put back as the cutoff knob closes, and taken off as the bite comes in. 1 on a 303
+	float bite = 0.f;          ///< How much of the coupling's second highpass
+	float couplingLow = 0.f, biteLow = 0.f, sagLow = 0.f; ///< Lowpasses' states: what the three highpasses take off
+	uint32_t squareShape = ~0u; ///< The pitch its square is for: an octave and a quarter of it
+	uint32_t squareHigh = 0;   ///< How much of the cycle is high
+	float squareSag = 0.f;     ///< The sag's speed, for a phase step of 1
+	/// The shape for an oscillator step
+	uint32_t shapeFor(uint32_t step) const {
+		const uint32_t at = std::max<uint32_t>(oversampling_ == 2 ? step : step >> 1, 1u << 20); // 21.5 Hz
+		const uint32_t top = 31 - __builtin_clz(at), octave = top - 20;
+		return octave < 6 ? octave * 4 + ((at >> (top - 2)) & 3) : octave * 4;
+	}
+	void clearV2() { couplingLow = biteLow = sagLow = 0.f; }
 
 	TeeBeeFilter filter;
 	Biquad ampDeClicker;

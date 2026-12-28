@@ -3,7 +3,7 @@
  * The link comes up: it fades in, grins, the brows come down, the charge shakes it. Then it holds, and charges again
  * every few seconds. Touch anything on the FM-1 and its own page is back; 3 s untouched and the face returns (no
  * intro). Drawn only when the picture changes (a held face costs nothing); the art is bribe_face.h
- * (bribe/face/gen_face.py). BRIBE_ONLY: GLO is the Deluge's OLED screen instead, HOME the face again. Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
+ * (bribe/face/gen_face.py). BRIBE_ONLY: GLO is the Deluge's OLED screen instead, SEL its tracks, HOME the face again. Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
 #include "bribe_face.h"
 
 #define BF_IDLE_MS 3000u          /* untouched this long: the face */
@@ -110,7 +110,8 @@ static uint32_t load_take(void)
 #define BM_FIG_Y 215u             /* the figure, under the face; */
 #define BM_BAR_Y 156u             /* under the Deluge's screen: the bar, one across, */
 #define BM_MIR_FIG_Y 190u         /* and the figure */
-static uint8_t bf_mirror;         /* GLO */
+#define BM_LIST_BAR_Y 217u        /* under the tracks: only the bar */
+static uint8_t bf_mirror;         /* 1 GLO, 2 SEL (mir_want) */
 static uint32_t bm_lit = 99u;
 uint32_t bm_shown = 999u;         /* (console kitstat: load_pc) */
 static void bm_digit(int32_t x, uint32_t on, uint16_t c)   /* seven segments, as the Deluge's: bit 0 the top one, then round */
@@ -155,7 +156,7 @@ static void bf_meter(void)
                 cv_rect(0, (int32_t)((BM_SEGS - 1u - i) * 10u), BM_W, 8, c1);
         }
         if (bf_mirror)
-            cv_blit(1, BM_BAR_Y);
+            cv_blit(1, bf_mirror == 2u ? BM_LIST_BAR_Y : BM_BAR_Y);
         else {
             cv_blit(5, 12);
             cv_blit(240 - 5 - BM_W, 12);
@@ -168,6 +169,8 @@ static void bf_meter(void)
         const uint16_t c7 = full ? bm_rgb(255, 40, 40) : bm_rgb(255, 255, 255);
         text_at = fm1_ms;
         bm_shown = pc;
+        if (bf_mirror == 2u)
+            return;
         cv_begin(120, 24, 0);
         if (full) {
             bm_digit(24, 0x71, c7);                    /* F U L L */
@@ -244,6 +247,77 @@ static void bf_mirror_draw(int fresh)
         if (todo >> i & 1u)
             bf_mirror_row(i);
 }
+/* SEL: the Deluge's SATELLITE tracks. A light for its notes, the name, and what plays it; one that has no place here is dim */
+#define BL_H 23u
+static void bl_line(uint32_t i, uint32_t lit)
+{
+    static const char *const WHERE[9] = {"POLY 1", "POLY 2", "POLY 3", "MONO", "303", 0, 0, "NO ROOM", "CAN'T PLAY"};
+    nam_line_t l;
+    char b[8], d[NAM_LEN + 2u];
+    const char *where = b;
+    uint32_t f = irq_save(), here, k, w;
+    l = nam_line[i];
+    irq_restore(f);
+    here = l.kind < 7u;
+    if (l.kind == 5u || l.kind == 6u) {                 /* a kit: its rows */
+        k = 0;
+        if (l.rows >= 10u)
+            b[k++] = (char)('0' + l.rows / 10u % 10u);
+        b[k++] = (char)('0' + l.rows % 10u);
+        memcpy(b + k, l.rows == 1u ? " ROW" : " ROWS", l.rows == 1u ? 5u : 6u);
+    } else
+        where = WHERE[l.kind < 9u ? l.kind : 8u];
+    w = (uint32_t)text_w(&AF_S, where);
+    cv_begin(240, BL_H, 0);
+    if (here)
+        cv_rect(5, 7, 9, 9, lit ? bm_rgb(255, 212, 0) : bm_rgb(52, 48, 30));
+    text_fit(d, sizeof d, l.name, &AF_M, (int32_t)(240u - 6u - w - 8u - 21u));
+    cv_text(21, 3, &AF_M, d[0] ? d : "(NO NAME)", here ? bm_rgb(255, 255, 255) : bm_rgb(120, 120, 128));
+    cv_text((int32_t)(240u - 6u - w), 5, &AF_S, where, here ? bm_rgb(170, 170, 180) : l.kind == 7u ? bm_rgb(255, 120, 60) : bm_rgb(120, 120, 128));
+    cv_blit(0, 4u + i * BL_H);
+}
+static void bf_list_draw(int fresh)
+{
+    static uint32_t since;
+    static uint16_t lit;
+    static uint8_t shown;                               /* 0 nothing yet, 1 the lines, 2 a message */
+    uint32_t i, f, todo, now;
+    if (fresh) {
+        since = fm1_ms;
+        shown = 0;
+    }
+    if (nam_count == 255u) {
+        if (!shown && fm1_ms - since >= 2000u) {
+            shown = 2;
+            draw_text_box(0, 100, 240, &AF_M, "NO TRACKS FROM THE DELUGE", swap16(0xFFFFu), 1);
+        }
+        return;
+    }
+    f = irq_save();
+    todo = nam_new;
+    nam_new = 0;
+    now = nam_lights;
+    irq_restore(f);
+    if (!shown || shown == 2u)
+        todo |= 0x8000u;
+    if (todo & 0x8000u) {
+        lcd_fill(0, 0, 240, BM_LIST_BAR_Y - 1u, 0);
+        shown = 1;
+        if (!nam_count) {
+            draw_text_box(0, 78, 240, &AF_M, "NO SATELLITE TRACKS", swap16(0xFFFFu), 1);
+            draw_text_box(0, 108, 240, &AF_S, "TURN SATELLITE ON IN A TRACK'S MENU", bm_rgb(170, 170, 180), 1);
+        }
+        todo = 0;
+        for (i = 0; i < nam_count; i++)                 /* (the lines come after: only those already right) */
+            if (nam_line[i].kind != 255u)
+                todo |= 1u << i;
+    }
+    todo |= now ^ lit;
+    lit = (uint16_t)now;
+    for (i = 0; i < nam_count && i < NAM_MOST; i++)
+        if (todo >> i & 1u)
+            bl_line(i, now >> i & 1u);
+}
 static void bf_buttons(void)
 {
     static uint32_t was;
@@ -251,6 +325,8 @@ static void bf_buttons(void)
     was = is;
     if (down >> PANEL_DEFAULT.btn[B_GLO] & 1u)
         mir_want = 1;
+    if (down >> PANEL_DEFAULT.btn[B_SCL] & 1u)          /* (printed SEL) */
+        mir_want = 2;
     if (down >> PANEL_DEFAULT.btn[B_HOME] & 1u)
         mir_want = 0;
 }
@@ -291,7 +367,10 @@ static int bribe_face(int busy)
 #if BRIBE_ONLY
     bf_meter();
     if (bf_mirror) {
-        bf_mirror_draw((int)i);
+        if (bf_mirror == 2u)
+            bf_list_draw((int)i);
+        else
+            bf_mirror_draw((int)i);
         return 1;
     }
 #endif
