@@ -11,10 +11,11 @@ int main() {
 	float top = 0;
 	for (int w = 0; w < 2; w++) for (int t = 0; t < 10; t++) for (int i = 0; i < wavetables::kLength + 4; i++) top = std::max(top, std::fabs(wavetables::get((wavetables::Wave)w, t)[i]));
 	const float scale = top / 32767.f;
-	printf("constexpr float k303Scale = %.9gf; // of a table's 16 bit step\nstatic const int16_t k303Tables[2 * k303Sounding * %d] = {\n", scale, wavetables::kLength + 4);
+	printf("constexpr float k303Scale = %.9gf; // of a table's 16 bit step\nstatic const int16_t k303Tables[2 * 12328] = { // (a wave: four tables of 2048 points and 4 more, two of 1024, four of 512)\n", scale);
 	int n = 0;
 	for (int w = 0; w < 2; w++) for (int t = 0; t < 10; t++) { const float* p = wavetables::get((wavetables::Wave)w, t);
-		for (int i = 0; i < wavetables::kLength + 4; i++) printf("%d,%s", (int)std::lround(p[i] / scale), ++n % 16 ? "" : "\n"); }
+		const int step = t < 4 ? 1 : t < 6 ? 2 : 4; // (few harmonics up there: 64 and 32, then 16 and under)
+		for (int i = 0; i < wavetables::kLength + 4 * step; i += step) printf("%d,%s", (int)std::lround(p[i % wavetables::kLength] / scale), ++n % 16 ? "" : "\n"); }
 	printf("};\nstruct Eng303 { const char* name; uint32_t f[13]; uint8_t mode, sweep, accentSweep, hi, fish, muffler, over, moving; };\nstatic const Eng303 k303[] = {\n");
 	int count = 0;
 	for (auto& p : cases()) { Controls c = toControls(p, p.cutoff); printf("\t{\"%s\", {", p.name);

@@ -10,6 +10,7 @@
 #include "bribe.h"
 #include "tables.h"
 #include "saws.h"
+#include "chip.h"
 #include "stock.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
@@ -275,6 +276,8 @@ struct StockSet {
 	int16_t modTranspose[2];
 	int32_t modTune[2];
 	uint32_t modRetrig[2];
+	struct { uint8_t model, macro, speed; bool steps; } chip[2]; ///< CHIP's MODEL, MACRO, SPEED and VOL STEPS
+	INLINE bool late(int k) const { return wave[k] != CHIP && wave[k] != NONE; } ///< Comes 3.5 samples late (stock.h)
 };
 struct Patch {
 	bool saw, pulse, snappy, lpf, filters, tails, arp;
@@ -422,12 +425,14 @@ struct SawPair { ///< In place of an engine's voice
 struct StockPair {
 	uint32_t increment2, modIncrement[2]; ///< Osc 2's note and FM's modulators'. 0 too high to play
 	uint32_t pos;                         ///< Osc 1's phase, for osc 2 to be synced to
+	bool chipNew[2];                      ///< A CHIP that's still to go back to where the other osc is
 	uint32_t modPhase[2];
 	int32_t last[4];                      ///< FM's feedback: the modulators', the carriers'
 	int32_t modLevel[2];                  ///< (in a voice's first: for all of unison)
 	union Src {
 		fm1::StockOsc stock;
 		fm1::Saws saws;
+		fm1::Chip chip;
 		Src() {}
 	} src[2];
 };
@@ -674,6 +679,25 @@ __attribute__((noinline)) void stockSource(StockJob& j, int k, int u, uint32_t i
 		s.density = own.density, s.width = placed && j.wide ? own.width : 0, s.subLevel = own.sub, s.subSquare = own.square;
 		s.phaseIncrement = inc, s.left = left, s.right = right;
 		j.pair[u]->src[k].saws.add(*j.sums, j.n, s, amp * 0.5f);
+		return;
+	}
+	if (set.wave[k] == StockSet::CHIP) {
+		fm1::Chip& chip = j.pair[u]->src[k].chip;
+		if (j.pair[u]->chipNew[k]) {
+			j.pair[u]->chipNew[k] = false;
+			if (set.late(1 - k) && (set.mode == StockSet::RING || j.up[1 - k]))
+				chip.back((inc >> 1) * 7u);
+		}
+		const fm1::Chip::Settings s{inc, j.final[A_WAVE + k], (uint32_t)width, j.final[CARRIER0_FEEDBACK + k], set.chip[k].model, set.chip[k].macro, set.chip[k].speed};
+		chip.render(j.whole, j.n, s);
+		left *= amp * (1.f / 1073741824.f), right *= amp * (1.f / 1073741824.f);
+		const bool more = to.any;
+		for (int32_t i = 0; i < j.n; i++)
+			to.l[i] = more ? to.l[i] + (float)j.whole[i] * left : (float)j.whole[i] * left;
+		if (j.sums->stereo)
+			for (int32_t i = 0; i < j.n; i++)
+				to.r[i] = more ? to.r[i] + (float)j.whole[i] * right : (float)j.whole[i] * right;
+		to.any = true;
 		return;
 	}
 	const fm1::StockSettings s{(fm1::Wave)set.wave[k], inc, width, set.retrig[k], masterInc != 0, master, masterInc, left, right};
@@ -1426,6 +1450,11 @@ void startStock(int slot, bool fresh) {
 					pair.src[k].saws.start(retrig);
 				continue;
 			}
+			if (!fm && set.wave[k] == StockSet::CHIP) {
+				pair.src[k].chip.start(retrig != 0xFFFFFFFFu ? retrig : (uint32_t)noise());
+				pair.chipNew[k] = true;
+				continue;
+			}
 			fm1::StockOsc& one = pair.src[k].stock;
 			if (retrig != 0xFFFFFFFFu)
 				one.phase = retrig + (!fm && set.wave[k] == (uint8_t)fm1::Wave::TRIANGLE ? 1073741824u : 0u);
@@ -1850,14 +1879,13 @@ void throughFilters(Voice& v, int slot, int32_t* x, int32_t n, bool wide) {
 	const int32_t feedback = fbParam > 0 ? shlSat(mul(fbParam, fbParam), 3) : 0;
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
 	if (feedback || (fs.LPFOn && engineFilter(fs.lpfMode_))) {
-		if constexpr (!kTribe) { // (a row with one of these stays with the Deluge: canPlayRow())
-			if (wide)
-				fs.renderLongStereo(x, x + 2 * n, feedback);
-			else
-				fs.renderLong(x, x + n, n, 1, feedback);
-			if constexpr (!kTribe) // (the synths' core's own)
-				dsynth::broog::filterFmHere().numSamples = 0;
-		}
+		// (a row's only CHIP's: with another it stays with the Deluge, canPlayRow())
+		if (wide)
+			fs.renderLongStereo(x, x + 2 * n, feedback);
+		else
+			fs.renderLong(x, x + n, n, 1, feedback);
+		if constexpr (!kTribe) // (the synths' core's own)
+			dsynth::broog::filterFmHere().numSamples = 0;
 	}
 	else if (filtersOn(slot)) {
 		if (!wide) {
@@ -2297,7 +2325,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	}
 
 	const bool startAtLevel = !v.started && v.final[ENV_ATTACK] > 245632;
-	const int32_t level = shlSat(mul(v.final[VOLUME], (v.source[ENV_0] >> 1) + 1073741824), 2);
+	int32_t level = shlSat(mul(v.final[VOLUME], (v.source[ENV_0] >> 1) + 1073741824), 2);
 	const bool ownFilter = !P.engine && !kTribe; ///< BRUNO106's loop with its filter's (filterBlock())
 	const bool lpf = ownFilter && lpfOn();
 	if (lpf) {
@@ -2325,6 +2353,13 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		v.oscLevel = oscLevel, v.oscLevel2 = oscLevel2;
 	if (startAtLevel)
 		v.level = level;
+	if (P.stock && !fm)
+		for (int k = 0; k < 2; k++) // VOL STEPS: the level, envelope and all, moves once a frame in 1.5 dB steps; a rise is followed at once
+			if (stockSet().wave[k] == StockSet::CHIP && stockSet().chip[k].steps) {
+				const int32_t stepped = fm1::Chip::stepLevel(level);
+				level = !v.started || stepped > v.level || osc(slot, 0).stock().src[k].chip.frameEndsWithin(n) ? stepped : v.level;
+				break;
+			}
 	v.gainWas = gain;
 	v.started = true;
 	const int32_t oscStep = (oscLevel - v.oscLevel) / n, step = (level - v.level) / n;
@@ -2737,10 +2772,13 @@ bool setup(const uint8_t* b, int32_t length) {
 		at2++;
 		for (int k = 0; k < 2; k++, at2 += 10) {
 			stock.wave[k] = at2[0];
-			if (at2[0] > StockSet::BRIBERSAW && at2[0] != StockSet::NONE)
+			if (at2[0] > StockSet::CHIP && at2[0] != StockSet::NONE)
 				return false;
 			stock.retrig[k] = get32(at2 + 5);
-			q.sawOsc[k] = {std::min<uint8_t>(at2[1], fm1::kMaxSaws), std::min<uint8_t>(at2[2], 50), std::min<uint8_t>(at2[3], 50), at2[4], stock.retrig[k]};
+			if (at2[0] == StockSet::CHIP)
+				stock.chip[k] = {(uint8_t)(at2[1] & 7), at2[2], at2[3], (at2[1] & 8) != 0};
+			else
+				q.sawOsc[k] = {std::min<uint8_t>(at2[1], fm1::kMaxSaws), std::min<uint8_t>(at2[2], 50), std::min<uint8_t>(at2[3], 50), at2[4], stock.retrig[k]};
 		}
 		q.oscTranspose2 = (int16_t)get14(at2), q.oscTune2 = (int32_t)get32(at2 + 2), at2 += 7;
 		for (int m = 0; m < 2; m++, at2 += 12)

@@ -27,7 +27,7 @@ uint32_t eng_epoch = 0;   ///< 0: the patches here change with no setup, so ever
 uint32_t eng_alt = 0;     ///< the FM-1's own ways (tools/eng_fm1_paths.py)
 bool eng_reseed = false; ///< a sound check: every note from the same random numbers
 extern "C" void eng_set_alt(uint32_t a) { eng_alt = a; }
-constexpr int kWords303 = 2 * tb303::wavetables::kNumTables * (tb303::wavetables::kLength + 4);
+constexpr int kWords303 = sizeof k303Tables / sizeof *k303Tables;
 #ifndef ENG_HOST
 BIG static uint32_t tables303[kWords303];
 extern const float tb303_scale;

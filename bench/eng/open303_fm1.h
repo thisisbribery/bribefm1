@@ -44,9 +44,9 @@ inline Parts& partsHere() { return parts; }
 constexpr float inputGain(FilterMode mode) { return mode == FilterMode::DIRT ? 0.5f : mode == FilterMode::LP18 ? 0.125f : 1.f; }
 
 /// count samples of a wave (or of two) through the input highpass: p the last scaled input, y the highpass's output
-[[gnu::always_inline]] inline float* oscRun(float* to, int32_t count, uint32_t& phaseIo, uint32_t inc, const int16_t* one, float level,
+[[gnu::always_inline]] inline float* oscRun(float* to, int32_t count, uint32_t& phaseIo, uint32_t inc, const int16_t* one, int32_t shorter, float level,
                                             const int16_t* two, float level2, float a1, float& pIo, float& yIo) {
-	constexpr int32_t fracBits = 32 - wavetables::kLengthMagnitude;
+	const int32_t fracBits = 32 - wavetables::kLengthMagnitude + shorter;
 	uint32_t ph = phaseIo;
 	float p = pIo, y = yIo;
 	const auto read = [&](const int16_t* t) __attribute__((always_inline)) { // (15 bits of the way between two points)
@@ -87,9 +87,9 @@ constexpr float inputGain(FilterMode mode) { return mode == FilterMode::DIRT ? 0
 }
 
 /// 303 V2's saw and square through the input highpass: the square is the saw less itself further on (high), sagging
-[[gnu::always_inline]] inline float* oscRunV2(float* to, int32_t count, uint32_t& phaseIo, uint32_t inc, const int16_t* saw, float level, float level2,
+[[gnu::always_inline]] inline float* oscRunV2(float* to, int32_t count, uint32_t& phaseIo, uint32_t inc, const int16_t* saw, int32_t shorter, float level, float level2,
                                               uint32_t high, float sag, float a1, float& pIo, float& yIo, float& lowIo) {
-	constexpr int32_t fracBits = 32 - wavetables::kLengthMagnitude;
+	const int32_t fracBits = 32 - wavetables::kLengthMagnitude + shorter;
 	uint32_t ph = phaseIo;
 	float p = pIo, y = yIo, low = lowIo;
 	const auto read = [&](uint32_t at) __attribute__((always_inline)) {
@@ -479,8 +479,8 @@ template <Sweep kind>
 	const auto run = [&](float* w, int32_t count, uint32_t inc) __attribute__((always_inline)) {
 		const int32_t t = tableFor(inc);
 		const float heard = t < 10 ? 1.f : 0.f; // (the highest have no table: silence)
-		return oscRun(w, count, ph, inc, wavetables::tables[first][t], level * heard,
-		              (sawOnly || squareOnly) ? nullptr : wavetables::tables[wavetables::SQUARE][t], level2 * heard, a1, p, y);
+		return oscRun(w, count, ph, inc, wavetables::tables[first][t].at, wavetables::shorter(t), level * heard,
+		              (sawOnly || squareOnly) ? nullptr : wavetables::tables[wavetables::SQUARE][t].at, level2 * heard, a1, p, y);
 	};
 	const bool shaped = Open303::kShapedSquare && v.controls.v2 && !sawOnly;
 	const float sawLevel = scale * (1.f - blend), squareLevel = scale * 0.5f * blend;
@@ -493,7 +493,7 @@ template <Sweep kind>
 			if (shape != v.squareShape) {
 				v.setSquare(shape);
 			}
-			w = oscRunV2(w, count, ph, *inc, wavetables::tables[wavetables::SAW][tableFor(*inc)], tableFor(*inc) < 10 ? sawLevel : 0.f, tableFor(*inc) < 10 ? squareLevel : 0.f, v.squareHigh,
+			w = oscRunV2(w, count, ph, *inc, wavetables::tables[wavetables::SAW][tableFor(*inc)].at, wavetables::shorter(tableFor(*inc)), tableFor(*inc) < 10 ? sawLevel : 0.f, tableFor(*inc) < 10 ? squareLevel : 0.f, v.squareHigh,
 			             v.squareSag * (float)*inc, a1, p, y, v.sagLow);
 		}
 	}

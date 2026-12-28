@@ -26,7 +26,9 @@ from pathlib import Path
 p = Path('bench/src_eng/dsp/tb303/open303.cpp'); s = p.read_text()
 a = s.index('constexpr int32_t kStride = kLength + 4;'); d = s.index('const float* get(Wave wave, int32_t table) {'); e = s.index('} // namespace wavetables', d)
 fm = '''#if defined(BRIBE_FM1) || defined(T303_READY)
-struct Row { int32_t w; const int16_t* operator[](int32_t t) const { return tb303_tables_at + (w * 10 + (t < 10 ? t : 9)) * (kLength + 4); } }; // (from 11 kHz up there is silence there: waveRun())
+[[gnu::always_inline]] constexpr int32_t shorter(int32_t t) { return t < 4 ? 0 : t < 6 ? 1 : 2; } // (the high tables, with their few harmonics, are half and a quarter as long)
+struct Row { int32_t w; ::deluge::dsp::tb303::Wavetable operator[](int32_t t) const { t = t < 10 ? t : 9; // (from 11 kHz up there is silence there: waveRun())
+	return {tb303_tables_at + w * 12328 + (t < 4 ? t * (kLength + 4) : t < 6 ? 4 * (kLength + 4) + (t - 4) * (kLength / 2 + 4) : 4 * (kLength + 4) + 2 * (kLength / 2 + 4) + (t - 6) * (kLength / 4 + 4)), shorter(t)}; } };
 struct { Row operator[](int32_t w) const { return {w}; } } tables;
 } // namespace
 void ensureBuilt() {
@@ -41,10 +43,11 @@ s = s.replace('#include <complex>\n', '#ifndef BRIBE_FM1\n#include <complex>\n#e
 s = s.replace('namespace deluge::dsp::tb303 {', '#if defined(BRIBE_FM1) || defined(T303_READY)\nextern const int16_t* tb303_tables_at; ///< the wave tables, 16 bit: in the flash, or a copy in RAM\nextern const float tb303_scale;\n#endif\nnamespace deluge::dsp::tb303 {', 1)
 s = s.replace('''/// Linear interpolation into a wavetable
 ''', '''#if defined(BRIBE_FM1) || defined(T303_READY)
-using Wavetable = const int16_t*;
-[[gnu::always_inline]] inline float readTable(const int16_t* table, int32_t index, float frac) {
-	const int32_t a = table[index];
-	return ((float)a + frac * (float)(table[index + 1] - a)) * tb303_scale;
+struct Wavetable { const int16_t* at; int32_t shorter; }; // (its points are 1 << shorter of the whole table's apart)
+[[gnu::always_inline]] inline float readTable(Wavetable table, int32_t index, float frac) {
+	frac = ((float)(index & ((1 << table.shorter) - 1)) + frac) * (table.shorter == 0 ? 1.f : table.shorter == 1 ? 0.5f : 0.25f);
+	const int16_t* const p = table.at + (index >> table.shorter);
+	return ((float)p[0] + frac * (float)(p[1] - p[0])) * tb303_scale;
 }
 #else
 using Wavetable = const float*;

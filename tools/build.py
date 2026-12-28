@@ -296,13 +296,13 @@ def build_app():
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
     if kit:
         ed, fd = SRC / "bench" / "src_eng" / "dsp", SRC / "bench" / "src_filter" / "dsp" / "filter"
-        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o"), (SRC / "bribe" / "stock.cpp", OUT / "bribe_stock.o"), (SRC / "bribe" / "fast_maths.cpp", OUT / "bribe_fast_maths.o")]   # BRIBERSAW
+        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o"), (SRC / "bribe" / "stock.cpp", OUT / "bribe_stock.o"), (SRC / "bribe" / "chip.cpp", OUT / "bribe_chip.o"), (SRC / "bribe" / "fast_maths.cpp", OUT / "bribe_fast_maths.o")]   # BRIBERSAW
         voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
             SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
             SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
             *[ed / "drum_synth" / (f + ".cpp") for f in ("drum_synth", "cyc", "gin", "ultrakik", "xia", "brophet", "broog", "brash101")],
             *[ed / "filter" / (f + ".cpp") for f in ("bruno106", "brophet", "broog")], ed / "tb303" / "open303.cpp",
-            *[fd / (f + ".cpp") for f in ("filter_set", "lpladder", "hpladder", "svf")])]
+            *[fd / (f + ".cpp") for f in ("filter_set", "lpladder", "hpladder", "svf", "chip_filter")])]
         if os.environ.get("OSC_BENCH") == "1":   # BRIBERSAW and the DX7: a speed test (bench/osc)
             dx = SRC / "bench" / "src_dx"
             voice += [(f, OUT / ("osc_" + f.stem + ".o")) for f in (SRC / "bench" / "osc" / "osc_bench.cpp",
