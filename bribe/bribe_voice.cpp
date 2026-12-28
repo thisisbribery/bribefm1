@@ -13,6 +13,7 @@
 #include "chip.h"
 #include "dx.h"
 #include "drive.h"
+#include "rings.h"
 #include "stock.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
@@ -307,6 +308,7 @@ struct Patch {
 	int32_t oscTune2;
 	uint8_t lpfMode, hpfMode, route; ///< The Deluge's FilterMode and FilterRoute
 	uint8_t kindOf;      ///< dsynth::Engine
+	bool rings() const { return engine && kindOf == (uint8_t)dsynth::Engine::RINGS; } ///< BRIBERING (fm1::Rings), its settings in drumBytes too
 	uint8_t drive;       ///< Saturation: its type, plus one. How much is in value[DRIVE]
 	uint8_t drumBytes[dsynth::Patch::NUM_PARAMS]; ///< The engine's settings, as the Deluge saves them
 	int8_t drumGroup[14]; ///< The cable group each engine control's param has, or -1 (control())
@@ -452,7 +454,16 @@ struct Osc {
 	SawPair& saws() { return *(SawPair*)engine; }
 	static_assert(sizeof(StockPair) <= sizeof engine);
 	StockPair& stock() { return *(StockPair*)engine; }
+	static_assert(sizeof(fm1::Rings) <= sizeof engine);
+	fm1::Rings& rings() { return *(fm1::Rings*)engine; } ///< (its strings go on over the oscillators after it: takeSlot())
+	/// What's left for them, in samples
+	static int ringsRoom(int oscs);
 };
+int Osc::ringsRoom(int oscs) { return oscs < 2 ? 0 : (oscs * (int)sizeof(Osc) - (int)__builtin_offsetof(Osc, engine) - (int)sizeof(fm1::Rings)) / 2; }
+/// The oscillators' memory a voice of BRIBERING takes: MODAL and FM have no strings
+constexpr int ringsOscs(int model, bool four) {
+	return model == fm1::Rings::MODAL || model == fm1::Rings::FM ? 1 : four && model != fm1::Rings::STRING ? 8 : 6;
+}
 /// The Deluge's own filters for a voice (FilterSet): the ladders, SVF and HPF with their sample loops in float, the
 /// engines' filters as they are. All zeroes is its reset state
 struct Filters {
@@ -606,6 +617,7 @@ struct Head : Work {
 	bool loaded;              ///< A synth's settings are in (a 303 has its own)
 	uint8_t loadedGeneration;
 	uint8_t oscEach;          ///< A synth's oscillators a voice
+	bool oneRun;              ///< ... and they lie one after the other
 	uint8_t hungry;           ///< A note's waiting for a voice from the other tracks: for how many halves. kStarved: there's none, its own oldest goes
 	uint8_t place, placeNext; ///< A track's first channel of the stream (bribe.h). It moves between halves
 	bool monoOut;             ///< The stream has one channel for it: the Deluge does its pan
@@ -1568,7 +1580,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 	if (P.stock)
 		startStock(slot, fresh);
 	for (int u = 0; u < P.unison; u++) {
-		if (P.saws || P.stock)
+		if (P.saws || P.stock || P.rings())
 			;
 		else if (P.engine) { // (the Deluge's voice gets a newly built one too. Here it keeps what it worked out for its settings)
 			auto& o = osc(slot, u);
@@ -2063,6 +2075,34 @@ bool stockBlock(Voice& v, int slot, int32_t pitch, const int32_t* from, const in
 	sumsThrough(v, slot, *this->sawSums, j.summed, j.smooth, std::max<int32_t>(v.final[FOLD], 0), n, wide, through);
 	return true;
 }
+/// BRIBERING: its samples as they come. False if it made nothing
+bool ringsBlock(Voice& v, int slot, int32_t pitch, int32_t n, float* to, bool& ended) {
+	OscT& o = osc(slot, 0);
+	uint32_t inc = o.increment;
+	if (!o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
+		return false;
+	fm1::Rings& voice = o.rings();
+	if (o.trigger) {
+		o.trigger = false;
+		static uint32_t seed = 0x2545F491u; // (the Deluge's own)
+		voice.reset(seed);
+		seed = seed * 2891336453u + 0x9E3779B9u;
+		voice.strike();
+	}
+	auto at = [&](int k) {
+		const int g = P.drumGroup[k];
+		return knob(g < 0 ? value[kDrumParams[k]] : controlIn(v, g, kDrumParams[k]));
+	};
+	using C = dsynth::DrumControls;
+	constexpr float kMost = 0.9995f;
+	const auto& patch = ((const dsynth::Patch*)drumPatch)->bytes();
+	const float turns = (asDeluge ? 1.f : 0.99957275f) / 4294967296.f;
+	const fm1::RingsSettings set{std::min(at(C::RINGS_STRUCTURE), kMost), at(C::RINGS_BRIGHTNESS), std::min(at(C::RINGS_DAMPING), kMost),
+	                             std::min(at(C::RINGS_POSITION), kMost), at(C::RINGS_BOW), at(C::RINGS_DRIVE),
+	                             patch[dsynth::Patch::RINGS_MODEL], (uint8_t)(patch[dsynth::Patch::RINGS_POLY] ? 4 : 2)};
+	ended = !voice.render(set, to, n, (float)inc * turns, (float)std::min(inc, o.increment) * turns, Osc::ringsRoom(oscEach));
+	return true;
+}
 /// An engine's voice (dsynth::Voice), filters included: a block into oscOut, stereo if wide. False if it made nothing
 bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, bool wide, bool& ended, int* through) {
 	if (value[OSC_A_VOLUME] == kMin)
@@ -2072,7 +2112,7 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 	if constexpr (!kTribe) {
 		const deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
 		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
-		if (!wide && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
+		if (!wide && v.final[VOICE_FEEDBACK] <= 0 && (P.rings() || dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
 			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2
 			        : bribe_filter::broogFits(fs) ? 5 : bribe_filter::sh101Fits(fs) ? 6 : 0;
 		if (P.drive && whole != 4)
@@ -2089,13 +2129,25 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 	for (int32_t i = 0; i < count; i++)
 		x[i] = 0;
 	dsynth::DrumControls controls;
-	for (int k = 0; k < 14; k++) {
+	const dsynth::Patch& patch = *(const dsynth::Patch*)drumPatch;
+	bool any = false;
+	if constexpr (!kTribe)
+		if (P.rings()) {
+			any = ringsBlock(v, slot, pitch, n, chunk, ended);
+			if (any && !whole) {
+				float amp = (float)v.oscLevel;
+				for (int32_t i = 0; i < n; i++)
+					x[i] = (int32_t)std::clamp(chunk[i] * (amp += (float)oscStep), -2147483520.f, 2147483520.f);
+				if (wide)
+					for (int32_t i = n - 1; i >= 0; i--)
+						x[2 * i] = x[2 * i + 1] = x[i];
+			}
+		}
+	for (int k = 0; k < 14 && !P.rings(); k++) {
 		const int g = P.drumGroup[k];
 		controls.values[k] = g < 0 ? value[kDrumParams[k]] : controlIn(v, g, kDrumParams[k]);
 	}
-	const dsynth::Patch& patch = *(const dsynth::Patch*)drumPatch;
-	bool any = false;
-	for (int u = 0; u < P.unison; u++) {
+	for (int u = 0; u < P.unison && !P.rings(); u++) {
 		OscT& o = osc(slot, u);
 		uint32_t inc = o.increment;
 		if (!o.playing || !bend(inc, pitch) || !bend(inc, v.final[A_PITCH]))
@@ -2857,9 +2909,13 @@ RARE bool setup(const uint8_t* b, int32_t length) {
 		for (int i = 0; i < bytes; i++)
 			q.drumBytes[i] = at2[i];
 	const dsynth::Engine engine = bytes && !q.saws && !q.stock ? (dsynth::Engine)q.drumBytes[dsynth::Patch::ENGINE] : dsynth::Engine::BRUNO106;
+	const bool rings = q.engine && !q.saws && !q.stock && dsynth::isRings(engine);
+	if (rings && (kTribe || q.unison != 1 || q.drumBytes[dsynth::Patch::RINGS_MODEL] >= fm1::Rings::MODELS))
+		return false;
+	const int oscsWanted = rings ? ringsOscs(q.drumBytes[dsynth::Patch::RINGS_MODEL], q.drumBytes[dsynth::Patch::RINGS_POLY] != 0) : q.unison;
 	q.env2 = q.engine && !q.stock && dsynth::isBrophet(engine);
 	q.kindOf = q.saws ? 255 : q.stock ? 254 : (uint8_t)engine;
-	q.drum = q.engine && !q.saws && !q.stock && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
+	q.drum = q.engine && !q.saws && !q.stock && !rings && !dsynth::isBruno106(engine) && !dsynth::isBrophet(engine) && !dsynth::isBroog(engine) && !dsynth::isBrash101(engine);
 	// BRUNO106 going over to the way with an HPF and FEEDBACK carries on with its notes
 	const bool carry = !kTribe && loaded && q.engine && !q.saws && !q.stock && !P.engine && dsynth::isBruno106(engine) && q.unison == P.unison;
 	const bool another = !carry && (q.engine != P.engine || q.kindOf != P.kindOf);
@@ -2897,11 +2953,11 @@ RARE bool setup(const uint8_t* b, int32_t length) {
 			if (cable[old].to == in[c].to && cable[old].from == in[c].from)
 				in[c].amount = cable[old].amount;
 	}
-	if (q.unison != P.unison || another) // each slot's oscillators move
+	if (q.unison != P.unison || another || (!kTribe && oscEach && oscEach != oscsWanted)) // each slot's oscillators move
 		silence();
 #ifdef BRIBE_FM1
 	if (q.unison != P.unison || another || !loaded) // (a guess, until it has played: a big chord may be the first thing)
-		voiceTicks = q.saws ? 2000 : 1000 * q.unison;
+		voiceTicks = q.saws || rings ? 2000 : 1000 * q.unison;
 #endif
 	if constexpr (!kTribe)
 		if (carry)
@@ -2967,7 +3023,11 @@ RARE bool setup(const uint8_t* b, int32_t length) {
 		}
 	P = q;
 	if constexpr (!kTribe)
-		slotsFor(*this, q.unison);
+	{
+		if (const bool run = rings && oscsWanted > 1; run != oneRun)
+			slotsFor(*this, 0), oneRun = run;
+		slotsFor(*this, oscsWanted);
+	}
 	memset(drumPatch, 0, sizeof drumPatch);
 	for (int i = 0; i < dsynth::Patch::NUM_PARAMS; i++)
 		((dsynth::Patch*)drumPatch)->bytes()[i] = q.drumBytes[i];
@@ -3179,9 +3239,13 @@ bool takeSlot(Bruno& track) {
 	if (s == kSlots || !track.oscEach)
 		return false;
 	uint8_t* const at = polyOscAt[s];
-	for (o = kOscs - 1; o >= oscFrom && u < track.oscEach; o--)
-		if (!oscOf[o])
-			at[u++] = (uint8_t)o;
+	if (track.oneRun) // BRIBERING's strings: from the other end, so that both stay in few pieces
+		for (o = oscFrom; o < kOscs && u < track.oscEach; o++)
+			oscOf[o] ? u = 0 : (at[u] = (uint8_t)o, u++);
+	else
+		for (o = kOscs - 1; o >= oscFrom && u < track.oscEach; o--)
+			if (!oscOf[o])
+				at[u++] = (uint8_t)o;
 	if (u < track.oscEach)
 		return false;
 	while (u--) {
@@ -4276,6 +4340,20 @@ static uint32_t tracksTo; ///< How far both cores read the tracks' ring this hal
 static RARE bool roomFor(int count) {
 	oscFrom = (uint8_t)oscsUnder(count); // (none of those for anybody from here on)
 	int short_ = 0;
+	for (Bruno& track : tracks) // BRIBERING's strings can't move: their notes there fade, then go
+		for (int k = track.oneRun ? track.slotsHere - 1 : -1; k >= 0; k--)
+			if (const int s = track.slotAt[k]; polyOscAt[s][0] < oscFrom) {
+				if (polyVoices[s].used && roomWaits < 8) {
+					polyVoices[s].env[0].release(FAST_RELEASE);
+					short_ = 1;
+				}
+				else
+					giveSlot(track, k);
+			}
+	if (short_) {
+		roomWaits++;
+		return false;
+	}
 	for (int o = 0; o < kOscs; o++)
 		short_ += o < oscFrom ? oscOf[o] != 0 : oscOf[o] == 0 ? -1 : 0;
 	while (short_ > 0) {

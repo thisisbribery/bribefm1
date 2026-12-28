@@ -35,7 +35,7 @@ enum {
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
 #define BRIBE_SETUP_VERSION 4
-#define BRIBE_WIRE_VERSION 9         /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation */
+#define BRIBE_WIRE_VERSION 10        /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation. 10: BRIBERING */
 #define BRIBE_SETUP_MOST 440
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25

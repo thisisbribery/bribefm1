@@ -296,7 +296,7 @@ def build_app():
     tribe = []                       # TRIBE_BENCH=1: the Deluge's drum voices, a speed test (bench/bench_tribe.cpp)
     if kit:
         ed, fd = SRC / "bench" / "src_eng" / "dsp", SRC / "bench" / "src_filter" / "dsp" / "filter"
-        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o"), (SRC / "bribe" / "stock.cpp", OUT / "bribe_stock.o"), (SRC / "bribe" / "chip.cpp", OUT / "bribe_chip.o"), (SRC / "bribe" / "dx.cpp", OUT / "bribe_dx.o"), (SRC / "bribe" / "drive.cpp", OUT / "bribe_drive.o"), (SRC / "bribe" / "fast_maths.cpp", OUT / "bribe_fast_maths.o")]   # BRIBERSAW
+        voice += [(SRC / "bribe" / "saws.cpp", OUT / "bribe_saws.o"), (SRC / "bribe" / "stock.cpp", OUT / "bribe_stock.o"), (SRC / "bribe" / "chip.cpp", OUT / "bribe_chip.o"), (SRC / "bribe" / "dx.cpp", OUT / "bribe_dx.o"), (SRC / "bribe" / "drive.cpp", OUT / "bribe_drive.o"), (SRC / "bribe" / "rings.cpp", OUT / "bribe_rings.o"), (SRC / "bribe" / "fast_maths.cpp", OUT / "bribe_fast_maths.o")]   # BRIBERSAW
         voice += [(f, OUT / ("eng_" + f.parent.name + "_" + f.stem + ".o")) for f in (
             SRC / "bench" / "eng" / "stubs.cpp", SRC / "bench" / "eng" / "tables303.cpp", SRC / "bench" / "shim_filter" / "filter_tables.cpp",
             SRC / "bench" / "src_tribe" / "dsp" / "drum_synth" / "tribe.cpp",
