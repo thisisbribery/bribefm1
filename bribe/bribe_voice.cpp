@@ -12,6 +12,7 @@
 #include "saws.h"
 #include "chip.h"
 #include "dx.h"
+#include "drive.h"
 #include "stock.h"
 #include "bribe_float_filter.h" // (first: it opens the filters' private parts) the Deluge's filters
 #include "dsp/drum_synth/broog.h"
@@ -177,6 +178,7 @@ enum {
 	FIRST_EXP, LPF_FREQ = FIRST_EXP, PITCH, A_PITCH, B_PITCH, MOD0_PITCH, MOD1_PITCH, HPF_FREQ, LFO_RATE_L1, LFO_RATE_L2,
 	ENV_ATTACK, ENV_DECAY = ENV_ATTACK + 4, ENV_RELEASE = ENV_DECAY + 4,
 	LOCALS = ENV_RELEASE + 4,
+	DRIVE = LOCALS + 3, ///< (in the place of the Deluge's mod FX depth, which stays there)
 	LFO_RATE_G1 = LOCALS + 7, LFO_RATE_G2, PARAMS
 };
 enum { LFO_G1, LFO_G2, SIDECHAIN, ENV_0, LFO_L1 = ENV_0 + 4, LFO_L2, SRC_X, SRC_Y, AFTERTOUCH, VELOCITY, NOTE, RANDOM, SOURCES };
@@ -305,6 +307,7 @@ struct Patch {
 	int32_t oscTune2;
 	uint8_t lpfMode, hpfMode, route; ///< The Deluge's FilterMode and FilterRoute
 	uint8_t kindOf;      ///< dsynth::Engine
+	uint8_t drive;       ///< Saturation: its type, plus one. How much is in value[DRIVE]
 	uint8_t drumBytes[dsynth::Patch::NUM_PARAMS]; ///< The engine's settings, as the Deluge saves them
 	int8_t drumGroup[14]; ///< The cable group each engine control's param has, or -1 (control())
 };
@@ -933,6 +936,12 @@ template <bool kTribe> struct Snd : Head {
 	static constexpr int kDxCables = (int)(sizeof(fm1::DxPatch) / sizeof(Cable));
 	static_assert(sizeof(Cable) == sizeof(Group) && kDxCables * sizeof(Cable) == sizeof(fm1::DxPatch));
 	fm1::DxPatch& dxPatch(int k) { return *(fm1::DxPatch*)(k ? (void*)(group + kCables - kDxCables) : (void*)(cable + kCables - kDxCables)); }
+	/// ... and the saturation's settings, before the first's
+	static constexpr int kDriveCables = (int)((sizeof(fm1::Drive) + sizeof(Cable) - 1) / sizeof(Cable));
+	fm1::Drive& driveSettings() { return *(fm1::Drive*)(cable + kCables - (isDx(0) ? kDxCables : 0) - kDriveCables); }
+	/// A voice's, where BRUNO106's own loop has its filter (a sound with drive isn't played by that)
+	static_assert(sizeof(fm1::DriveState) <= sizeof(Channel));
+	static fm1::DriveState& driveOf(Voice& v) { return *(fm1::DriveState*)&v.filter; }
 	bool isDx(int k) const { return P.stock && stockSet().mode == StockSet::SUBTRACTIVE && stockSet().wave[k] == StockSet::DX7; }
 	Glide glides[kGlides];
 	uint32_t knobAt[PARAMS];
@@ -1531,6 +1540,8 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 		else
 			memset(&v.filter, 0, sizeof v.filter);
 		v.filter.wasOff = false;
+		if (P.drive)
+			driveOf(v).clear();
 	}
 	if (P.polyphony != LEGATO && portamento != kMin && lastNote != kMin)
 		glideFrom(v);
@@ -1992,7 +2003,7 @@ bool sawBlock(Voice& v, int slot, int32_t pitch, const int32_t (&from)[2], const
 void sumsThrough(Voice& v, int slot, fm1::SawSums& sums, bool summed, bool smooth, int32_t folded, int32_t n, bool wide, int& through) {
 	float *const l = chunk, *const r = scratch;
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	const bool lean = sawsLean() && !(kTribe && wide) && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
+	const bool lean = sawsLean() && !((kTribe || P.drive) && wide) && filtersOn(slot) && v.final[VOICE_FEEDBACK] <= 0 && bribe_filter::coldLpf(fs)
 	                  && (!fs.HPFOn || bribe_filter::leanHpfFits(fs));
 	bool hpf = lean && fs.HPFOn;
 	if (summed)
@@ -2011,7 +2022,7 @@ void sumsThrough(Voice& v, int slot, fm1::SawSums& sums, bool summed, bool smoot
 		if (wide)
 			bribe_filter::leanHpf(fs.hpfilter.ladder, filters[slot].r, r, n);
 	}
-	if (lean && !kTribe) // (renderVoice() has the ladder and the voice's level still to do)
+	if (lean && !kTribe && !P.drive) // (renderVoice() has the ladder and the voice's level still to do)
 		through = 7;
 	else if (lean) {
 		bribe_filter::leanLadder(fs, filters[slot].l, l, oscOut, n, 1.f, 0.f);
@@ -2064,6 +2075,8 @@ bool engineBlock(Voice& v, int slot, int32_t pitch, int32_t oscStep, int32_t n, 
 		if (!wide && v.final[VOICE_FEEDBACK] <= 0 && (dsynth::isBrophet(kind) || dsynth::isBroog(kind) || dsynth::isBrash101(kind)))
 			whole = !filtersOn(slot) ? 3 : bribe_filter::coldLadderFits(fs) ? 4 : fs.LPFOn && !fs.HPFOn && fs.lpfMode_ == FilterMode::BROPHET && fs.lpfilter.brophet.plain() ? 2
 			        : bribe_filter::broogFits(fs) ? 5 : bribe_filter::sh101Fits(fs) ? 6 : 0;
+		if (P.drive && whole != 4)
+			whole = 0;
 	}
 	else {
 		const auto kind = (dsynth::Engine)((const dsynth::Patch*)drumPatch)->bytes()[dsynth::Patch::ENGINE];
@@ -2429,7 +2442,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 #endif
 		constexpr float kUnit = 1.f / 2147483648.f;
 		tail = sink && !wide && !stereo ? sink : nullptr;         // (renderVoice's out loop on into the kit)
-		KitSink* const direct = tail && !filtersOn(slot) ? tail : nullptr; // (drumBlock's last pass too, when no row filter)
+		KitSink* const direct = tail && !P.drive && !filtersOn(slot) ? tail : nullptr; // (drumBlock's last pass too, when no row filter)
 		first = !drumBlock(v, slot, pitch, oscStep, n, ended, changed, direct, (float)v.level * kUnit, (float)step * kUnit);
 		if (direct && (direct->used || first)) { // (first: nothing from it this block, nothing to add)
 #ifdef TRIBE_PROF
@@ -2542,7 +2555,19 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		panTo(pan, l, r);
 	constexpr float kUnit = 1.f / 2147483648.f;
 	float amp = fm ? 1.f : (float)v.level * kUnit;
-	const float ampStep = fm ? 0.f : (float)step * kUnit;
+	float ampStep = fm ? 0.f : (float)step * kUnit;
+	if (P.drive) {
+		if (!fm)
+			for (int32_t i = 0; i < n; i++) {
+				amp += ampStep;
+				if (wide)
+					oscOut[2 * i] *= amp, oscOut[2 * i + 1] *= amp;
+				else
+					oscOut[i] *= amp;
+			}
+		fm1::drive(driveSettings(), value[DRIVE], driveOf(v), oscOut, n, wide);
+		amp = 1.f, ampStep = 0.f;
+	}
 	if (through) {
 		const float in = oscLevelWas, inStep = (float)oscStep, gl = (float)l * (1.f / 1073741824.f), gr = (float)r * (1.f / 1073741824.f);
 		if constexpr (!kTribe) {
@@ -2743,7 +2768,7 @@ static void splitId(uint32_t id, uint32_t& to, uint8_t& from) {
 static int32_t get14(const uint8_t* b) { return (((int32_t)b[0] << 7) | b[1]) - 8192; }
 
 /// SETUP, as share_link.cpp writeSetup() there. The voices carry on
-bool setup(const uint8_t* b, int32_t length) {
+RARE bool setup(const uint8_t* b, int32_t length) {
 	constexpr int32_t kFixed = 45;
 	if (length == 0) { // the Deluge has no track for us any more
 		silence();
@@ -2764,6 +2789,9 @@ bool setup(const uint8_t* b, int32_t length) {
 	const uint8_t* const cablesAt = b + kFixed + bytes;
 	Patch q;
 	memset(&q, 0, sizeof q);
+	q.drive = (uint8_t)((b[39] >> 1) & 7);
+	if (q.drive && (q.drive > (int)deluge::dsp::SaturationType::NUM_TYPES || b[40] + kDriveCables > (dx[0] || dx[1] ? kCables - kDxCables : kCables) || (!kTribe && !b[37])))
+		return false;
 	q.saw = b[2] & 1;
 	q.pulse = b[2] & 2;
 	q.snappy = b[2] & 4;
@@ -2886,7 +2914,7 @@ bool setup(const uint8_t* b, int32_t length) {
 					e->bruno106Ready_ = true;
 					o.made = 0;
 				}
-				memset(&filters[s], 0, sizeof filters[s]), filters[s].takeOver = voices[s].used && voices[s].filter.primed;
+				memset(&filters[s], 0, sizeof filters[s]), filters[s].takeOver = !q.drive && voices[s].used && voices[s].filter.primed;
 			}
 	uint32_t done = 0;
 	int at = 0;
@@ -2930,6 +2958,13 @@ bool setup(const uint8_t* b, int32_t length) {
 			if ((int)(group[i].to & 0xFF) == kDrumParams[k])
 				q.drumGroup[k] = (int8_t)i;
 	}
+	if (!q.drive != !P.drive)
+		for (Voice& v : all()) {
+			if (q.drive)
+				driveOf(v).clear();
+			else
+				memset(&v.filter, 0, sizeof v.filter), v.filtersWere = false, v.filter.wasOff = true;
+		}
 	P = q;
 	if constexpr (!kTribe)
 		slotsFor(*this, q.unison);
@@ -2944,6 +2979,10 @@ bool setup(const uint8_t* b, int32_t length) {
 			own.edition += __builtin_memcmp(own.p, dx[k], sizeof own.p) != 0;
 			memcpy(own.p, dx[k], sizeof own.p);
 		}
+	if (P.drive) {
+		fm1::Drive& d = driveSettings();
+		d.known = false, d.type = (uint8_t)(P.drive - 1);
+	}
 	eng_epoch = ((eng_epoch + 2) & ~1u) | (uint32_t)core | (eng_epoch >= 0xFFFFFFFCu ? 2u : 0u); // (never 0, and never what the other core makes it just now)
 	commonStale = true;
 	plainKnown = false;
@@ -3003,6 +3042,8 @@ void run(uint8_t type, const uint8_t* b) {
 	case BRIBE_UNPATCHED:
 		if (b[0] == BRIBE_PORTAMENTO)
 			portamento = (int32_t)get32(b + 1);
+		else if (b[0] == BRIBE_SATURATION)
+			knobMoved(DRIVE, (int32_t)get32(b + 1));
 		break;
 	case BRIBE_CABLE: {
 		uint32_t to;
