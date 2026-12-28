@@ -442,6 +442,9 @@ static void fm1__breath_frame(void)               /* (a new frame, before column
     x = x & 256u ? 511u - x : x;                   /* a triangle 0..255 */
     x = x * x * (768u - 2u * x) >> 16;             /* smoothstep, 0..255 */
     x = x * x * q[0] >> 8;                         /* squared (the eye), x the peak: B, of lit /65536 */
+#if BRIBE_ONLY
+    x += q[1];                                     /* (never dark: from the glow the other buttons have) */
+#endif
     if (x <= q[1]) {                               /* up to the glow: a share of the pulse */
         fm1__br_lv = (uint16_t)(x * q[2] >> 16);
         fm1__br_lit = 0;

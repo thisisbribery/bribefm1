@@ -67,7 +67,9 @@ namespace {
 
 constexpr int32_t kMin = -2147483647 - 1, kMax = 2147483647;
 constexpr int kTracks = BRIBE_TRACKS; ///< Synths and 303s. The synths share the voices and oscillators, as each needs them (feed())
-constexpr int kRows = 16;       ///< Of all the kits
+constexpr int kRows = 32;       ///< Of all the kits, at most
+constexpr int kOwnRows = 16;    ///< Those that always have their memory. The others' is the synths' oscillators' too (Shed)
+constexpr int kKits = BRIBE_KITS;
 constexpr int kSlots = 32;      ///< The voices they share, the ones fading out counted
 constexpr int kStartSlots = 10; ///< What a track has to begin with
 constexpr int kPlaying = 8;     ///< asDeluge: voices before the oldest makes way
@@ -2654,9 +2656,33 @@ int count() const {
 }
 };
 BIG Bruno tracks[kTracks]; ///< Each a synth, or a 303 (acidOf())
-BIG Voice polyVoices[kSlots];
-BIG Filters polyFilters[kSlots];
-BIG Osc polyOscs[kOscs];
+using Row = Snd<true>;
+/// The kits' rows and the synths' voices, in one piece: the rows past the sixteenth lie over the oscillators, from the first
+/// on. So the synths take theirs from the last one down, and what there is goes to whoever needs it: a row (4.1 oscillators)
+/// or more notes. rowsHere and oscFrom say where the one ends and the other begins
+union Shed {
+	Shed() {}
+	Row row[kRows];
+	struct {
+		uint8_t own[kOwnRows * sizeof(Row)];
+		Osc osc[kOscs];
+		Voice voice[kSlots];
+		Filters filter[kSlots];
+	} syn;
+};
+BIG Shed shed;
+constexpr Row (&rows)[kRows] = shed.row;
+constexpr Osc (&polyOscs)[kOscs] = shed.syn.osc;
+constexpr Voice (&polyVoices)[kSlots] = shed.syn.voice;
+constexpr Filters (&polyFilters)[kSlots] = shed.syn.filter;
+uint8_t rowsHere = kOwnRows, oscFrom = 0; ///< The rows with memory, and the first oscillator that's the synths' then
+constexpr int oscsUnder(int count) {
+	return count <= kOwnRows ? 0 : count > 29 ? kOscs : std::min<int>(kOscs, ((count - kOwnRows) * (int)sizeof(Row) + (int)sizeof(Osc) - 1) / (int)sizeof(Osc));
+}
+static_assert(29 * sizeof(Row) <= __builtin_offsetof(Shed, syn.voice)); // (past 29 no synth has any, so nobody's voice is under a row)
+#ifdef BRIBE_FM1
+static_assert(sizeof(Row) == 4456 && sizeof(Osc) == 1080 && oscsUnder(29) == 54); // what the Deluge counts by (share_link.cpp there)
+#endif
 uint8_t slotOf[kSlots], oscOf[kOscs]; ///< Whose each is: the track's number plus one, 0 nobody's
 uint8_t polyOscAt[kSlots][kUnison];
 /// One of nobody's voices to a track, and its oscillators. As at boot: what they worked out was another sound's
@@ -2667,7 +2693,7 @@ bool takeSlot(Bruno& track) {
 	if (s == kSlots || !track.oscEach)
 		return false;
 	uint8_t* const at = polyOscAt[s];
-	for (; o < kOscs && u < track.oscEach; o++)
+	for (o = kOscs - 1; o >= oscFrom && u < track.oscEach; o--)
 		if (!oscOf[o])
 			at[u++] = (uint8_t)o;
 	if (u < track.oscEach)
@@ -2717,8 +2743,8 @@ bool oneMore(Bruno& track) {
 	int slotsLeft = 0, oscsLeft = 0; // (all there is to have: if it's not enough, nobody gives any up for nothing)
 	for (uint8_t of : slotOf)
 		slotsLeft += !of;
-	for (uint8_t of : oscOf)
-		oscsLeft += !of;
+	for (int o = oscFrom; o < kOscs; o++)
+		oscsLeft += !oscOf[o];
 	for (Bruno& other : tracks)
 		if (&other != &track)
 			if (const int spare = std::min(idleIn(other) - least, other.slotsHere - 2); spare > 0)
@@ -2765,7 +2791,7 @@ void feed() {
 			got = true;
 		if (!track.hungry)
 			continue;
-		const int share = track.oneNote() ? 2 : std::max(2, std::min(free, kOscs / track.oscEach) / polys);
+		const int share = track.oneNote() ? 2 : std::max(2, std::min(free, (kOscs - oscFrom) / track.oscEach) / polys);
 		if (got)
 			track.hungry = track.wantsSlot() ? track.hungry + 1 : 0;
 		else if (track.slotsHere < share && track.hungry < kStarved) {
@@ -2781,8 +2807,6 @@ void feed() {
 			track.hungry = kStarved;
 	}
 }
-using Row = Snd<true>;
-BIG Row rows[kRows]; ///< The rows of a kit, or of two
 } // namespace
 /// What a core works a voice's block out in. A 303's parts are there too (bench/eng/open303_fm1.h): it's never while a synth's are
 extern "C" { alignas(8) float bribe_work[2][6 * kBlock]; }
@@ -2796,6 +2820,13 @@ void toCore(Work& one, int core) {
 }
 uint8_t rowKit[kRows]; ///< Which kit each is in
 int32_t postReverbWas[kRows];
+/// Where a kit's sound goes: its pair of channels. shared: kits with no effects of their own all go in one, and that goes into
+/// the song's mix as it is, so their volume's done here
+struct Place {
+	uint8_t pair;
+	bool shared;
+	int32_t volume;
+} kitAt[kKits], kitNext[kKits]; ///< This half's, and from the next (both cores write it, the same)
 /// Whether a message's row byte means this one: its number, 64 + a kit for all of that kit's, 127 for all
 INLINE bool meant(uint8_t b, int k) { return b == k || b == 127 || (b >= 64 && b - 64 == rowKit[k]); }
 uint8_t kitGeneration;
@@ -2961,7 +2992,7 @@ RARE void trackSetup(Bruno& track, const uint8_t* b, int32_t length) {
 
 // --- Events in, from the USB interrupt ---------------------------------------------------------------------------------
 
-static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 0, 0, 0, 0};
+static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 6, 0, 0, 0};
 constexpr uint32_t kRing = 4096;
 extern "C" {
 LOW int32_t bribe_out[2][BRIBE_CHANNELS][BRIBE_HALF];
@@ -3076,7 +3107,7 @@ static void take(uint8_t b) {
 	case 8:
 		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
 		// here (a SETUP without its length was 32 KB copied over whatever comes after a buffer), or the message ends
-		if (b > (BRIBE_OF_TRACK | BRIBE_MARK) || (b & 15) > BRIBE_MARK || (b < 16) != ((b & 15) == BRIBE_TIME || (b & 15) == BRIBE_MARK)) {
+		if (b > (BRIBE_OF_TRACK | BRIBE_MARK) || ((b & 15) > BRIBE_MARK && b != (BRIBE_OF_ROW | BRIBE_PLACE)) || (b < 16) != ((b & 15) == BRIBE_TIME || (b & 15) == BRIBE_MARK)) {
 			drop();
 			rx.state = 0;
 			return;
@@ -3218,7 +3249,7 @@ static struct {
 	uint32_t from, eventTime;
 	uint32_t generationAt; ///< The last row's settings it took in this half: where they were, and
 	uint8_t generation;    ///< which. 0 none
-	uint16_t rows;         ///< Its rows, a bit each
+	uint32_t rows;         ///< Its rows, a bit each
 	bool tight;            ///< The last half only just made it
 } kitPass[2];
 extern "C" int bribe_voices(void) {
@@ -3273,7 +3304,7 @@ extern "C" uint32_t bribe_late(uint32_t* worst) {
 	return clk.late;
 }
 extern "C" int32_t bribe_margin(void) { return clk.margin; }
-struct Cost {
+BIG struct Cost {
 	uint32_t steady; ///< The last half's, less its notes' starts and knobs
 	uint32_t dear;   ///< Up at once, down slowly: what to reckon with when the work's shared out
 	void took(uint32_t ticks, uint32_t events, uint32_t slow) {
@@ -3282,6 +3313,8 @@ struct Cost {
 	}
 } cost[kTracks + kRows];           ///< The tracks', then the rows'
 uint8_t dearest[kTracks + kRows];  ///< Their order, kept: it hardly changes from one half to the next
+static uint8_t roomWaits; ///< Halves that a row's been waiting for its memory
+static uint32_t kitSeen;  ///< How far the kits' ring has been looked through for new rows (lookForRows())
 extern "C" void bribe_reset(int likeDeluge) {
 	asDeluge = likeDeluge;
 	std::fill(oscOf, oscOf + kOscs, 0);
@@ -3307,10 +3340,17 @@ extern "C" void bribe_reset(int likeDeluge) {
 	ahead.skipTo = ringTo;
 	for (uint32_t& at : ahead.last)
 		at = ringTo;
+	memset(shed.syn.osc, 0, sizeof shed.syn.osc); // (there may have been rows in it)
+	rowsHere = kOwnRows, oscFrom = 0, roomWaits = 0;
+	kitSeen = kTo;
+	for (int k = 0; k < kKits; k++)
+		kitAt[k] = kitNext[k] = {(uint8_t)(k % 5), false, 0};
 	for (int k = 0; k < kRows; k++) {
-		rows[k].reset();
 		postReverbWas[k] = 0;
 		rowKit[k] = 0;
+	}
+	for (int k = 0; k < kOwnRows; k++) {
+		rows[k].reset();
 		toCore(rows[k], 1);
 	}
 	kitGeneration = 0;
@@ -3593,7 +3633,7 @@ static void kCopy(uint8_t* to, uint32_t at, uint32_t n) {
 	while (n--)
 		*to++ = kring[at++ & (kRing - 1)];
 }
-/// ROW: the row (meant(). With its settings, 16 more for each kit before its own), then its settings as a track's; nothing
+/// ROW: the row (meant()), then its kit and its settings as a track's; nothing
 /// more, it has no row there any more. One row going back (a knob moved past what we can play) keeps its tails until they
 /// end, so the change is never a gap; all of them go at once (the kit going). at: where in the ring, for the last to count
 static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
@@ -3601,16 +3641,16 @@ static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
 		return;
 	auto& pass = kitPass[c];
 	if (length > 1) {
-		const int k = b[0] & (kRows - 1);
-		if (b[0] >= BRIBE_KITS * kRows || !(pass.rows >> k & 1))
+		const int k = b[0];
+		if (k >= rowsHere || b[1] >= kKits || length < 3 || !(pass.rows >> k & 1))
 			return;
-		rowKit[k] = b[0] / kRows;
+		rowKit[k] = b[1];
 		rows[k].leaving = false;
-		if (rows[k].setup(b + 1, length - 1))
-			pass.generation = b[1], pass.generationAt = at;
+		if (rows[k].setup(b + 2, length - 2))
+			pass.generation = b[2], pass.generationAt = at;
 		return;
 	}
-	for (int k = 0; k < kRows; k++) {
+	for (int k = 0; k < rowsHere; k++) {
 		if (!(pass.rows >> k & 1) || !meant(b[0], k))
 			continue;
 		if (b[0] < 64 && rows[k].loaded) {
@@ -3622,10 +3662,18 @@ static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
 		rows[k].setup(b, 0);
 	}
 }
+/// A row's volume after its reverb send, and its kit's in a shared pair: what the kit's own chain on the Deluge would do to it
+INLINE int32_t rowVolume(int k) {
+	const int32_t own = rows[k].value[LOCALS + 1];
+	const Place& at = kitAt[rowKit[k]];
+	if (!at.shared || own == kMin)
+		return own;
+	return (int32_t)std::clamp<int64_t>((int64_t)own * at.volume >> 27, 1, 430000000); // (0 is "not known yet". The most: rowMix()'s products fit)
+}
 /// rowMix()'s levels for a row's one pass (KitSink). False if it's not here yet
 static bool rowSink(int k, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS, KitSink& sink) {
 	const Row& row = rows[k];
-	const int32_t postFX = row.value[LOCALS], postReverb = row.value[LOCALS + 1], send = row.value[LOCALS + 2];
+	const int32_t postFX = row.value[LOCALS], postReverb = rowVolume(k), send = row.value[LOCALS + 2];
 	if (postFX == kMin || postReverb == kMin)
 		return false;
 	if (postReverbWas[k] == 0)
@@ -3639,7 +3687,7 @@ static bool rowSink(int k, int32_t n, int32_t* outL, int32_t* outR, int32_t* out
 /// A row's sound into the kit: Sound::render()'s processReverbSendAndVolume() there, as it is
 static void rowMix(int k, const int32_t* l, const int32_t* r, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS) {
 	const Row& row = rows[k];
-	const int32_t postFX = row.value[LOCALS], postReverb = row.value[LOCALS + 1], send = row.value[LOCALS + 2];
+	const int32_t postFX = row.value[LOCALS], postReverb = rowVolume(k), send = row.value[LOCALS + 2];
 	if (postFX == kMin || postReverb == kMin)
 		return; // (not here yet)
 	if (postReverbWas[k] == 0)
@@ -3676,10 +3724,17 @@ static void shareOut() {
 		if (hasSound(track))
 			used |= (track.monoOut ? 1u : 3u) << (track.place & 15);
 	}
+	for (int k = 0; k < kKits; k++) {
+		if (kitAt[k].pair != kitNext[k].pair || kitAt[k].shared != kitNext[k].shared) // (as loud as it was, by another way: no ramp)
+			for (int row = 0; row < rowsHere; row++)
+				if (rowKit[row] == k)
+					postReverbWas[row] = 0;
+		kitAt[k] = kitNext[k];
+	}
 	for (int i = 1; i < kTracks + kRows; i++) // (nearly in order already)
 		for (int j = i; j && cost[dearest[j]].dear > cost[dearest[j - 1]].dear; j--)
 			std::swap(dearest[j], dearest[j - 1]);
-	uint8_t kitsOf[2] = {};
+	uint32_t kitsOf[2] = {}; // their channels
 	for (const uint8_t item : dearest) {
 		const uint32_t dear = cost[item].dear;
 		if (item < kTracks) {
@@ -3698,27 +3753,24 @@ static void shareOut() {
 			continue;
 		}
 		const int k = item - kTracks;
+		if (k >= rowsHere)
+			continue;
 		Row& row = rows[k];
 		int core = load[0] >= load[1] || dear <= kShareLeast;
 		if (bribe_share >= 0)
 			core = !(bribe_share & 1024) && !(bribe_share & 2048 && k & 1);
 		if (row.core != core)
 			toCore(row, core);
-		kitPass[core].rows |= (uint16_t)(1u << k);
+		kitPass[core].rows |= 1u << k;
 		if (!row.loaded)
 			continue;
 		load[core] += dear;
 		cores[core].rows += dear;
 		cores[core].base += (int32_t)cost[item].steady;
-		kitsOf[core] |= (uint8_t)(1u << rowKit[k]);
+		kitsOf[core] |= 3u << 2 * kitAt[rowKit[k]].pair | 1u << BRIBE_SEND_CHANNEL;
 	}
-	sharedChannels = kitsOf[0] && kitsOf[1] ? 1u << BRIBE_SEND_CHANNEL : 0u;
-	for (int k = 0; k < BRIBE_KITS; k++) {
-		if ((kitsOf[0] | kitsOf[1]) >> k & 1)
-			used |= 3u << 2 * k | 1u << BRIBE_SEND_CHANNEL;
-		if (kitsOf[0] & kitsOf[1] & 1u << k)
-			sharedChannels |= (uint16_t)(3u << 2 * k);
-	}
+	used |= kitsOf[0] | kitsOf[1];
+	sharedChannels = (uint16_t)(kitsOf[0] & kitsOf[1]);
 	sharedDone = false;
 	bribe_used[kitBack] = (uint16_t)used;
 }
@@ -3733,6 +3785,95 @@ static void trim() {
 	}
 }
 static uint32_t tracksTo; ///< How far both cores read the tracks' ring this half
+/// A row past the sixteenth is about to come: its memory, and that of those before it. The synths' voices there move up, as
+/// they are. If there's no room for all of them, idle ones go, then the ones furthest gone fade. False: not yet
+static RARE bool roomFor(int count) {
+	oscFrom = (uint8_t)oscsUnder(count); // (none of those for anybody from here on)
+	int short_ = 0;
+	for (int o = 0; o < kOscs; o++)
+		short_ += o < oscFrom ? oscOf[o] != 0 : oscOf[o] == 0 ? -1 : 0;
+	while (short_ > 0) {
+		Bruno* off = nullptr;
+		int most = 0;
+		for (Bruno& track : tracks)
+			if (track.oscEach)
+				if (const int idle = idleIn(track); idle > most)
+					off = &track, most = idle;
+		int k = 0;
+		if (off)
+			for (k = off->slotsHere - 1; polyVoices[off->slotAt[k]].used;)
+				k--;
+		else {
+			if (roomWaits < 8) {
+				roomWaits++;
+				for (Bruno& track : tracks)
+					if (track.oscEach)
+						track.shed();
+				return false;
+			}
+			for (Bruno& track : tracks) // (they've had 12 ms)
+				if (track.oscEach && track.slotsHere > most)
+					off = &track, most = track.slotsHere;
+			if (!off)
+				break;
+			k = off->slotsHere - 1;
+		}
+		short_ -= off->oscEach;
+		giveSlot(*off, k);
+	}
+	roomWaits = 0;
+	int to = kOscs - 1;
+	for (int s = 0; s < kSlots; s++) {
+		if (!slotOf[s])
+			continue;
+		for (int u = 0; u < tracks[slotOf[s] - 1].oscEach; u++) {
+			uint8_t& at = polyOscAt[s][u];
+			if (at >= oscFrom)
+				continue;
+			while (oscOf[to])
+				to--;
+			memcpy(&polyOscs[to], &polyOscs[at], sizeof(Osc));
+			oscOf[to] = oscOf[at], oscOf[at] = 0;
+			at = (uint8_t)to;
+		}
+	}
+	memset(&rows[rowsHere], 0, (size_t)(count - rowsHere) * sizeof(Row));
+	for (int k = rowsHere; k < count; k++) {
+		rows[k].reset();
+		postReverbWas[k] = 0;
+		toCore(rows[k], 1);
+		cost[kTracks + k] = {};
+	}
+	rowsHere = (uint8_t)count;
+	return true;
+}
+/// What's new in the kits' ring: a row that has no memory yet gets it before anybody reads that far. And with nothing new,
+/// what the last rows had goes back to the synths once they're gone
+static RARE void lookForRows() {
+	while (kitSeen != kitTo) {
+		const uint32_t length = kLength(kitSeen);
+		if ((kring[kitSeen & (kRing - 1)] & 15) == BRIBE_SETUP && length > 5)
+			if (const int row = kring[(kitSeen + 3) & (kRing - 1)]; row >= rowsHere && row < kRows && !roomFor(row + 1)) {
+				kitTo = kitSeen; // (the kits wait here meanwhile)
+				return;
+			}
+		kitSeen += length;
+	}
+	if (rowsHere == kOwnRows || kitPass[0].from != kitTo)
+		return;
+	int count = rowsHere;
+	while (count > kOwnRows && !rows[count - 1].loaded && !rows[count - 1].leaving)
+		count--;
+	if (count < rowsHere) {
+		memset(&rows[count], 0, (size_t)(rowsHere - count) * sizeof(Row));
+		rowsHere = (uint8_t)count;
+		oscFrom = (uint8_t)oscsUnder(count);
+	}
+	else if (rows[count - 1].leaving && rows[count - 1].voices[0].env[0].state < FAST_RELEASE)
+		for (const Bruno& track : tracks)
+			if (track.loaded && track.oscEach && !track.slotsHere) // (it has no voice at all, for a tail)
+				rows[count - 1].voices[0].env[0].release(FAST_RELEASE);
+}
 /// The audio interrupt, before each half, both cores idle: what's come, our clock, and who does what
 extern "C" void bribe_kit_start(uint32_t back) {
 	const uint32_t at = ticksNow();
@@ -3755,9 +3896,11 @@ extern "C" void bribe_kit_start(uint32_t back) {
 		kitGeneration = b.generation && (!a.generation || (int32_t)(b.generationAt - a.generationAt) > 0) ? b.generation : a.generation;
 	a.generation = b.generation = 0;
 	a.from = b.from, a.eventTime = b.eventTime;
+	if (kitSeen != kitTo || rowsHere > kOwnRows)
+		lookForRows();
 	shareOut();
 	trim();
-	kitFirst = (kitFirst + 1) & (kRows - 1);
+	kitFirst = kitFirst + 1 < rowsHere ? kitFirst + 1 : 0;
 	bribe_share_worst = std::max(bribe_share_worst, ticksNow() - at);
 }
 #ifdef TRIBE_PROF
@@ -3775,9 +3918,9 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 	count = {1, 0, 0, 0};
 	// Where they go: the stream's own, or the second core's beside it
 	uint32_t mine = 0;
-	for (int k = 0; k < kRows; k++)
+	for (int k = 0; k < rowsHere; k++)
 		if ((pass.rows >> k & 1) && rows[k].loaded)
-			mine |= 3u << 2 * rowKit[k] | 1u << BRIBE_SEND_CHANNEL;
+			mine |= 3u << 2 * kitAt[rowKit[k]].pair | 1u << BRIBE_SEND_CHANNEL;
 	const uint32_t beside = c ? sharedChannels : 0u;
 	const auto channel = [&](int k) __attribute__((always_inline)) { return beside >> k & 1 ? shared[k] : bribe_out[kitBack][k]; };
 	for (int k = 0; k < BRIBE_CHANNELS; k++)
@@ -3788,7 +3931,7 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 	if (pass.tight) { // the last half only just made it: the hit that's rung the longest fades, before the sound breaks up
 		pass.tight = false;
 		Row* oldest = nullptr;
-		for (int k = 0; k < kRows; k++)
+		for (int k = 0; k < rowsHere; k++)
 			if (Row& row = rows[k]; (pass.rows >> k & 1) && row.loaded && row.voices[0].used && row.voices[0].env[0].state < FAST_RELEASE
 			                        && (!oldest || row.struck < oldest->struck))
 				oldest = &row;
@@ -3810,9 +3953,10 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 			row.leaving = false;
 			row.setup(body, 0);
 		}
-		if (!row.loaded || !row.count() || !(mine >> 2 * rowKit[k] & 1)) // (one that's only just here: from the next half)
+		const int pair = 2 * kitAt[rowKit[k]].pair;
+		if (!row.loaded || !row.count() || !(mine >> pair & 1)) // (one that's only just here: from the next half)
 			return;
-		int32_t *const outL = channel(2 * rowKit[k]) + from, *const outR = channel(2 * rowKit[k] + 1) + from;
+		int32_t *const outL = channel(pair) + from, *const outR = channel(pair + 1) + from;
 		KitSink sink;
 		bool direct = rowSink(k, (int32_t)frames, outL, outR, outS + from, sink);
 #ifndef BRIBE_FM1
@@ -3827,7 +3971,7 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		TP(tribe_prof_sound[0] += bribe_ticks() - soundAt);
 		TP(tribe_prof_sound[1]++);
 		if (direct && (sink.used || row.goesDirect())) { // (it went straight into the kit, or made nothing)
-			postReverbWas[k] = row.value[LOCALS + 1];
+			postReverbWas[k] = rowVolume(k);
 			return;
 		}
 		TP(const uint32_t mixAt = bribe_ticks());
@@ -3870,9 +4014,14 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 				kCopy(body, at + 3, length - 3);
 				rowSetup(body, (int32_t)length - 3, c, at);
 			}
+			else if (type == (BRIBE_OF_ROW | BRIBE_PLACE)) { // 64 + a kit: its pair, 16 more if it's shared, and then its volume
+				kCopy(body, at + 1, length - 1);
+				if (const uint32_t kit = body[0] - 64u; kit < (uint32_t)kKits && (body[1] & 15) < 5)
+					kitNext[kit] = {(uint8_t)(body[1] & 15), (body[1] & 16) != 0, (int32_t)Bruno::get32(body + 2)};
+			}
 			else {
 				kCopy(body, at + 1, length - 1);
-				for (int k = 0; k < kRows; k++) {
+				for (int k = 0; k < rowsHere; k++) {
 					if (!(pass.rows >> k & 1) || !meant(body[0], k))
 						continue;
 					if (note && wait < -16 && wait > -22050)
@@ -3903,8 +4052,8 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		}
 		TP(const uint32_t rowsAt = bribe_ticks());
 		TP(tribe_prof_loop[0] += rowsAt - loopAt);
-		for (int i = 0; i < kRows; i++) {
-			const int k = (kitFirst + i) & (kRows - 1);
+		for (int i = 0; i < rowsHere; i++) {
+			const int k = kitFirst + i < rowsHere ? kitFirst + i : kitFirst + i - rowsHere;
 			if (!(pass.rows >> k & 1) || !(rows[k].loaded || rows[k].leaving))
 				continue;
 			const uint32_t began = ticksNow();
@@ -3915,7 +4064,7 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		TP(tribe_prof_loop[1] += loopAt - rowsAt);
 		done += until;
 	}
-	for (int k = 0; k < kRows; k++)
+	for (int k = 0; k < rowsHere; k++)
 		if (pass.rows >> k & 1)
 			cost[kTracks + k].took(took[k], 0, 1024);
 }
@@ -4002,15 +4151,15 @@ extern "C" int bribe_render(int32_t* outL, int32_t* outR, uint32_t n) {
 extern "C" uint32_t bribe_cut(void) { return cutSynth + cutKit; }
 extern "C" uint32_t bribe_cut_kit(void) { return cutKit; }
 extern "C" uint32_t bribe_kit_generation(void) {
-	for (const Row& row : rows)
-		if (row.loaded)
+	for (int k = 0; k < rowsHere; k++)
+		if (rows[k].loaded)
 			return kitGeneration;
 	return 0;
 }
 extern "C" int bribe_kit_voices(void) {
 	int n = 0;
-	for (const Row& row : rows)
-		n += row.count();
+	for (int k = 0; k < rowsHere; k++)
+		n += rows[k].count();
 	return n;
 }
 extern "C" uint32_t bribe_kit_late(void) { return kitLate; }

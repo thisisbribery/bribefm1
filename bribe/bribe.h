@@ -8,17 +8,17 @@ extern "C" {
 #endif
 /* Messages: F0 00 21 7B 01 02 60 <kind> ... F7, as share_link.cpp in the Deluge firmware sends them */
 enum { BRIBE_MSG_EVENTS = 3, BRIBE_MSG_SYNC = 4,
-       BRIBE_MSG_ROW = 6,     /* a kit row's settings: the row + 16 x its kit, then they. On its own, the row (or 64 + a kit, 127) leaves */
+       BRIBE_MSG_ROW = 6,     /* a kit row's settings: the row, its kit, then they. On its own, the row (or 64 + a kit, 127) leaves */
        BRIBE_MSG_MIRROR = 11, /* a piece of its OLED picture: bribe_mirror_in() */
        BRIBE_MSG_NAMES = 12,  /* its SATELLITE tracks, a line at a time: bribe_names_in() */
        BRIBE_MSG_TRACK = 13   /* a track's settings: its number, 0 a synth or 1 a 303, its place, then they. On its own, it leaves */ };
 #define BRIBE_MIRROR_MOST 48
 /* An event's type, + BRIBE_OF_ROW: a kit row's, + BRIBE_OF_TRACK: a track's, whose number comes next. A time and a mark are
- * everybody's. The stream (usb.c) has eleven channels: ten for whoever has them, and every kit's reverb send. Kit k has the
- * pair k. A track's place is its first channel, + BRIBE_ONE_CHANNEL if it takes only the one: its voices don't pan themselves,
+ * everybody's. The stream (usb.c) has eleven channels: ten for whoever has them, and every kit's reverb send. A kit has the
+ * pair a PLACE says, its own or one that several share. A track's place is its first channel, + BRIBE_ONE_CHANNEL if it takes only the one: its voices don't pan themselves,
  * and the Deluge does the pan */
 #define BRIBE_TRACKS 10
-#define BRIBE_KITS 5
+#define BRIBE_KITS 10
 #define BRIBE_CHANNELS 11
 #define BRIBE_SEND_CHANNEL 10
 #define BRIBE_ONE_CHANNEL 16
@@ -28,13 +28,14 @@ enum {
     BRIBE_TIME, BRIBE_NOTE_ON, BRIBE_NOTE_OFF, BRIBE_ALL_OFF, BRIBE_PATCHED, BRIBE_UNPATCHED, BRIBE_CABLE,
     BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_CHOKE,
     BRIBE_MARK, /* the Deluge times us: the frame it plays at comes back marked (bribe_mark) */
+    BRIBE_PLACE, /* 64 + a kit: its pair (+ 16: shared, and its volume's done here), then that volume */
     BRIBE_SETUP = 15
 };
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
 #define BRIBE_SETUP_VERSION 3
-#define BRIBE_WIRE_VERSION 7         /* in the answer: another one, and the Deluge plays its tracks itself. 7: ten tracks and five kits, wherever there's room */
+#define BRIBE_WIRE_VERSION 8         /* in the answer: another one, and the Deluge plays its tracks itself. 8: 32 rows, ten kits, and kits that share a pair */
 #define BRIBE_SETUP_MOST 360
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25

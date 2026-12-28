@@ -10,8 +10,8 @@
  * STACKS, NOINIT and the reserved top: as in app.ld. */
 MEMORY
 {
-    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x60AE0
-    HOTIMG (r)   : ORIGIN = 0x02060C00, LENGTH = 0x2D4DC
+    XIP    (rx)  : ORIGIN = 0x02000120, LENGTH = 0x60FE0
+    HOTIMG (r)   : ORIGIN = 0x02061100, LENGTH = 0x2CFDC
     RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x1000
     LOW    (rw)  : ORIGIN = 0x01C01000, LENGTH = 0x7000
     RAM    (rwx) : ORIGIN = 0x01C08000, LENGTH = 0xC000
