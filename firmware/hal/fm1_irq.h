@@ -62,7 +62,21 @@ typedef struct {
     uint32_t magic, count, pc, emu, uptime_ms, differs, regs[16], code[4];
 } fm1_again_t;
 fm1_again_t fm1_again __attribute__((section(".noinit")));
-extern uint32_t _hot_start[], _hot_end[], _hot_load[];
+extern uint32_t _hot_start[], _hot_end[];
+/* The RAM code's sums, one for each 4 KB, as unpacked at boot: whether it's still what it was (fm1_again.differs) */
+#define FM1_HOT_SUMS 52u
+static uint32_t fm1_hot_sum[FM1_HOT_SUMS] __attribute__((section(".pool.low")));
+static void fm1_hot_sums(uint32_t *to)
+{
+    const uint32_t *at = _hot_start;
+    uint32_t k;
+    for (k = 0; k < FM1_HOT_SUMS; k++) {
+        uint32_t sum = 0, i;
+        for (i = 0; i < 1024u && at < _hot_end; i++, at++)
+            sum = ((sum << 1) | (sum >> 31)) ^ *at;
+        to[k] = sum;
+    }
+}
 #endif
 
 extern const char fm1_fatal_stubs[];
@@ -147,7 +161,6 @@ void fm1_fault_c(uint32_t *f)
         }
         if (!tries) {
             const uint32_t *ram = (const uint32_t *)((f[16] & ~3u) - 32u);
-            const uint32_t *flash = _hot_load + (ram - _hot_start);
             fm1_again.count++;
             fm1_again.pc = f[16];
             fm1_again.emu = FM1_EMU_MSG;
@@ -156,9 +169,13 @@ void fm1_fault_c(uint32_t *f)
                 fm1_again.regs[i] = f[i];
             for (i = 0; i < 4u; i++)
                 fm1_again.code[i] = ram[6u + i];
-            fm1_again.differs = 0;
-            for (i = 0; i < 12u; i++)
-                fm1_again.differs += ram[i] != flash[i];
+            fm1_again.differs = 0;                 /* 4 KB pieces of the RAM's code that aren't as they were */
+            {
+                uint32_t now[FM1_HOT_SUMS];
+                fm1_hot_sums(now);
+                for (i = 0; i < FM1_HOT_SUMS; i++)
+                    fm1_again.differs += now[i] != fm1_hot_sum[i];
+            }
         }
         if (tries < 3u) {
             FM1_EMU_MSG = 0xFFFFFFFFu;

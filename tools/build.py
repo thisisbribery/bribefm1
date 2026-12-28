@@ -22,6 +22,7 @@ macOS (or with JIELI_DOCKER=1) each tool runs in a linux/amd64 container.
 """
 import argparse
 import hashlib
+import lzma
 import os
 import platform
 import re
@@ -212,6 +213,15 @@ def ld_regions():
     return regs
 
 
+def pack(raw):
+    """{packed bytes, bytes} and the LZMA stream as bribe/unpack.h has it"""
+    p = lzma.compress(raw, lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": 1 << 18, "lc": 2, "lp": 1, "pb": 1,
+                                                      "nice_len": 273, "mf": lzma.MF_BT4, "depth": 1000}])
+    if p[0]:
+        raise SystemExit("pack: a stream starts with a zero")
+    return struct.pack("<II", len(p), len(raw)) + p + bytes(-len(p) % 4)
+
+
 def build_app():
     flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen"]
     for flag in ("FELUCCA_FLASH", "FELUCCA_OTA", "FELUCCA_OTA_DRYRUN", "FELUCCA_OTA_RAMONLY", "FELUCCA_CDC",
@@ -353,7 +363,7 @@ def build_app():
     img = bytearray((OUT / ("start.bin" if HOT else "text.bin")).read_bytes())
     # .ram_text, .c1_text and .data follow .text at their load addresses; crt0 / main copy them by words
     for sect, lname in (*((("text.bin", "_text_load"),) if HOT else ()), ("ramtext.bin", "_rt_load"),
-                        ("c1text.bin", "_c1_load"), ("data.bin", "_data_load"), *((("hot.bin", "_hot_load"),) if HOT else ())):
+                        ("c1text.bin", "_c1_load"), *(() if HOT else (("data.bin", "_data_load"),))):
         load = symv(lname)
         if load % 4:
             raise SystemExit(f"{lname} {load:#x} is not word aligned")
@@ -363,6 +373,11 @@ def build_app():
                 raise SystemExit(f"{lname} overlaps the image")
             img += b"\xff" * (load - APP_XIP - len(img))
             img += blob
+    if HOT:                         # the RAM's code and data, packed (bribe/unpack.h)
+        if symv("_packed") - APP_XIP != len(img):
+            raise SystemExit("_packed is not where the image ends")
+        for sect in ("hot.bin", "data.bin"):
+            img += pack((OUT / sect).read_bytes())
     img += b"\xff" * (-len(img) % 4)
     (OUT / f"{STEM}.bin").write_bytes(img)
     return bytes(img), syms, dis, rt
@@ -431,6 +446,8 @@ def check(img, syms, dis, rt):
     bss = sym("_bss_end") - ram_org
     pool = sym("_pool_end") - sym("_pool_start")
     notes.append(f"image {len(img)} B; RAM .data+.bss {bss} B of {ram_len}; pool {pool} B of {pool_len}")
+    if HOT:
+        notes.append(f"flash: {APP_SLOT - len(img)} B of {APP_SLOT} free")
     if region["RAM"][0] + ram_len != region["POOL"][0]:
         errors.append("app.ld: POOL does not start where RAM ends")
     if ram_len - bss < 4096:                      # keep >= 4 KiB of .bss spare (state the audio side touches)

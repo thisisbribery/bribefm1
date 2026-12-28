@@ -5,7 +5,8 @@
 extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 #if BRIBE_HOT
-extern uint32_t _hot_start[], _hot_end[], _hot_load[], _low_start[], _low_end[];
+extern uint32_t _hot_start[], _hot_end[], _packed[], _low_start[], _low_end[];
+#include "../../bribe/unpack.h"
 #endif
 #if FELUCCA_CPU2
 extern uint32_t _c1_start[], _c1_end[], _c1_load[];
@@ -549,13 +550,18 @@ void fm1_cstart(void)
     for (d = _low_start; d < _low_end; d++)
         *d = 0;
 #endif
+#if !BRIBE_HOT
     for (s = _data_load, d = _data_start; d < _data_end; s++, d++)
         *d = *s;
+#endif
     for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++)
         *d = *s;                                /* flash driver code that must run from RAM */
 #if BRIBE_HOT
-    for (s = _hot_load, d = _hot_start; d < _hot_end; s++, d++)
-        *d = *s;                                /* the synths' code, core 0's (bribe/app_bribe.ld) */
+    /* the voices' code and the data, packed (bribe/app_bribe.ld); the pool's the workspace, and cleared again */
+    unpack(unpack(_packed, (uint8_t *)_hot_start, (uint16_t *)_pool_start), (uint8_t *)_data_start, (uint16_t *)_pool_start);
+    for (d = _pool_start; d < _pool_start + UNPACK_PROBS; d++)
+        *d = 0;
+    fm1_hot_sums(fm1_hot_sum);
 #endif
 #if FELUCCA_CPU2
     for (s = _c1_load, d = _c1_start; d < _c1_end; s++, d++)
