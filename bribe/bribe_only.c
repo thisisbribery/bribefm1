@@ -99,6 +99,7 @@ static void fm1_main(void)
 #endif
         felucca_dbg.ui_frames++;
         ui.force = 0;
+        bf_buttons();
         if (bribe_face(0))
             shown = 1;
         else if (shown || !drawn)

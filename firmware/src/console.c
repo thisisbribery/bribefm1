@@ -230,6 +230,9 @@ static void con_kitstat(void)
         extern uint32_t bribe_syn_worst[6];
         extern uint32_t bm_shown;
         con_kv("load_pc", (int32_t)bm_shown);
+        con_kv("mirror", mir_want);
+        con_kv("mirror_pieces", (int32_t)mir_pieces);
+        con_kv("mirror_bad", (int32_t)mir_bad);
         con_kv("syn_worst_us", (int32_t)(bribe_syn_worst[0] / 24u));
         con_kv("syn_worst_events_us", (int32_t)(bribe_syn_worst[1] / 24u));
         con_kv("syn_worst_starts", (int32_t)bribe_syn_worst[2]);
@@ -626,6 +629,12 @@ static void con_exec(const char *p)
         con_kitstat();
     else if (con_word(&p, "kitclear"))
         con_kitclear();
+#if BRIBE_ONLY
+    else if (con_word(&p, "glo"))                       /* (as the buttons do) */
+        mir_want = 1;
+    else if (con_word(&p, "home"))
+        mir_want = 0;
+#endif
     else if (con_word(&p, "share")) {                   /* which synth tracks the kits' core plays: 9 as it sees fit (from power-on), else a bit each */
         extern int bribe_share;
         while (*p == ' ')

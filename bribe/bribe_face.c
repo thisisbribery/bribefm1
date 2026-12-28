@@ -3,7 +3,7 @@
  * The link comes up: it fades in, grins, the brows come down, the charge shakes it. Then it holds, and charges again
  * every few seconds. Touch anything on the FM-1 and its own page is back; 3 s untouched and the face returns (no
  * intro). Drawn only when the picture changes (a held face costs nothing); the art is bribe_face.h
- * (bribe/face/gen_face.py). Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
+ * (bribe/face/gen_face.py). BRIBE_ONLY: GLO is the Deluge's OLED screen instead, HOME the face again. Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
 #include "bribe_face.h"
 
 #define BF_IDLE_MS 3000u          /* untouched this long: the face */
@@ -107,6 +107,10 @@ static uint32_t load_take(void)
 #define BM_EVERY 100u             /* ms: a look */
 #define BM_LOOKS 10u              /* the most of so many */
 #define BM_FULL_MS 2000u
+#define BM_FIG_Y 215u             /* the figure, under the face; */
+#define BM_BAR_Y 156u             /* under the Deluge's screen: the bar, one across, */
+#define BM_MIR_FIG_Y 190u         /* and the figure */
+static uint8_t bf_mirror;         /* GLO */
 static uint32_t bm_lit = 99u;
 uint32_t bm_shown = 999u;         /* (console kitstat: load_pc) */
 static void bm_digit(int32_t x, uint32_t on, uint16_t c)   /* seven segments, as the Deluge's: bit 0 the top one, then round */
@@ -141,14 +145,21 @@ static void bf_meter(void)
     lit = (pc * BM_SEGS + 50u) / 100u + full;          /* 21: FULL */
     if (lit != bm_lit) {
         bm_lit = lit;
-        cv_begin(BM_W, BM_SEGS * 10u - 2u, 0);
+        cv_begin(bf_mirror ? 238u : BM_W, bf_mirror ? BM_W - 4u : BM_SEGS * 10u - 2u, 0);
         for (i = 0; i < BM_SEGS; i++) {                /* from the bottom: green, from 60 % amber, from 85 % red */
             const uint32_t on = i < lit, red = full || i >= 17u, amber = i >= 12u;
-            cv_rect(0, (int32_t)((BM_SEGS - 1u - i) * 10u), BM_W, 8,
-                    !on ? bm_rgb(38, 38, 44) : red ? bm_rgb(255, 40, 40) : amber ? bm_rgb(255, 176, 0) : bm_rgb(40, 230, 90));
+            const uint16_t c1 = !on ? bm_rgb(38, 38, 44) : red ? bm_rgb(255, 40, 40) : amber ? bm_rgb(255, 176, 0) : bm_rgb(40, 230, 90);
+            if (bf_mirror)
+                cv_rect((int32_t)(i * 12u), 0, 10, BM_W - 4u, c1);
+            else
+                cv_rect(0, (int32_t)((BM_SEGS - 1u - i) * 10u), BM_W, 8, c1);
         }
-        cv_blit(5, 12);
-        cv_blit(240 - 5 - BM_W, 12);
+        if (bf_mirror)
+            cv_blit(1, BM_BAR_Y);
+        else {
+            cv_blit(5, 12);
+            cv_blit(240 - 5 - BM_W, 12);
+        }
     }
     if (full)
         pc = 100u;
@@ -169,8 +180,79 @@ static void bf_meter(void)
                 bm_digit(70, SEG[pc / 10u], c7);
             bm_digit(89, SEG[pc % 10u], c7);
         }
-        cv_blit(60, 215);
+        cv_blit(60, bf_mirror ? BM_MIR_FIG_Y : BM_FIG_Y);
     }
+}
+
+/* GLO: the Deluge's OLED screen (bribe_fm1.c mir_img), 128 x 48 at 1.875: 240 x 90, in its own shape. Eight pixels are
+ * fifteen of ours, so a byte's worth is drawn without its neighbours. One of ours is as light as the part of it that's lit */
+#define BF_MIR_Y 40u
+static void bf_mirror_row(uint32_t page)
+{
+    static uint16_t pal[65];
+    const uint8_t *s = mir_img + page * 128u;
+    uint32_t x, y, i;
+    if (!pal[64])
+        for (i = 0; i < 65u; i++) {
+            uint32_t v = 0;
+            while ((v + 1u) * (v + 1u) <= i * 1016u)    /* (255 at 64, and even to the eye between) */
+                v++;
+            pal[i] = bf_rgb(v, v, v, 16);
+        }
+    cv_begin(240, 15, 0);
+    for (x = 0; x < 240u; x++) {
+        const uint32_t a = x * 8u / 15u, m = (a + 1u) * 15u - x * 8u, w = m < 8u ? m : 8u;
+        const uint32_t l = s[a], r = w < 8u ? s[a + 1u] : 0u;
+        for (y = 0; y < 15u; y++) {
+            const uint32_t b = y * 8u / 15u, n = (b + 1u) * 15u - y * 8u, h = n < 8u ? n : 8u;
+            const uint32_t top = (l >> b & 1u) * w + (r >> b & 1u) * (8u - w);
+            const uint32_t low = (l >> b >> 1 & 1u) * w + (r >> b >> 1 & 1u) * (8u - w);
+            cv_px[y * 240u + x] = pal[top * h + low * (8u - h)];
+        }
+    }
+    cv_blit(0, BF_MIR_Y + page * 15u);
+}
+static void bf_mirror_draw(int fresh)
+{
+    static uint32_t since, pieces;
+    static uint8_t shown;                               /* 0 nothing yet, 1 the picture, 2 what's wrong */
+    uint32_t i, f, todo;
+    if (fresh) {
+        since = fm1_ms;
+        pieces = mir_pieces;
+        shown = 0;
+    }
+    if (shown != 1u) {
+        if (mir_pieces == pieces) {
+            if (!shown && fm1_ms - since >= 2000u) {    /* (one from before it could) */
+                shown = 2;
+                draw_text_box(0, 62, 240, &AF_M, "NO SCREEN FROM THE DELUGE", swap16(0xFFFFu), 1);
+                draw_text_box(0, 88, 240, &AF_M, "ITS FIRMWARE IS TOO OLD", swap16(0xFFFFu), 1);
+            }
+            return;
+        }
+        if (fm1_ms - since < 120u)                      /* (what's here is from the last time, until it's all come) */
+            return;
+        shown = 1;
+        mir_new = 63u;
+    }
+    f = irq_save();
+    todo = mir_new;
+    mir_new = 0;
+    irq_restore(f);
+    for (i = 0; i < 6u; i++)
+        if (todo >> i & 1u)
+            bf_mirror_row(i);
+}
+static void bf_buttons(void)
+{
+    static uint32_t was;
+    const uint32_t is = fm1_in.buttons, down = is & ~was;
+    was = is;
+    if (down >> PANEL_DEFAULT.btn[B_GLO] & 1u)
+        mir_want = 1;
+    if (down >> PANEL_DEFAULT.btn[B_HOME] & 1u)
+        mir_want = 0;
 }
 #endif
 
@@ -188,6 +270,14 @@ static int bribe_face(int busy)
         }
         return 0;
     }
+#if BRIBE_ONLY
+    if (bf_mirror != mir_want) {
+        bf_mirror = mir_want;
+        bf_on = 0;
+        bf_link_at = fm1_ms - BRIBE_FACE_MS[0];        /* (the face held, no intro) */
+    }
+    i = !bf_on;
+#endif
     if (!bf_on) {
         bf_key = 0xFFFFFFFFu;
         lcd_fill(0, 0, 240, 240, 0);
@@ -200,6 +290,10 @@ static int bribe_face(int busy)
     bf_on = 1;
 #if BRIBE_ONLY
     bf_meter();
+    if (bf_mirror) {
+        bf_mirror_draw((int)i);
+        return 1;
+    }
 #endif
     t = fm1_ms - bf_link_at;
     if (t < BRIBE_FACE_MS[0]) {                    /* the intro */

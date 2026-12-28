@@ -8,7 +8,9 @@ extern "C" {
 #endif
 /* Messages: F0 00 21 7B 01 02 60 <kind> ... F7, as share_link.cpp in the Deluge firmware sends them */
 enum { BRIBE_MSG_TRACKS = 1, BRIBE_MSG_PRESET = 2, BRIBE_MSG_EVENTS = 3, BRIBE_MSG_SYNC = 4, BRIBE_MSG_SETUP = 5, BRIBE_MSG_ROW = 6,
-       BRIBE_MSG_SETUP_2 = 7, BRIBE_MSG_SETUP_303 = 8, BRIBE_MSG_SETUP_B = 9, BRIBE_MSG_SETUP_C = 10 };
+       BRIBE_MSG_SETUP_2 = 7, BRIBE_MSG_SETUP_303 = 8, BRIBE_MSG_SETUP_B = 9, BRIBE_MSG_SETUP_C = 10,
+       BRIBE_MSG_MIRROR = 11 /* a piece of its OLED picture: bribe_mirror_in() */ };
+#define BRIBE_MIRROR_MOST 48
 /* Events have their slot in the top bits: 0 poly A, 2 the lead (one channel), 4 poly B, 6 poly C; 1 a kit row (its number
  * next), 3 the 303. The stream (usb.c): the lead, the 303, three pairs for the polys, the first kit's left, right, both kits'
  * reverb send. A poly's settings end with its first channel there (2 to 7), and 8 if it takes only the one: its voices don't

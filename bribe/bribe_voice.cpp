@@ -2915,13 +2915,15 @@ LOW static uint8_t kring[kRing];
 static volatile uint32_t kTo, kFrom;
 static uint32_t kAt;
 static struct {
-	uint8_t state; ///< How far into F0 00 21 7B 01 02 60, then 7: the kind, 8: an event's type, 9: its bytes, 10: a setup
+	uint8_t state; ///< How far into F0 00 21 7B 01 02 60, then 7: the kind, 8: an event's type, 9: its bytes, 10: a setup, 11: a piece of the picture
 	uint8_t left;
 	uint8_t to; ///< The rings it goes to: 1 the track's, 2 the kit's
 	uint16_t length;
 	uint32_t lengthAt;
 } rx;
 static volatile uint32_t messages;
+extern "C" void bribe_mirror_in(const uint8_t* p, uint32_t n);
+static uint8_t piece[BRIBE_MIRROR_MOST];
 #define BARRIER() __asm__ volatile("" ::: "memory")
 
 static void put(uint8_t b) {
@@ -2957,6 +2959,10 @@ static void take(uint8_t b) {
 			r[(rx.lengthAt + 1) & (kRing - 1)] = (uint8_t)rx.length;
 			publish();
 		}
+#ifdef BRIBE_FM1
+		if (b == 0xF7 && rx.state == 11 && rx.length <= sizeof piece)
+			bribe_mirror_in(piece, rx.length);
+#endif
 		if (b >= 0x80 && b < 0xF8) {
 			drop();
 			rx.state = 0;
@@ -2991,6 +2997,15 @@ static void take(uint8_t b) {
 			rx.length = 0;
 			rx.state = 10;
 		}
+		else if (b == BRIBE_MSG_MIRROR) {
+			rx.length = 0;
+			rx.state = 11;
+		}
+		return;
+	case 11:
+		if (rx.length < sizeof piece)
+			piece[rx.length] = b;
+		rx.length++; // (too long: none of it)
 		return;
 	case 8:
 		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
