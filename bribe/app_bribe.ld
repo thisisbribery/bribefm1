@@ -26,7 +26,7 @@ SECTIONS
     .start : { KEEP(*(.text.crt0)) . = ALIGN(4); } > XIP
     /* (before .text, which would take it all; its copy in the flash is the last thing there, so the code there is near) */
     .hot_text : { _hot_start = .;
-        *bribe_voice.o(.text*stockVoice* .text*fmVoice* .text*stockSource* .text*clearTwo* .text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder* .text*leanLadder* .text*leanHpf* .text*broogInto* .text*sh101Into* .text*coldInto* .text*sumHpf* .text*BrophetFilter4into*)
+        *bribe_voice.o(.text*bribe_jack* .text*jackAdd* .text*stockVoice* .text*fmVoice* .text*stockSource* .text*clearTwo* .text*SndILb0E* .text*playTrack* .text.bribe_render .text*coldLadder* .text*leanLadder* .text*leanHpf* .text*broogInto* .text*sh101Into* .text*coldInto* .text*sumHpf* .text*BrophetFilter4into*)
         *eng_*.o(.text*drum_synth7brophet* .text*drum_synth5broog* .text*drum_synth8brash101* .text*BrophetFilter9setConfig* .text*BroogFilter9setConfig* .text*Bruno106Filter9setConfig*)
         /* (the filters' Deluge loops stay in the flash: only for an HPF or FEEDBACK with them. The usual way is filters_into.h) */
         *eng_tb303_open303.o(.text*renderParts* .text*ladderRun*ELi2E* .text*halfbandRun* .text*driveRun* .text*envRun* .text*settingsRun* .text*levelRun* .text*waveRun* .text*endRunILi2*)
@@ -46,7 +46,7 @@ SECTIONS
     .bss (NOLOAD) : { _bss_start = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _bss_end = .; } > RAM
     .low (NOLOAD) : { _low_start = .; *(.pool.low) *(.pool.ua_wide) . = ALIGN(4); _low_end = .; } > LOW
     .pool (NOLOAD) : { _pool_start = .; *(.pool*) . = ALIGN(4); _pool_end = .; } > POOL
-    .noinit (NOLOAD) : { *(.noinit*) } > NOINIT
+    .noinit (NOLOAD) : { *(.noinit) *(.noinit.*) } > NOINIT  /* (.noinit.late: ours, after the crash records, which stay where they are) */
     _guard0 = 0x01C78800; _ustack_lo = 0x01C78900; _ustack_top = 0x01C7A000;
     _guard1 = 0x01C7A000; _sstack_lo = 0x01C7A100; _sstack_top = 0x01C7C000;
     /DISCARD/ : { *(.comment) *(.note*) }

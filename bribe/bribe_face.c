@@ -254,7 +254,8 @@ static void bl_line(uint32_t i, uint32_t lit)
     static const char *const WHERE[6] = {"POLY", "MONO", "303", 0, "NO ROOM", "CAN'T PLAY"};
     const uint32_t h = BL_H, small = h < 23u;
     nam_line_t l;
-    char b[8], d[NAM_LEN + 2u];
+    static const char *const OUTS[4] = {0, "3-4", "3", "4"};
+    char b[8], d[NAM_LEN + 2u], o[16];
     const char *where = b;
     uint32_t f = irq_save(), here, k, w;
     l = nam_line[i];
@@ -268,6 +269,16 @@ static void bl_line(uint32_t i, uint32_t lit)
         memcpy(b + k, l.rows == 1u ? " ROW" : " ROWS", l.rows == 1u ? 5u : 6u);
     } else
         where = WHERE[l.kind < 6u ? l.kind : 5u];
+    if (here && l.out) {                /* it goes to our own output */
+        const char *t = OUTS[l.out];
+        for (k = 0; where[k] && k < 7u; k++)
+            o[k] = where[k];
+        memcpy(o + k, " > ", 3u);
+        for (k += 3u; *t; t++)
+            o[k++] = *t;
+        o[k] = 0;
+        where = o;
+    }
     w = (uint32_t)text_w(&AF_S, where);
     cv_begin(240, h, 0);
     if (here)

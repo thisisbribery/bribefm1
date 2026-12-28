@@ -37,6 +37,7 @@ extern "C" void* memset(void*, int, __SIZE_TYPE__);
 #define BIG __attribute__((section(".pool"))) /* zeroed at boot, as .bss */
 #define RARE __attribute__((noinline, section(".rare_text.bribe"))) /* runs from the flash: the RAM for code is full */
 #define LOW __attribute__((section(".pool.low"))) /* the same, at the bottom of the RAM (app_bribe.ld) */
+#define LATE __attribute__((section(".noinit.late"))) /* above the stacks, NOT zeroed at boot: there are 14 KB */
 #if BRIBE_NANLOG
 extern "C" { uint32_t bribe_nan[28]; }
 #endif
@@ -44,6 +45,7 @@ extern "C" { uint32_t bribe_nan[28]; }
 #define RARE
 #define BIG
 #define LOW
+#define LATE
 #endif
 #define INLINE __attribute__((always_inline)) inline
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
@@ -3400,6 +3402,10 @@ struct Acid {
 	bool built, loaded, stale; ///< (built and mapped: it all starts as zeroes, reborn())
 	bool mapped, rangeWas, v2Was; ///< controls holds what valueWas came to
 	int32_t valueWas[6];
+	fm1::Drive drive;
+	fm1::DriveState driveState;
+	int32_t driveKnob;
+	uint8_t driven; ///< Saturation: its type, plus one
 	uint8_t generation;
 
 	acid::Open303& v() { return *(acid::Open303*)voice; }
@@ -3441,9 +3447,9 @@ struct Acid {
 		v().setControls(c);
 	}
 	/// Settings: generation, version, filter model, muffler, sweep, 1 accent sweep + 2 high resonance + 4 fish range + 8 V2,
-	/// oversampling, then the pitch in 1/65536 of a semitone
+	/// oversampling, the pitch in 1/65536 of a semitone, then the saturation's type plus one, or 0
 	void setup(const uint8_t* b, int32_t length) {
-		if (length != 12 || b[1] != BRIBE_SETUP_VERSION) {
+		if (length != 13 || b[1] != BRIBE_SETUP_VERSION || b[12] > (int)deluge::dsp::SaturationType::NUM_TYPES) {
 			if (built)
 				v().reset();
 			loaded = false;
@@ -3464,6 +3470,11 @@ struct Acid {
 		controls.oversampling = b[6] == 1 ? 1 : 2;
 		pitch = (float)(int32_t)Bruno::get32(b + 7) * (1.f / 65536.f) - (asDeluge ? 0.f : 0.0069286f); // (our rate)
 		v().setPitchOffset(pitch);
+		if (driven != b[12]) {
+			driven = b[12];
+			drive.known = false, drive.type = (uint8_t)(driven - 1);
+			driveState.clear();
+		}
 		generation = b[0];
 		loaded = stale = true;
 	}
@@ -3480,21 +3491,31 @@ struct Acid {
 			v().noteOff(b[0]);
 		else if (type == BRIBE_ALL_OFF)
 			v().reset();
+		else if (type == BRIBE_UNPATCHED && b[0] == BRIBE_SATURATION)
+			driveKnob = (int32_t)Bruno::get32(b + 1);
 		else if (type == BRIBE_PATCHED && b[0] < LOCALS)
 			glideTo(glides, knobAt, b[0], (int32_t)Bruno::get32(b + 1), eventTime, [this](int p, int32_t to) { knobTo(p, to); });
 	}
-	void render(int32_t* out, int32_t n) {
+	void render(int32_t* out, int32_t n, float* x) { ///< x: room for n
 		glideOn(glides, (uint32_t)n, [this](int p) { return value[p]; }, [this](int p, int32_t to) { knobTo(p, to); });
 		if (!loaded || !v().isSounding())
 			return;
 		if (stale)
 			map();
 		v().render(std::span<int32_t>(out, n), 4194304.f);
+		if (driven) { // (as Sound::saturateEngine() there)
+			for (int32_t i = 0; i < n; i++)
+				x[i] = (float)out[i];
+			fm1::drive(drive, driveKnob, driveState, x, n, false);
+			for (int32_t i = 0; i < n; i++)
+				out[i] = (int32_t)x[i];
+		}
 	}
 	void clear() {
 		if (built)
 			v().reset();
 		loaded = false;
+		driven = 0;
 		generation = 0;
 		for (Glide& g : glides)
 			g.left = 0;
@@ -3561,17 +3582,18 @@ LOW static uint8_t kring[kRing];
 static volatile uint32_t kTo, kFrom;
 static uint32_t kAt;
 static struct {
-	uint8_t state; ///< How far into F0 00 21 7B 01 02 60, then 7: the kind, 8: an event's type, 9: its bytes, 10: a setup, 11: a piece of the picture, 12: a setup's track
+	uint8_t state; ///< How far into F0 00 21 7B 01 02 60, then 7: the kind, 8: an event's type, 9: its bytes, 10: a setup, 11: a piece of the picture, 12: a setup's track, 13: a JACK's bytes
 	uint8_t left;
 	uint8_t to; ///< The rings it goes to: 1 the track's, 2 the kit's
 	uint16_t length;
 	uint32_t lengthAt;
-	bool names; ///< (11's: a line, not a piece)
+	bool names; ///< (11's: a line, not a piece. 13's: a kit's)
 } rx;
 static volatile uint32_t messages;
 extern "C" void bribe_mirror_in(const uint8_t* p, uint32_t n);
 extern "C" void bribe_names_in(const uint8_t* p, uint32_t n);
 static uint8_t piece[BRIBE_MIRROR_MOST];
+static void jackSet(const uint8_t* b, bool kit);
 #define BARRIER() __asm__ volatile("" ::: "memory")
 
 static void put(uint8_t b) {
@@ -3662,6 +3684,12 @@ static void take(uint8_t b) {
 	case 8:
 		// Bytes can go missing on a bad cable, and what's left then isn't what it was: nothing but an event's type gets in
 		// here (a SETUP without its length was 32 KB copied over whatever comes after a buffer), or the message ends
+		if (b == (BRIBE_OF_TRACK | BRIBE_JACK) || b == (BRIBE_OF_ROW | BRIBE_JACK)) { // (it isn't for a time: it counts as soon as it's here)
+			rx.names = b & BRIBE_OF_ROW;
+			rx.length = 0;
+			rx.state = 13;
+			return;
+		}
 		if (b > (BRIBE_OF_TRACK | BRIBE_MARK) || ((b & 15) > BRIBE_MARK && b != (BRIBE_OF_ROW | BRIBE_PLACE)) || (b < 16) != ((b & 15) == BRIBE_TIME || (b & 15) == BRIBE_MARK)) {
 			drop();
 			rx.state = 0;
@@ -3680,6 +3708,13 @@ static void take(uint8_t b) {
 		put(b);
 		if (--rx.left == 0) {
 			publish();
+			rx.state = 8;
+		}
+		return;
+	case 13:
+		piece[rx.length++] = b;
+		if (rx.length == 1 + BRIBE_JACK_BYTES) {
+			jackSet(piece, rx.names);
 			rx.state = 8;
 		}
 		return;
@@ -3869,6 +3904,195 @@ BIG struct Cost {
 } cost[kTracks + kRows];           ///< The tracks', then the rows'
 uint8_t dearest[kTracks + kRows];  ///< Their order, kept: it hardly changes from one half to the next
 static uint8_t roomWaits; ///< Halves that a row's been waiting for its memory
+
+// --- The FM-1's own output: the Deluge's outs 3 and 4 ---------------------------------------------------------------------
+// A track that goes there is in the stream like any other, and the Deluge leaves it out of its mix. The USB ring (usb.c
+// ua_wide) keeps the stream's last 512 frames, so its channels are read from there once more, as much later as the Deluge
+// takes to play them: both outputs then have a beat at once. What a JACK says counts as soon as it's here, as the sound that
+// it's for is only just due then too
+
+constexpr int kJacks = kTracks + kKits;
+struct Jack {
+	volatile int32_t to[2];     ///< Its level left and right, 2^17 is 1 (the USB interrupt writes these four)
+	volatile uint8_t want, hpf; ///< 0 the Deluge's outs, 1 both of ours, 2 the left one (3), 3 the right (4). BRUNO106's HPF slider: Hpf
+	uint8_t route;              ///< What it is now: it goes quiet first
+	float level[2], hpfAt[2]; ///< As the last half left them. (The HPF: out = in + the first x in + the second x its low pass)
+	float pass[2];            ///< The low pass, each side's
+};
+LATE static Jack jacks[kJacks]; // (jackClear() before anything)
+static volatile int32_t jackAlign; ///< Frames from an event to its sound in the Deluge's render, as it measures it
+static uint32_t ticksNow();
+static uint32_t jackLag, jackHalf; ///< Frames; the half being made
+static float jackMaster;
+/// A half's steps, worked out once for each
+struct Now {
+	float step[2], hpfStep[2], pole;
+	bool hpf, there;
+};
+LATE static Now jackNow[kJacks];
+/// Whose each channel is, for the halves in the ring: 0 nobody's, else a jack's number plus one, and how it has it
+constexpr uint8_t kJackOnly = 64, kJackRight = 128;
+LATE static uint8_t jackOwner[16][BRIBE_SEND_CHANNEL];
+extern "C" { int32_t bribe_jack_state[4]; }
+static void jackClear() {
+	memset(jacks, 0, sizeof jacks);
+	memset(jackOwner, 0, sizeof jackOwner);
+	memset(jackNow, 0, sizeof jackNow);
+	jackAlign = 0;
+}
+/// The track or kit, where it goes (+ 4 x the HPF), then the levels: 21 bits each. (The USB interrupt)
+static void jackSet(const uint8_t* b, bool kit) {
+	const int32_t l = b[2] << 14 | b[3] << 7 | b[4], r = b[5] << 14 | b[6] << 7 | b[7];
+	if (!kit && b[0] == BRIBE_JACK_ALIGN) {
+		jackAlign = l;
+		return;
+	}
+	const uint32_t k = kit ? (uint32_t)b[0] - 64u + kTracks : b[0];
+	if (k >= (uint32_t)kJacks || (!kit && k >= (uint32_t)kTracks))
+		return;
+	jacks[k].to[0] = l, jacks[k].to[1] = r;
+	jacks[k].hpf = b[1] >> 2 & 3;
+	jacks[k].want = b[1] & 3;
+}
+/// Adds n frames of a channel, at a level that moves
+template <bool kHpf> static void jackAdd(float* to, const int16_t (*from)[BRIBE_CHANNELS], int32_t n, float level, float step, float& pass, float pole, float more, float moreStep, float low, float lowStep) {
+	float lp = pass;
+	for (; n > 0; n--, to += 2, from++) {
+		const uint32_t c = (uint16_t)(*from)[0];
+		const int32_t size = (int32_t)(((c & 0xFFF) + 4096) << ((c >> 12 & 7) + 10)) - (1 << 22); // (usb.c ua_code())
+		float x = (float)(c >> 15 ? -size : size);
+		if (kHpf) { // (dsp/drum_synth/bruno106_hpf.cpp there)
+			const float s = (x - lp) * pole, y = lp + s;
+			lp = y + s;
+			more += moreStep, low += lowStep;
+			x += x * more + y * low;
+		}
+		level += step;
+		*to += x * level;
+	}
+	pass = lp;
+}
+/// Fills a half of the output. ring: the stream's, of so many frames (a power of two); to: the next one to be written; master:
+/// the knob, 0 to 4095
+extern "C" void bribe_jack(int32_t* out, const int16_t (*ring)[BRIBE_CHANNELS], uint32_t frames, uint32_t to, uint32_t master) {
+	// The Deluge's kFullScale (dsp/soft_ceiling.h), where it clips, comes out at -6 dBFS: as loud as the FM-1's own firmware goes
+	constexpr float kScale = 4194304.f / 1.151e8f / 131072.f, kStep = 1.f / BRIBE_HALF;
+	constexpr float kKnee = 6000000.f, kRoom = 8388607.f - kKnee;
+	static constexpr float kPole[4] = {0.f, 0.0042143f, 0.01653571f, 0.05102192f}, kMore[4] = {0.f, 0.1853541539f, 0.f, 0.f}, kLow[4] = {0.f, 2.1646433f, -1.f, -1.f};
+	static uint32_t toWas, wait;
+	const uint32_t began = ticksNow();
+	int on = 0;
+	for (Jack& j : jacks)
+		on += (j.want | j.route) != 0;
+	bribe_jack_state[2] = on;
+	if (to - toWas != BRIBE_HALF)
+		wait = 512 / BRIBE_HALF; // (the stream's begun again: what's in there is from another time)
+	toWas = to;
+	const float master1 = (float)std::min<uint32_t>(master, 4096) * (1.f / 4096.f), masterStep = (master1 - jackMaster) * (kStep / 8.f);
+	if (!on || wait) {
+		wait -= wait != 0;
+		memset(out, 0, 2 * BRIBE_HALF * sizeof *out);
+		jackMaster = master1;
+		bribe_jack_state[3] = 0;
+		jackLag = 0;
+		return;
+	}
+	// An event's sound is made at the FM-1's margin after it, and goes out two halves later without any lag. In the Deluge it's
+	// in a render at jackAlign, and out of its output some 100 frames on. The way here takes about 20
+	const int32_t lag = std::clamp<int32_t>((jackAlign ? jackAlign : 488) - clk.margin - 48, BRIBE_HALF, (int32_t)frames - BRIBE_HALF);
+	static bool moving;
+	const int32_t off = lag - (int32_t)jackLag;
+	if (!jackLag || off > 64 || off < -64) // (as much as this and the Deluge's own sound has jumped)
+		jackLag = (uint32_t)lag, moving = false;
+	else if (moving |= off > 11 || off < -11; moving) {
+		jackLag += (off > 0) - (off < 0);
+		moving = off != 0;
+	}
+	float mix[2 * BRIBE_HALF];
+	memset(mix, 0, sizeof mix);
+	Now* const now = jackNow;
+	for (int k = 0; k < kJacks; k++) {
+		Jack& j = jacks[k];
+		if (!(j.want | j.route))
+			continue;
+		if (j.route != j.want && j.level[0] == 0.f && j.level[1] == 0.f)
+			j.route = j.want;
+		now[k].there = j.route == j.want;
+		for (int side = 0; side < 2; side++)
+			now[k].step[side] = ((now[k].there ? (float)j.to[side] : 0.f) - j.level[side]) * kStep;
+		const int hpf = j.hpf;
+		now[k].hpfStep[0] = (kMore[hpf] - j.hpfAt[0]) * kStep, now[k].hpfStep[1] = (kLow[hpf] - j.hpfAt[1]) * kStep;
+		now[k].hpf = hpf || j.hpfAt[1] < -1e-3f || j.hpfAt[1] > 1e-3f;
+		now[k].pole = hpf ? kPole[hpf] : now[k].pole; // (on its way out: the one it had)
+		if (!now[k].hpf)
+			j.hpfAt[0] = j.hpfAt[1] = 0.f;
+		if (!now[k].hpf)
+			j.pass[0] = j.pass[1] = 0.f;
+	}
+	const uint32_t back = BRIBE_HALF + jackLag; // from the ring's end to the first frame
+	uint32_t at = to - back, done = 0;
+	for (uint32_t half = (back - 1) / BRIBE_HALF; done < BRIBE_HALF; half--) { // (parts of two halves, which may be other tracks')
+		uint32_t n = std::min<uint32_t>(back - done - half * BRIBE_HALF, BRIBE_HALF - done);
+		const uint8_t* const owner = jackOwner[(jackHalf - 1 - half) & 15];
+		while (n) {
+			const uint32_t i = at & (frames - 1), run = std::min(n, frames - i);
+			for (int c = 0; c < BRIBE_SEND_CHANNEL; c++) {
+				if (!owner[c])
+					continue;
+				const int k = (owner[c] & 63) - 1;
+				Jack& j = jacks[k];
+				if (!j.route)
+					continue;
+				const bool right = owner[c] & kJackRight, only = owner[c] & kJackOnly;
+				const Now& s = now[k];
+				for (int side = 0; side < 2; side++) {
+					if (j.route == 1 ? !only && right != (side == 1) : side != j.route - 2)
+						continue;
+					const float part = j.route == 1 || only ? 1.f : .5f; // (both sides into the one)
+					const float step = s.step[side] * part, level = j.level[side] * part + step * (float)done;
+					const auto from = (const int16_t(*)[BRIBE_CHANNELS])&ring[i][c];
+					if (s.hpf) {
+						float pass = j.pass[right]; // (one channel for both sides: the same again)
+						jackAdd<true>(mix + 2 * done + side, from, (int32_t)run, level, step, pass, s.pole, j.hpfAt[0] + s.hpfStep[0] * (float)done, s.hpfStep[0], j.hpfAt[1] + s.hpfStep[1] * (float)done, s.hpfStep[1]);
+						if (!only || side == 1 || j.route != 1)
+							j.pass[right] = pass;
+					}
+					else {
+						float none = 0.f;
+						jackAdd<false>(mix + 2 * done + side, from, (int32_t)run, level, step, none, 0.f, 0.f, 0.f, 0.f, 0.f);
+					}
+				}
+			}
+			at += run, done += run, n -= run;
+		}
+	}
+	for (int k = 0; k < kJacks; k++) {
+		Jack& j = jacks[k];
+		if (!(j.want | j.route))
+			continue;
+		const bool there = now[k].there;
+		for (int side = 0; side < 2; side++)
+			j.level[side] += now[k].step[side] * BRIBE_HALF;
+		if (!there && (j.level[0] < 1.f && j.level[1] < 1.f))
+			j.level[0] = j.level[1] = 0.f;
+		j.hpfAt[0] += now[k].hpfStep[0] * BRIBE_HALF, j.hpfAt[1] += now[k].hpfStep[1] * BRIBE_HALF;
+	}
+	float most = 0.f, gain = jackMaster * kScale;
+	for (int i = 0; i < BRIBE_HALF; i++) {
+		gain += masterStep * kScale;
+		for (int side = 0; side < 2; side++) {
+			const float x = mix[2 * i + side] * gain, size = x < 0.f ? -x : x;
+			most = std::max(most, size);
+			// Under the knee as it is, over it round to the most there is
+			const float y = size <= kKnee ? size : 8388607.f - kRoom * kRoom / (size - kKnee + kRoom);
+			out[2 * i + side] = (int32_t)(x < 0.f ? -y : y);
+		}
+	}
+	jackMaster += masterStep * BRIBE_HALF;
+	bribe_jack_state[0] = (int32_t)jackLag;
+	bribe_jack_state[1] = std::max(bribe_jack_state[1], (int32_t)most);
+	bribe_jack_state[3] = (int32_t)(ticksNow() - began);
+}
 static uint32_t kitSeen;  ///< How far the kits' ring has been looked through for new rows (lookForRows())
 extern "C" void bribe_reset(int likeDeluge) {
 	asDeluge = likeDeluge;
@@ -3908,6 +4132,7 @@ extern "C" void bribe_reset(int likeDeluge) {
 		rows[k].reset();
 		toCore(rows[k], 1);
 	}
+	jackClear();
 	kitGeneration = 0;
 	kFrom = kTo;
 	for (auto& pass : kitPass)
@@ -4124,7 +4349,7 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 		}
 		core.coming = 0;
 		if (track.is303) {
-			acidOf(track).render(outL + done, (int32_t)until);
+			acidOf(track).render(outL + done, (int32_t)until, track.oscOut);
 			done += until;
 			continue;
 		}
@@ -4272,12 +4497,21 @@ static void shareOut() {
 		cores[c] = Core{0, 0, (int32_t)(kHalfTicks + kSpare * 8 / 10) - (int32_t)std::min(bribe_behind, kSpare), 0, 0, 0, 0, false, 0, 0};
 		kitPass[c].rows = 0;
 	}
+	load[0] = (uint32_t)bribe_jack_state[3]; // (our own output, the first core's before anything else)
+	cores[0].room -= bribe_jack_state[3];
+	uint8_t* const owner = jackOwner[++jackHalf & 15];
+	memset(owner, 0, sizeof jackOwner[0]);
 	uint32_t used = 0;
 	for (Bruno& track : tracks) {
 		track.place = track.placeNext;
 		track.monoOut = track.place & BRIBE_ONE_CHANNEL;
-		if (hasSound(track))
-			used |= (track.monoOut ? 1u : 3u) << (track.place & 15);
+		if (hasSound(track)) {
+			const int at = track.place & 15, whose = &track - tracks + 1;
+			used |= (track.monoOut ? 1u : 3u) << at;
+			owner[at] = (uint8_t)(whose | (track.monoOut ? kJackOnly : 0));
+			if (!track.monoOut)
+				owner[at + 1] = (uint8_t)(whose | kJackRight);
+		}
 	}
 	for (int k = 0; k < kKits; k++) {
 		if (kitAt[k].pair != kitNext[k].pair || kitAt[k].shared != kitNext[k].shared) // (as loud as it was, by another way: no ramp)
@@ -4322,7 +4556,10 @@ static void shareOut() {
 		load[core] += dear;
 		cores[core].rows += dear;
 		cores[core].base += (int32_t)cost[item].steady;
-		kitsOf[core] |= 3u << 2 * kitAt[rowKit[k]].pair | 1u << BRIBE_SEND_CHANNEL;
+		const Place& at = kitAt[rowKit[k]];
+		kitsOf[core] |= 3u << 2 * at.pair | 1u << BRIBE_SEND_CHANNEL;
+		if (!at.shared)
+			owner[2 * at.pair] = (uint8_t)(kTracks + rowKit[k] + 1), owner[2 * at.pair + 1] = (uint8_t)(kTracks + rowKit[k] + 1) | kJackRight;
 	}
 	used |= kitsOf[0] | kitsOf[1];
 	sharedChannels = (uint16_t)(kitsOf[0] & kitsOf[1]);

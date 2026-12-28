@@ -29,13 +29,16 @@ enum {
     BRIBE_EXPRESSION, BRIBE_LFO_PHASE, BRIBE_TEMPO, BRIBE_CHOKE,
     BRIBE_MARK, /* the Deluge times us: the frame it plays at comes back marked (bribe_mark) */
     BRIBE_PLACE, /* 64 + a kit: its pair (+ 16: shared, and its volume's done here), then that volume */
+    BRIBE_JACK, /* where a track or a kit (64 + it) goes on our own output, and how loud: bribe_voice.cpp Jack */
     BRIBE_SETUP = 15
 };
+#define BRIBE_JACK_BYTES 7
+#define BRIBE_JACK_ALIGN 127    /* a JACK with this for its track: frames from an event to its sound in the Deluge */
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
 #define BRIBE_SETUP_VERSION 4
-#define BRIBE_WIRE_VERSION 10        /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation. 10: BRIBERING */
+#define BRIBE_WIRE_VERSION 11        /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation. 10: BRIBERING. 11: our own output (JACK), and a 303's saturation is done here */
 #define BRIBE_SETUP_MOST 440
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25
@@ -82,6 +85,8 @@ extern uint32_t bribe_behind;             /* how late this half started (ticks o
 extern uint32_t bribe_mark[2];             /* per half made: the frame a MARK plays at, plus one; 0 none */
 void bribe_kit_start(uint32_t back);       /* the audio interrupt, before the job: both cores make bribe_out[back] */
 void bribe_kit_job(uint32_t n);            /* the second core's part, beside bribe_render() */
+void bribe_jack(int32_t *out, const int16_t (*ring)[BRIBE_CHANNELS], uint32_t frames, uint32_t to, uint32_t master);
+extern int32_t bribe_jack_state[4];        /* the lag, the loudest since it was last read, how many go there, ticks */
 void bribe_kit_sum(void);                  /* both done: what the second made of a kit they share goes in, if it hasn't */
 uint32_t bribe_kit_generation(void);       /* the rows' settings that are in, 0 none */
 int bribe_kit_voices(void);

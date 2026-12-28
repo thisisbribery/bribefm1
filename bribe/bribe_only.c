@@ -52,6 +52,7 @@ static void fm1_main(void)
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
     }
+    master_boot();                                      /* the MASTER knob: our own output's volume */
     bribe_reset(0);                                     /* (C++ initialisers don't run: the voice limits are set here) */
     audio_init();
     usb_start();
@@ -78,6 +79,7 @@ static void fm1_main(void)
             fm1_enter_uboot();
         }
         bribe_service();
+        master_poll();
         if (fm1_ms - batt_at >= 1000u) {
             int32_t b = fm1_adc_read(FM1_ADC_BATT);
             batt_at = fm1_ms;

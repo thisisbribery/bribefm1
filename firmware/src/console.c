@@ -231,6 +231,12 @@ static void con_kitstat(void)
         extern uint32_t bm_shown;
         con_kv("load_pc", (int32_t)bm_shown);
         con_kv("mirror", mir_want);
+        con_kv("jack_lag", bribe_jack_state[0]);
+        con_kv("jack_peak", bribe_jack_state[1]);
+        con_kv("jack_tracks", bribe_jack_state[2]);
+        con_kv("jack_us", bribe_jack_state[3] / 24);
+        con_kv("master", (int32_t)song.master_q12);
+        bribe_jack_state[1] = 0;
         con_kv("mirror_pieces", (int32_t)mir_pieces);
         con_kv("mirror_bad", (int32_t)mir_bad);
         extern uint32_t bribe_share_worst;

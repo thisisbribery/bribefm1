@@ -25,10 +25,10 @@ static volatile uint32_t t5_nested_ticks;              /* TIMER4 ticks TIMER5 sp
 static uint32_t audio_cpu_rem;                         /* keep the fractional IIR step: no low-load bias */
 
 #if BRIBE_ONLY
-static void audio_block(int32_t *out, uint32_t n)       /* the USB stream; our own output stays silent */
+static void audio_block(int32_t *out, uint32_t n)       /* the USB stream, and our own output */
 {
     mi_r = mi_w;                                        /* (MIDI notes in: nobody plays them, and a full ring stops EP1) */
-    (void)out;
+    (void)out;                                          /* (bribe_halves filled it) */
     (void)n;                                            /* (the stream had the whole half at its start: bribe_halves) */
 }
 #else
@@ -200,7 +200,7 @@ static int half_more(void)                          /* after a half: is one owed
 }
 /* Every voice runs a half ahead: what both cores made last half goes into the USB stream now, at a steady moment however
  * long this half's render is (usb.c UA_LO), and this half's work has the whole half on both cores. */
-static __attribute__((noinline)) void bribe_halves(void)
+static __attribute__((noinline)) void bribe_halves(int32_t *out)   /* out: the half our own output plays next */
 {
     const int32_t *ch[BRIBE_CHANNELS];
     uint32_t c, t;
@@ -227,6 +227,7 @@ static __attribute__((noinline)) void bribe_halves(void)
         if (bribe_on || bribe_generation() || bribe_kit_generation())
             bribe_reset(0);
         bribe_on = 0;
+        memset(out, 0, HALF_WORDS * sizeof *out);
         return;
     }
     bribe_kit_start(kit_back);
@@ -235,6 +236,7 @@ static __attribute__((noinline)) void bribe_halves(void)
         kit_other = 1;
 #endif
     uac_tap_half(ch, bribe_mark[kit_back ^ 1u]);
+    bribe_jack(out, ua_wide, UA_N, ua_w, (uint32_t)song.master_q12);    /* (now, before the voices: a half that's long mustn't make it late) */
     bribe_on = 1;
     t = fm1_ticks();
     bribe_render(0, 0, HALF_FRAMES);
@@ -391,7 +393,7 @@ more:;
 #endif
         tribe_half_end();
 #elif BRIBE_ONLY
-        bribe_halves();
+        bribe_halves(o);
 #elif BRIBE_KIT
         kit_half_start();
         bribe_half(kit_job);                            /* (as the kit saw it: never a reset under its job) */

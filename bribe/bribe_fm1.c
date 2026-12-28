@@ -66,7 +66,7 @@ bad:
  * LineKind: a poly, a mono, a 303, a kit, or why it's not here), a kit's rows here, its name. Or 127, and which are sounding */
 #define NAM_MOST 12u
 #define NAM_LEN 24u
-typedef struct { uint8_t kind, rows; char name[NAM_LEN + 1u]; } nam_line_t;
+typedef struct { uint8_t kind, rows, out; char name[NAM_LEN + 1u]; } nam_line_t;
 static nam_line_t nam_line[NAM_MOST];
 static volatile uint8_t nam_count = 255u;              /* 255 not told yet */
 static volatile uint16_t nam_new, nam_lights;          /* (nam_new: bit 15, how many) */
@@ -87,7 +87,8 @@ void bribe_names_in(const uint8_t *p, uint32_t n)      /* (from the USB interrup
     if (!p[1])
         return;
     l = nam_line + p[0];
-    l->kind = p[2];
+    l->kind = p[2] & 7u;
+    l->out = p[2] >> 3 & 3u;                            /* (0 the Deluge's outs, else ours: bribe_voice.cpp Jack) */
     l->rows = p[3];
     for (i = 0; i < NAM_LEN; i++)
         l->name[i] = (char)(4u + i < n ? p[4u + i] : 0u);
