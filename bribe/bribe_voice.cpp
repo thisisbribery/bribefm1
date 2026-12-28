@@ -1284,6 +1284,7 @@ bool roomHere(uint32_t ticks) {
 		return roomFor(this->core, ticks);
 }
 void leavingHere();
+static Voice* tailHere(int core, int over);
 bool crowdedHere() {
 	if constexpr (kTribe)
 		return false;
@@ -1297,8 +1298,13 @@ int acquire() {
 		for (Voice& v : all())
 			if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
 				worst = &v;
-		if (playing < limit && worst->env[0].state < RELEASE)
-			cutSynth = cutSynth + 1;
+		if (playing < limit && worst->env[0].state < RELEASE) {
+			if constexpr (!kTribe)
+				if (Voice* const other = tailHere(this->core, 0)) // another track's tail, before a note that's held
+					worst = other;
+			if (worst->env[0].state < RELEASE)
+				cutSynth = cutSynth + 1;
+		}
 		if (worst->started)
 			fade(*worst);
 		else
@@ -2620,6 +2626,14 @@ RARE void reset() {
 	globalChanged = expressionChanged = 0;
 	commonStale = true;
 }
+/// Its let go note that's furthest gone
+Voice* tail() {
+	Voice* worst = nullptr;
+	for (Voice& v : all())
+		if (v.used && v.env[0].state >= RELEASE && !fading(v) && (!worst || rating(*worst) < rating(v)))
+			worst = &v;
+	return worst;
+}
 /// Fades the note that's furthest gone
 RARE void shed() {
 	Voice* worst = nullptr;
@@ -3239,6 +3253,15 @@ bool crowded(int core) {
 	return c.base + c.begun + c.coming > c.room * 6 / 10;
 }
 template <> INLINE void Snd<false>::leavingHere() { cores[core].leaving += (int32_t)voiceTicks; }
+/// Of a core's tracks with more notes than these: the let go one that's furthest gone
+template <> RARE Voice* Snd<false>::tailHere(int core, int over) {
+	Voice* worst = nullptr;
+	for (Bruno& track : tracks)
+		if (track.core == core && track.loaded && track.playingNow() > over)
+			if (Voice* const v = track.tail(); v && (!worst || rating(*worst) < rating(*v)))
+				worst = v;
+	return worst;
+}
 /// Whether another note still fits in this half, the ones it makes go still sounding
 INLINE bool timeFor(const Bruno& track) {
 	const Core& c = cores[track.core];
@@ -3588,12 +3611,23 @@ static void shareOut() {
 		cores[core].playing |= tracks[next].count() != 0;
 	}
 }
+/// A core that's filling up: the tails a track has past eight notes make way, one a half, or two, before anybody's note
+/// has to. Sooner on the one with the kits: a hit comes all at once
+static void trim() {
+	for (int c = 0; c < 2; c++) {
+		const int32_t full = (int32_t)(kHalfTicks * (c && kitCost.dear > kHalfTicks / 10 ? 48 : 62) / 100);
+		for (int n = cores[c].base > full + (int32_t)(kHalfTicks / 10) ? 2 : cores[c].base > full; n > 0; n--)
+			if (Voice* const v = Bruno::tailHere(c, kPlaying); v && v->started)
+				v->env[0].release(FAST_RELEASE);
+	}
+}
 extern "C" void bribe_kit_start(uint32_t back) {
 	kitBack = back & 1u;
 	kitTime = sampleTime;
 	kitDelay = clk.offset + clk.margin;
 	kitClock = clk.set;
 	shareOut();
+	trim();
 }
 /// n frames of the kit into bribe_kit_out (either core)
 /// The 303, after the kit
@@ -3816,6 +3850,7 @@ extern "C" void bribe_kit_job(uint32_t n) {
 #endif
 }
 extern "C" uint32_t bribe_cut(void) { return cutSynth + cutKit; }
+extern "C" uint32_t bribe_cut_kit(void) { return cutKit; }
 extern "C" uint32_t bribe_kit_generation(void) {
 	for (const Row& row : rows)
 		if (row.loaded)

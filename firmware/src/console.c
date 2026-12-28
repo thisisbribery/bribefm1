@@ -344,6 +344,7 @@ static void con_status(void)
         con_kv("bribe_late_worst", (int32_t)worst);
         con_kv("bribe_margin", bribe_margin());
         con_kv("bribe_cut", (int32_t)bribe_cut());
+        con_kv("cut_kit", (int32_t)bribe_cut_kit());
         con_kv("bribe_most_voices", bribe_most());
 #if BRIBE_PROFILE
         con_kv("most_event_ns", (int32_t)bribe_spent(6));

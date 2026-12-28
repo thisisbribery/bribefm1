@@ -50,6 +50,7 @@ void bribe_reset(int likeDeluge);
 int bribe_render(int32_t *l, int32_t *r, uint32_t n);
 void bribe_shed(void);
 uint32_t bribe_cut(void); /* notes let go early to keep up */
+uint32_t bribe_cut_kit(void);            /* the kits' part of it */
 int bribe_voices(void);
 int bribe_most(void);                      /* since last asked */
 uint32_t bribe_generation(void);           /* the settings that are in, 0 none */
