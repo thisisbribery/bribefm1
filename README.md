@@ -14,11 +14,11 @@ below. Use it at your own risk.
 ## Versions
 
 The FM-1 and the Deluge only work as a pair: each checks the other's link version, and if they differ the Deluge plays
-everything itself.
+everything itself. A pair has the same number.
 
 | BribeFM1 | Bribeluge | Link version | SHA-256 of the package |
 | --- | --- | --- | --- |
-| beta 1 | v1.81 beta 2 | 12 | `55834d34a3fe15e66bd46cd8c7a536437afd9d893d6510bda3342e9fdb5e0e53` |
+| beta 1.81.2 | beta 1.81.2 | 12 | `55834d34a3fe15e66bd46cd8c7a536437afd9d893d6510bda3342e9fdb5e0e53` |
 
 ## Building
 
