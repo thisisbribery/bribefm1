@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Copyright (C) 2026 Charles Vestal
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+ * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
  * From felucca-bsp chip/fm1_clock.h (github.com/hugelton/felucca-bsp), changed for BribeFM1: the flash controller's
  * chip-select pause goes along, and less of it is kept. */
 /* The FM-1's clock, 360 MHz whichever boot loader started us.

@@ -42,7 +42,27 @@ The SMK-37 browser emulator's panel (web/emu/smk/index.html: the keyboard's draw
 the simulator of [Felucca SMK](https://github.com/ChanceTheMaker/felucca-smk) by Chance Roth
 ([ChanceTheMaker](https://github.com/ChanceTheMaker)), GPL-3.0; here it runs FMini-1 (web/emu/felucca_web.c built with BOARD_SMK37).
 
-## BribeFM1's clock
+## BribeFM1
+
+BribeFM1 is [FMini-1](https://github.com/ruppert/fmini-1) by Guilherme Ruppert, changed by
+[thisisbribery](https://github.com/thisisbribery). Its synths, drums, filters and effects are Bribeluge's (GPL-3.0), rewritten
+where this chip needed it, and stand on the same work. The notices that belong to them are in the source files.
+
+- The Deluge's own synths, filters, crush and compressor: the [Deluge firmware](https://github.com/SynthstromAudible/DelugeFirmware)
+  by Synthstrom Audible and its contributors (GPL-3.0)
+- 303: [Open303](https://github.com/RobinSchmidt/Open303) by Robin Schmidt (MIT)
+- BRIBERING: [Rings](https://github.com/pichenettes/eurorack) by Emilie Gillet (MIT)
+- BROPHET: [Pro-54](https://github.com/cmajor-lang/cmajor/tree/main/examples/patches/Pro54) by Cmajor Software (GPL-3.0)
+- BRUNO106, and the oscillator and filter BRASH101 is built on:
+  [Ultramaster KR-106](https://github.com/kayrockscreenprinting/ultramaster_kr106) by Karl LaRocca (GPL-3.0)
+- BROOG: [CA-72](https://github.com/idlefoundry/ca-72) by Idle Foundry Ltd. (GPL-3.0-or-later)
+- LXR drums: the LXR-02 firmware by Erica Synths (GPL-3.0), modified. No rights to the names "Erica Synths", "LXR" or
+  "LXR-02" come with it
+- GIN: the synthesis core of [GIN](https://github.com/squarewave-studio/op1-mods) by SquareWave Studio, and
+  [libpo32](https://github.com/ericlewis/libpo32) by Eric Lewis (both MIT)
+- DX7: msfa by Google Inc. and Pascal Gauthier, from [Dexed](https://github.com/asb2m10/dexed) (Apache-2.0; the MkI engine GPL-3.0)
+- CHIP: its combined waveforms are tables from [reSID](https://github.com/libsidplayfp/resid) by Dag Lem (GPL-2.0-or-later),
+  and its filter follows reSID's notes on the chip
 
 `firmware/hal/fm1_clock.h` (360 MHz whichever boot loader started the FM-1) is changed from
 [felucca-bsp](https://github.com/hugelton/felucca-bsp)'s `chip/fm1_clock.h` by Charles Vestal, MPL-2.0, whose steps are from

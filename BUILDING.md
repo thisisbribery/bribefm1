@@ -1,3 +1,9 @@
+# Building
+
+For BribeFM1, the Deluge satellite: get what's under Prerequisites, clone this repository with `--recurse-submodules`, and run
+`./build_bribefm1.sh`. The package is `build/BribeFM1.fwsc`. The same source, compiler and SDK give the same file, byte for
+byte. The rest of this page is FMini-1's and Felucca's own, for `./build.sh`.
+
 # Building Felucca
 
 The build makes three files in `build/`:

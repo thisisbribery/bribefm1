@@ -49,7 +49,6 @@ All by Hügelton Instruments (Leo Kuroshita), in this tree:
 | The PHASE engine's waveforms: a C port of the oscillator of CrispyZebra (<https://github.com/hugelton/CrispyZebra>) | GPL-3.0 | `firmware/src/eng_phase.c` |
 | The DRUM voices and kit | GPL-3.0-only | `firmware/src/drum_voice.c`, `firmware/src/eng_drum.c` |
 | The Hügelton Sample Pack: Felucca's drum sounds, made by `tools/gen_waves.py`, from which the SLICE engine's BREAK is built (not CC0) | GPL-3.0-only | `tools/gen_waves.py` |
-| The controls picture | GPL-3.0-only | `docs/controls.jpg` |
 | The Fukiai icon font (<https://github.com/hugelton/Fukiai>): the firmware's icons (rasterised at build time by `tools/gen_aa_icons.py`) and the web editor's | MIT | `web/fukiai.ttf`, `LICENSES/MIT-Fukiai.txt`, `web/FUKIAI-LICENSE.txt` |
 | The ANALOG, LOFI, TRIO, WHEEL and NOISE engines, the engine interface and the shared DSP helpers: Felucca-Engines (<https://github.com/hugelton/Felucca-Engines>) | MIT | `firmware/engines/`, `LICENSES/MIT-Felucca-Engines.txt` |
 
@@ -103,6 +102,21 @@ never uploaded or redistributed.
 
 Contributions are welcome under GPL-3.0-only. Changes to the five engines and the code they
 share (`firmware/engines/`) go to the Felucca-Engines repository, under the MIT licence.
+
+## BribeFM1
+
+The satellite (`bribe/`), its engines (`bench/src_*`), tools and tests are GPL-3.0, as each file says, and so is the firmware
+as a whole (GPL-3.0-only). Within it, these keep their own licences, with their notices in the files:
+
+| What | Licence | Where |
+| --- | --- | --- |
+| The FM-1's clock, from felucca-bsp by Charles Vestal | MPL-2.0 | `firmware/hal/fm1_clock.h`; the licence is at <https://mozilla.org/MPL/2.0/> |
+| Open303 by Robin Schmidt | MIT | `bench/src_eng/dsp/tb303/` |
+| Rings by Emilie Gillet | MIT | `bribe/rings*`, `LICENSES/MIT-Rings.txt` |
+| GIN by SquareWave Studio, libpo32 by Eric Lewis | MIT | `bench/src_eng/dsp/drum_synth/gin.*` |
+| msfa by Google Inc. and Pascal Gauthier | Apache-2.0 | `bench/src_dx/`, `bribe/dx*`, `LICENSES/Apache-2.0-msfa.txt` |
+
+Who made what else is in [CREDITS.md](CREDITS.md).
 
 ## Trademarks
 

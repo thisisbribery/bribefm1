@@ -1,45 +1,57 @@
-<p align="center">
-  <img src="assets/readme/banner.png" alt="FMini-1 by Ruppert" width="100%">
-</p>
+# BribeFM1
 
-<p align="center">
-  The emulation of the classic Minimoog Model D for the M-Vave FM1 and SMK-37, plus onboard effects, arpeggiator, sequencer and more.
-</p>
+Firmware for the M-VAVE FM-1 that turns it into a satellite for a Synthstrom Audible Deluge running
+[Bribeluge](https://thisisbribery.com/bribeluge/). The Deluge sends notes and settings over USB, the FM-1 makes the
+sound of synth and kit tracks on its two cores, and the sound goes back over the same cable into the Deluge's mix, or
+out of the FM-1's own jack.
 
-<p align="center">
-  <video src="docs/fmini-ad.mp4" poster="docs/fmini-ad-poster.jpg" controls width="100%"></video>
-</p>
+With it on, the FM-1 does nothing without the Deluge. To put it on, or to go back to the factory firmware, use the
+installer: <https://thisisbribery.com/bribeluge/fm1/>
 
-<p align="center">
-  <a href="docs/fmini-ad.mp4">▶ Watch the video (30 s)</a> · <a href="https://ruppert.github.io/fmini-1/emu/">🎹 Try FMini-1 in your browser</a> · <a href="https://ruppert.github.io/fmini-1/editor/">🎛 Patch editor</a>
-</p>
+This is beta software from a hobbyist. It isn't affiliated with M-VAVE, Synthstrom Audible, JieLi or any of the projects
+below. Use it at your own risk.
 
-## 1. Screenshots
+## Versions
 
-<p align="center">
-  <img src="assets/readme/screen-splash.png" alt="Splash screen" width="23%">
-  <img src="assets/readme/screen-osc.png" alt="OSC page" width="23%">
-  <img src="assets/readme/screen-mix.png" alt="MIX page" width="23%">
-  <img src="assets/readme/screen-filter.png" alt="FILTER page" width="23%">
-</p>
+The FM-1 and the Deluge only work as a pair: each checks the other's link version, and if they differ the Deluge plays
+everything itself.
 
-<p align="center">
-  <img src="assets/readme/screen-fx.png" alt="FX page" width="23%">
-  <img src="assets/readme/screen-preset.png" alt="Preset pop-up, patch 00" width="23%">
-  <img src="assets/readme/screen-arp.png" alt="ARP pop-up" width="23%">
-  <img src="assets/readme/screen-seq.png" alt="SEQ pop-up" width="23%">
-</p>
+| BribeFM1 | Bribeluge | Link version | SHA-256 of the package |
+| --- | --- | --- | --- |
+| beta 1 | v1.81 beta 2 | 12 | `55834d34a3fe15e66bd46cd8c7a536437afd9d893d6510bda3342e9fdb5e0e53` |
 
-## 2. Installation
+## Building
 
-Official site: <https://ruppert.github.io/fmini-1/> (with Web Installer)
+The compiler, the SDK and the other things needed are in [BUILDING.md](BUILDING.md). The options for this firmware are
+in one script:
 
-Supports the new FM-1 versions (with the UC25HQ80 flash chip).
+```
+./build_bribefm1.sh        # build/BribeFM1.fwsc
+```
 
-## 3. Credits
+`./build.sh` without them still builds FMini-1.
 
-FMini-1 was made by Guilherme Ruppert. It is inspired and partially based on the [Felucca](https://github.com/hugelton/Felucca) project by Leo Kuroshita (Hügelton Instruments).
+## Where things are
 
-**AI disclaimer:** this project was developed with the assistance of [Claude](https://claude.ai), an AI model by Anthropic.
+| Folder | What |
+| --- | --- |
+| `bribe/` | the satellite: the link, sharing out voices between the cores, effects, the screens |
+| `bench/src_*` | the synth and drum engines, from Bribeluge's source, changed for this chip by `tools/sync_*.sh` and `tools/eng_fm1_*.py` |
+| `bench/` (the rest) | speed tests that run on the FM-1 |
+| `firmware/` | Felucca and FMini-1's base: hardware, USB, screen, updating |
 
-<p align="center"><sub>Based on <a href="https://github.com/hugelton/Felucca">Felucca</a> by Leo Kuroshita · <a href="LICENSE">GPL-3.0-only</a></sub></p>
+## Where it comes from
+
+BribeFM1 is a changed version of [FMini-1](https://github.com/ruppert/fmini-1) 2.6.8 by Guilherme Ruppert (from commit
+`193f47f`), which is a changed version of [Felucca](https://github.com/hugelton/Felucca) by Leo Kuroshita, Hügelton
+Instruments. The changes were made in December 2026 and are all in this repository's history, which keeps theirs too.
+FMini-1's web site, browser emulator and videos aren't here: see its own repository.
+
+The engines are ports of other people's open source work as well. [CREDITS.md](CREDITS.md) lists everyone.
+
+Developed with the help of [Claude](https://claude.ai), an AI model by Anthropic.
+
+## Licence
+
+The firmware as a whole is [GPL-3.0-only](LICENSE). Parts keep their own licences: see [LICENSING.md](LICENSING.md) and
+[LICENSES/](LICENSES/).
