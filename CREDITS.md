@@ -41,3 +41,9 @@ genkigenki's (M. Geisler), from [genkigenki/Felucca](https://github.com/genkigen
 The SMK-37 browser emulator's panel (web/emu/smk/index.html: the keyboard's drawing, its finishes and controls) is adapted from
 the simulator of [Felucca SMK](https://github.com/ChanceTheMaker/felucca-smk) by Chance Roth
 ([ChanceTheMaker](https://github.com/ChanceTheMaker)), GPL-3.0; here it runs FMini-1 (web/emu/felucca_web.c built with BOARD_SMK37).
+
+## BribeFM1's clock
+
+`firmware/hal/fm1_clock.h` (360 MHz whichever boot loader started the FM-1) is changed from
+[felucca-bsp](https://github.com/hugelton/felucca-bsp)'s `chip/fm1_clock.h` by Charles Vestal, MPL-2.0, whose steps are from
+[m-bootloader](https://github.com/jvitkauskas/m-bootloader) (MIT).

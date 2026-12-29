@@ -25,6 +25,14 @@ static void fm1_main(void)
     uint32_t f, held = 0, shown = 0, drawn = 0, batt_at = 0;
     f = irq_save();
     flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());     /* the expected 1 MiB part, else no updates over USB-MIDI */
+    if (!bootguard.failed) {                            /* 360 MHz, the supply first. Not after a failed start: that one */
+        fm1_supply();                                   /* goes on at whatever clock the boot loader left */
+        if (fm1_supply_is[0] == 7u && fm1_supply_is[1] == 15u)
+            fm1_clock_360();
+        else
+            fm1_clock_did = -2;
+    } else
+        fm1_clock_did = -2;
     irq_restore(f);
     if (flash_ok) {
         fl_plain_window_init();
@@ -47,7 +55,6 @@ static void fm1_main(void)
     fm1_beat_boot(fm1_boot.p3_rst);
     fm1_adc_init();
     if (!bootguard.failed) {                            /* the second core: always, but after a failed boot */
-        fm1_supply();
         fm1_guard_pc_open();
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);

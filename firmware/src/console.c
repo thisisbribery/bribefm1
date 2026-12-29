@@ -311,6 +311,10 @@ static void con_status(void)
     con_kv("supply_was_sysvdd", fm1_supply_was[1]);
     con_kv("supply_vdc14", fm1_supply_is[0]);
     con_kv("supply_sysvdd", fm1_supply_is[1]);
+#if BRIBE_ONLY
+    con_kv("clock_was", fm1_clock_was);                 /* 6 = 360 MHz, 2 = 320 (hal/fm1_clock.h) */
+    con_kv("clock_set", fm1_clock_did);
+#endif
     con_kv("cpu2_set", (ui_prefs2 & (PREF_CPU2_ON >> 16)) != 0u);   /* MENU > 2ND CORE: 1 ON (from power-on), 0 OFF */
     con_kv("cpu2", fm1_c1_on);                          /* the second core renders parts (hal/fm1_cpu1.h) */
     con_kv("cpu2_gave_up", fm1_c1_gave_up);             /* 1: it misread a job, 2: one timed out (then one core) */

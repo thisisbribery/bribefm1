@@ -187,6 +187,9 @@ static uint32_t tribe_lost;
 #include "ota_hw.c"
 #include "editor.c"              /* web editor SysEx (needs the OTA SysEx plumbing) */
 #endif
+#if BRIBE_ONLY
+#include "fm1_clock.h"            /* 360 MHz, whichever boot loader started us */
+#endif
 #if FELUCCA_CDC
 #include "console.c"
 #include "bench.c"
