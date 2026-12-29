@@ -4645,7 +4645,7 @@ static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
 		fxLeave(kTracks + k);
 	}
 	for (int k = 0; k < kKits; k++)
-		if (b[0] == 127 || b[0] == 64 + k)
+		if ((b[0] == 127 || b[0] == 64 + k) && kitCore[k] == c) // (one core's to change, as they're set)
 			fxLeave(kTracks + kRows + k);
 }
 /// A row's volume after its reverb send, and its kit's in a shared pair: what the kit's own chain on the Deluge would do to it
@@ -4760,13 +4760,17 @@ static void shareOut() {
 	// A kit with effects of its own is one piece of work: they come after all of its rows
 	kitsPinned = 0;
 	for (int k = 0; k < kKits; k++) {
+		// (what comes for one that has none, or has no rows, is the second core's to take: the first reads the kits' ring only
+		// when it has a row. It was whoever had the last kit there: with no row on the first, nobody took them)
+		kitCore[k] = 1;
 		if (!fxOn(kTracks + kRows + k))
 			continue;
 		uint32_t dear = kitFxCost[k].dear;
+		bool any = false;
 		for (int row = 0; row < rowsHere; row++)
 			if (rowKit[row] == k && rows[row].loaded)
-				dear += cost[kTracks + row].dear;
-		const int core = bribe_share >= 0 ? !(bribe_share & 1024) : load[0] >= load[1];
+				dear += cost[kTracks + row].dear, any = true;
+		const int core = !any || (bribe_share >= 0 ? !(bribe_share & 1024) : load[0] >= load[1]);
 		kitCore[k] = (int8_t)core;
 		kitsPinned |= 1u << k;
 		load[core] += dear;
