@@ -17,4 +17,6 @@ struct DriveState { ///< A voice's
 };
 /// n frames, the two sides interleaved if wide
 void drive(Drive& d, int32_t knob, DriveState& s, float* x, int32_t n, bool wide);
+/// A whole kit's, two sides (GlobalEffectableForClip::renderOutput() there)
+void driveKit(Drive& d, int32_t knob, DriveState& s, float* const* x, int32_t n);
 }

@@ -293,6 +293,8 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 	// one piece: how many samples to the next step's PolyBLEP, then as many turns of a loop with no tests in it
 	constexpr float kDcIn = 2.f * kDcG, kDcOut = 1.f - kDcG;
 	float noiseLvl = v.noise;
+	// (the cap's voltage goes with the pulse's mean as its width moves, or that would be left over, as slow as the sweep)
+	const float dDc = d.pulse ? static_cast<float>(d.dPw) * d.pulseAmp * (-2.f / 4294967296.f) : 0.f;
 	const auto rest = [&](float x) __attribute__((always_inline)) { // the noise, then the coupling cap
 		if (noise) {
 			const uint32_t s1 = seed * 196314165u + 907633515u;
@@ -305,7 +307,7 @@ void render(Voice& v, const Settings& s, uint32_t baseIncrement, float* out, int
 			x += (nLp - nHp) * noiseLvl;
 		}
 		const float t = x - dc;
-		dc += t * kDcIn;
+		dc += t * kDcIn + dDc;
 		return t * kDcOut;
 	};
 	const bool still = !d.sawFade && !(d.pulse && d.pulseFade) && bitsOf(d.dSub) == 0u && d.inc < (1u << 28)

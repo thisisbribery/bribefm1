@@ -30,15 +30,18 @@ enum {
     BRIBE_MARK, /* the Deluge times us: the frame it plays at comes back marked (bribe_mark) */
     BRIBE_PLACE, /* 64 + a kit: its pair (+ 16: shared, and its volume's done here), then that volume */
     BRIBE_JACK, /* where a track or a kit (64 + it) goes on our own output, and how loud: bribe_voice.cpp Jack */
+    BRIBE_FX, /* a track's, a row's or a kit's (64 + it) effects: which (0 to BRIBE_FXS - 1), the word (fx.h FxWord), then it */
     BRIBE_SETUP = 15
 };
 #define BRIBE_JACK_BYTES 7
+#define BRIBE_FXS 28            /* effects at once */
+#define BRIBE_KIT_FXS 5         /* kits with saturation or filters of their own at once */
 #define BRIBE_JACK_ALIGN 127    /* a JACK with this for its track: frames from an event to its sound in the Deluge */
 #ifndef BRIBE_PROFILE
 #define BRIBE_PROFILE 0            /* 1: time the parts of a voice (console: status) */
 #endif
 #define BRIBE_SETUP_VERSION 4
-#define BRIBE_WIRE_VERSION 11        /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation. 10: BRIBERING. 11: our own output (JACK), and a 303's saturation is done here */
+#define BRIBE_WIRE_VERSION 12        /* in the answer: another one, and the Deluge plays its tracks itself. 9: stock synths, CHIP, DX7 and saturation. 10: BRIBERING. 11: our own output (JACK), and a 303's saturation is done here. 12: the effects (FX) */
 #define BRIBE_SETUP_MOST 440
 #define BRIBE_SAWS 10               /* the way in a setup for BRIBERSAW (share_setup.h kSetupBribersaw), and its settings' bytes */
 #define BRIBE_SAW_BYTES 25

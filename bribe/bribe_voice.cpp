@@ -25,6 +25,7 @@
 #include "dsp/drum_synth/tribe.h"
 #include "dsp/filter/bruno106_core.h"
 #include "dsp/tb303/open303.h"
+#include "fx.h"
 #include <algorithm>
 #include <cmath>
 namespace dsynth = deluge::dsp::drum_synth;
@@ -49,6 +50,7 @@ extern "C" { uint32_t bribe_nan[28]; }
 #endif
 #define INLINE __attribute__((always_inline)) inline
 inline void* operator new(__SIZE_TYPE__, void* p, int) noexcept { return p; }
+static void fxLeave(int owner); ///< Whatever effects it had (below)
 uint32_t eng_epoch = 1;  ///< moves with every setup: an engine looks at its patch again (tools/eng_fm1_settings.py)
 bool eng_reseed = false;
 
@@ -3551,6 +3553,7 @@ RARE void reborn(Bruno& track, bool is303) {
 RARE void trackSetup(Bruno& track, const uint8_t* b, int32_t length) {
 	if (length < 2) {
 		reborn(track, false);
+		fxLeave((int)(&track - tracks));
 		return;
 	}
 	const int channel = b[1] & 15;
@@ -3568,7 +3571,7 @@ RARE void trackSetup(Bruno& track, const uint8_t* b, int32_t length) {
 
 // --- Events in, from the USB interrupt ---------------------------------------------------------------------------------
 
-static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 6, 0, 0, 0};
+static const uint8_t kBytes[16] = {5, 3, 1, 0, 6, 6, 10, 6, 6, 15, 0, 0, 6, 0, 7, 0};
 constexpr uint32_t kRing = 4096;
 extern "C" {
 LOW int32_t bribe_out[2][BRIBE_CHANNELS][BRIBE_HALF];
@@ -3690,7 +3693,7 @@ static void take(uint8_t b) {
 			rx.state = 13;
 			return;
 		}
-		if (b > (BRIBE_OF_TRACK | BRIBE_MARK) || ((b & 15) > BRIBE_MARK && b != (BRIBE_OF_ROW | BRIBE_PLACE)) || (b < 16) != ((b & 15) == BRIBE_TIME || (b & 15) == BRIBE_MARK)) {
+		if (b != (BRIBE_OF_TRACK | BRIBE_FX) && (b > (BRIBE_OF_TRACK | BRIBE_MARK) || ((b & 15) > BRIBE_MARK && b != (BRIBE_OF_ROW | BRIBE_PLACE) && b != (BRIBE_OF_ROW | BRIBE_FX))) || (b < 16) != ((b & 15) == BRIBE_TIME || (b & 15) == BRIBE_MARK)) {
 			drop();
 			rx.state = 0;
 			return;
@@ -3934,6 +3937,7 @@ LATE static Now jackNow[kJacks];
 constexpr uint8_t kJackOnly = 64, kJackRight = 128;
 LATE static uint8_t jackOwner[16][BRIBE_SEND_CHANNEL];
 extern "C" { int32_t bribe_jack_state[4]; }
+static void fxClear();
 static void jackClear() {
 	memset(jacks, 0, sizeof jacks);
 	memset(jackOwner, 0, sizeof jackOwner);
@@ -4133,6 +4137,7 @@ extern "C" void bribe_reset(int likeDeluge) {
 		toCore(rows[k], 1);
 	}
 	jackClear();
+	fxClear();
 	kitGeneration = 0;
 	kFrom = kTo;
 	for (auto& pass : kitPass)
@@ -4208,6 +4213,180 @@ static uint32_t ticksNow() { return 0; }
 #endif
 static uint32_t kitBack; ///< The half being made, of bribe_out
 extern "C" { uint32_t bribe_mark[2]; }
+
+// --- Effects (fx.h) ---------------------------------------------------------------------------------------------------------
+// The Deluge gives them out: which of these is whose. A row's are all done here. A track's and a kit's may be on the Deluge or
+// here, a stage at a time (FX_OWN), and the frame that changes at comes back marked, so that it leaves out what's done from
+// just there on
+
+constexpr int kFxs = BRIBE_FXS, kKitFxs = BRIBE_KIT_FXS;
+using fm1::Fx;
+LATE static Fx fxs[kFxs];
+/// Whose each is: a track, kTracks + a row or kTracks + kRows + a kit, plus one. And which each of those has, plus one
+constexpr int kOwners = kTracks + kRows + kKits;
+LATE static uint8_t fxWhose[kFxs], fxOf[kOwners];
+/// What a kit's saturation and filters remember
+struct KitFx {
+	Filters filters;
+	fm1::Drive drive;
+	fm1::DriveState driven;
+	uint8_t was; ///< The saturation's type, plus one. 0 off
+	bool taken;  ///< The filters have come from the Deluge, where they were running: they don't fade in
+};
+LATE static KitFx kitFxs[kKitFxs];
+LATE static int8_t kitCore[kKits]; ///< Whose a kit with effects of its own is: all its rows are on one core
+static uint32_t kitsPinned;     ///< Which those are, a bit each
+static uint16_t channelsOf[2];  ///< The channels each core adds to this half
+LATE static struct { uint32_t dear; } kitFxCost[kKits];
+static int32_t* sendOf(int core);
+
+static void fxClear() {
+	memset(fxWhose, 0, sizeof fxWhose);
+	memset(fxOf, 0, sizeof fxOf);
+	memset(fxs, 0, sizeof fxs);
+	memset(kitFxs, 0, sizeof kitFxs);
+	memset(kitFxCost, 0, sizeof kitFxCost);
+	memset(kitCore, 1, sizeof kitCore);
+	kitsPinned = 0;
+}
+INLINE Fx* fxOn(int owner) {
+	const int k = fxOf[owner] - 1;
+	return k >= 0 && fxWhose[k] == owner + 1 && fxs[k].w[fm1::FX_FLAGS] ? &fxs[k] : nullptr;
+}
+static void fxLeave(int owner) {
+	if (Fx* const fx = fxOn(owner))
+		fx->w[fm1::FX_FLAGS] = 0, fxWhose[fxOf[owner] - 1] = 0;
+	fxOf[owner] = 0;
+}
+/// FX, after whose they are: which, the word, its value. at: the frame of the half
+static RARE void fxSet(int owner, const uint8_t* b, uint32_t at) {
+	const int k = b[0], word = b[1];
+	if (k >= kFxs || word >= fm1::kFxWords)
+		return;
+	Fx& fx = fxs[k];
+	const uint32_t to = Bruno::get32(b + 2);
+	if (fxWhose[k] != owner + 1 || fxOf[owner] != k + 1) {
+		fxLeave(owner);
+		fxWhose[k] = (uint8_t)(owner + 1), fxOf[owner] = (uint8_t)(k + 1);
+		memset(fx.w, 0, sizeof fx.w);
+		fx.clear();
+	}
+	const uint32_t was = fx.w[word];
+	fx.w[word] = to;
+	if (word == fm1::FX_OWN && (owner < kTracks || owner >= kTracks + kRows)) {
+		bribe_mark[kitBack] = at + 1;
+		if (!(was & fm1::FXS_LEVEL)) {
+			fx.levelled = false, fx.ceiling = 1.f, fx.compWas = 0, fx.seeded = true;
+			// Its compressor hasn't started if it's at nothing there: then not before there's a sound
+			fx.quiet = (fx.w[fm1::FX_SEED] | fx.w[fm1::FX_SEED + 1] | fx.w[fm1::FX_SEED + 2]) ? 0 : 1u << 30;
+		}
+		if (!(was & fm1::FXS_CRUSH) && fx.begun)
+			fx.crushWas = 0;
+		fx.begun = true;
+		if (to & ~was & fm1::FXS_FILTERS)
+			kitFxs[std::min<uint32_t>(fx.w[fm1::FX_FLAGS] >> 28 & 7, kKitFxs - 1)].taken = true;
+	}
+	else if (word == fm1::FX_FLAGS && !to)
+		fxLeave(owner);
+}
+/// A kit's saturation and filters, both sides
+static __attribute__((noinline)) void fxFront(Fx& fx, uint32_t own, float* const* x, int32_t n, float* work) {
+	const uint32_t flags = fx.w[fm1::FX_FLAGS];
+	KitFx& kit = kitFxs[std::min<uint32_t>(flags >> 28 & 7, kKitFxs - 1)];
+	const int type = own & fm1::FXS_DRIVE ? flags >> 12 & 7 : 0;
+	if (kit.was != type) {
+		kit.driven.clear();
+		kit.drive.known = false, kit.drive.type = (uint8_t)(type - 1), kit.was = (uint8_t)type;
+	}
+	if (type)
+		fm1::driveKit(kit.drive, (int32_t)fx.w[fm1::FX_DRIVE], kit.driven, x, n);
+	Filters& f = kit.filters;
+	const FilterMode lpf = (FilterMode)(flags >> 15 & 31), hpf = (FilterMode)(flags >> 20 & 31);
+	const bool taken = kit.taken;
+	kit.taken = false;
+	if (!(own & fm1::FXS_FILTERS) || (lpf == FilterMode::OFF && hpf == FilterMode::OFF)) {
+		if (f.keyed)
+			memset(&f, 0, sizeof f);
+		return;
+	}
+	deluge::dsp::filter::FilterSet& fs = f.fs();
+	const int32_t* const to = (const int32_t*)fx.w + fm1::FX_FILTERS;
+	const auto at = [&](int k) { return std::max<int32_t>(to[k], 0); }; // (tables are read with them)
+	const int32_t key[7] = {at(0), at(1), at(2), at(3), at(4), at(5), (int32_t)(flags >> 15 & 0xFFF)};
+	const bool engine = lpf >= FilterMode::BROPHET && lpf <= FilterMode::BRASH101; // (these step towards theirs every block)
+	bool same = f.keyed && !engine;
+	for (int k = 0; k < 7 && same; k++)
+		same = f.key[k] == key[k];
+	if (!same) {
+		if (f.keyed && f.key[6] != key[6]) { // another filter
+			memset(&f, 0, sizeof f);
+		}
+		if (!f.keyed)
+			fs.lastLPFMode_ = fs.lastHPFMode_ = FilterMode::OFF;
+		(void)fs.setConfig(key[0], key[1], lpf, key[2], key[3], key[4], hpf, key[5], 1 << 27, (FilterRoute)(flags >> 25 & 3), false, nullptr);
+		if (taken)
+			fs.lpfilter.ladder.dryFade = fs.hpfilter.ladder.dryFade = 0.f;
+		for (int k = 0; k < 7; k++)
+			f.key[k] = key[k];
+		f.keyed = true;
+	}
+	if (fs.LPFOn && engine) {
+		int32_t* const both = (int32_t*)work;
+		for (int32_t i = 0; i < n; i++)
+			both[2 * i] = (int32_t)x[0][i], both[2 * i + 1] = (int32_t)x[1][i];
+		fs.renderLongStereo(both, both + 2 * n, 0);
+		for (int32_t i = 0; i < n; i++)
+			x[0][i] = (float)both[2 * i], x[1][i] = (float)both[2 * i + 1];
+		return;
+	}
+	const float fadeL = fs.lpfilter.ladder.dryFade, fadeH = fs.hpfilter.ladder.dryFade;
+	bribe_filter::render(fs, f.l, x[0], n, work, work + kBlock);
+	fs.lpfilter.ladder.dryFade = fadeL, fs.hpfilter.ladder.dryFade = fadeH;
+	bribe_filter::render(fs, f.r, x[1], n, work, work + kBlock);
+}
+static __attribute__((noinline)) void fxRun(Fx& fx, uint32_t own, int32_t* l, int32_t* r, int32_t n, int32_t* send, int core);
+/// Before fxRun(), while there's sound: what the stages that are still done on the Deluge remember, so that they carry on from
+/// there. All of them for the second or so before the first change hands, then the EQ (the slow one)
+static __attribute__((noinline)) void fxAlong(Fx& fx, uint32_t own, int32_t* l, int32_t* r, int32_t n, int core) {
+	if (!fx.begun)
+		fxRun(fx, 0, l, r, n, nullptr, core);
+	else if (!(own & fm1::FXS_EQ)) {
+		const int32_t* const x[2] = {l, r};
+		fm1::fxEqFollows(fx, x, r ? 2 : 1, n);
+	}
+}
+/// n frames through the stages that are done here (own 0: it's fxAlong()'s, and nothing's changed). r: null if it's one side. After its voices, so their room is free
+static __attribute__((noinline)) void fxRun(Fx& fx, uint32_t own, int32_t* l, int32_t* r, int32_t n, int32_t* send, int core) {
+	float* const work = bribe_work[core];
+	float* const x[2] = {work, work + kBlock};
+	const int sides = r ? 2 : 1;
+	if (sides == 2 && fx.sidesWere == 1)
+		fx.two();
+	fx.sidesWere = (uint8_t)sides;
+	const bool heard = own;
+	if (!heard)
+		own = fm1::FXS_CRUSH | fm1::FXS_EQ | (fx.on(fm1::FXF_KIT) ? fm1::FXS_DRIVE | fm1::FXS_FILTERS : 0);
+	for (int32_t i = 0; i < n; i++)
+		x[0][i] = (float)l[i];
+	if (r)
+		for (int32_t i = 0; i < n; i++)
+			x[1][i] = (float)r[i];
+	if (r && own & (fm1::FXS_DRIVE | fm1::FXS_FILTERS))
+		fxFront(fx, own, x, n, work + 2 * kBlock);
+	if (own & fm1::FXS_CRUSH)
+		fm1::fxCrush(fx, x, sides, n);
+	if (own & fm1::FXS_EQ)
+		fm1::fxEq(fx, x, sides, n);
+	if (own & fm1::FXS_LEVEL)
+		fm1::fxLevel(fx, x, sides, n, send, work + 2 * kBlock);
+	if (!heard)
+		return;
+	for (int32_t i = 0; i < n; i++)
+		l[i] = (int32_t)x[0][i];
+	if (r)
+		for (int32_t i = 0; i < n; i++)
+			r[i] = (int32_t)x[1][i];
+}
 
 /// One of the tracks through n frames, reading the events that are its own. now: the half's start; delay: what an event
 /// waits, plus its time; body: BRIBE_SETUP_MOST bytes of this core's to read a message into
@@ -4311,6 +4490,12 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 					return; // (its place is its own from the next half)
 				continue;
 			}
+			if ((type & 15) == BRIBE_FX) {
+				copyOut(body, at + 2, length - 2);
+				fxSet((int)slot, body, done);
+				pass.from = at + length;
+				continue;
+			}
 			if (track.is303) {
 				copyOut(body, at + 2, length - 2);
 				acidOf(track).eventTime = pass.eventTime;
@@ -4348,15 +4533,30 @@ static __attribute__((noinline)) void playTrack(Bruno& track, uint32_t slot, uin
 			pass.from = at + length;
 		}
 		core.coming = 0;
+		Fx* const fx = fxOn((int)slot);
+		const uint32_t own = fx ? fx->w[fm1::FX_OWN] : 0;
+		int32_t* const send = own ? sendOf(track.core) : nullptr;
+		const auto follow = [&]() __attribute__((always_inline)) { if (fx && !(own & fm1::FXS_EQ)) fxAlong(*fx, own, outL + done, track.monoOut ? nullptr : outR + done, (int32_t)until, track.core); };
+		const auto through = [&]() __attribute__((always_inline)) { fxRun(*fx, own, outL + done, track.monoOut ? nullptr : outR + done, (int32_t)until, send ? send + done : nullptr, track.core); };
 		if (track.is303) {
+			const bool sounds = acidOf(track).built && acidOf(track).v().isSounding();
 			acidOf(track).render(outL + done, (int32_t)until, track.oscOut);
+			if (sounds)
+				follow();
+			if (own && (sounds ? (fx->quiet = 0, true) : fx->rests((int32_t)until)))
+				through();
 			done += until;
 			continue;
 		}
 		track.glide(until);
-		core.blocks += (uint32_t)track.count();
+		const int count = track.count();
+		core.blocks += (uint32_t)count;
 		if (track.loaded)
 			track.renderSound(outL + done, outR + done, (int32_t)until);
+		if (count && track.loaded)
+			follow();
+		if (own && track.loaded && (count ? (fx->quiet = 0, true) : fx->rests((int32_t)until)))
+			through();
 		done += until;
 	}
 }
@@ -4424,6 +4624,8 @@ static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
 		const int k = b[0];
 		if (k >= rowsHere || b[1] >= kKits || length < 3 || !(pass.rows >> k & 1))
 			return;
+		if (rowKit[k] != b[1])
+			fxLeave(kTracks + k);
 		rowKit[k] = b[1];
 		rows[k].leaving = false;
 		if (rows[k].setup(b + 2, length - 2))
@@ -4440,13 +4642,18 @@ static void rowSetup(const uint8_t* b, int32_t length, int c, uint32_t at) {
 		}
 		rows[k].leaving = false;
 		rows[k].setup(b, 0);
+		fxLeave(kTracks + k);
 	}
+	for (int k = 0; k < kKits; k++)
+		if (b[0] == 127 || b[0] == 64 + k)
+			fxLeave(kTracks + kRows + k);
 }
 /// A row's volume after its reverb send, and its kit's in a shared pair: what the kit's own chain on the Deluge would do to it
 INLINE int32_t rowVolume(int k) {
 	const int32_t own = rows[k].value[LOCALS + 1];
 	const Place& at = kitAt[rowKit[k]];
-	if (!at.shared || own == kMin)
+	const Fx* const fx = fxOn(kTracks + k);
+	if (!at.shared || own == kMin || (fx && fx->on(fm1::FXF_COMP))) // (its compressor comes before the kit's)
 		return own;
 	return (int32_t)std::clamp<int64_t>((int64_t)own * at.volume >> 27, 1, 430000000); // (0 is "not known yet". The most: rowMix()'s products fit)
 }
@@ -4483,6 +4690,32 @@ static void rowMix(int k, const int32_t* l, const int32_t* r, int32_t n, int32_t
 		outR[i] += (int32_t)((uint32_t)mul(r[i], vol) << 5);
 	}
 	postReverbWas[k] = postReverb;
+}
+
+/// A row with a compressor: its level, then that, then the kit's volume if it's done here
+static __attribute__((noinline)) void rowSqueeze(int k, Fx& fx, const int32_t* l, const int32_t* r, bool one, int32_t n, int32_t* outL, int32_t* outR, int32_t* outS, int core) {
+	float* const work = bribe_work[core];
+	int32_t *const a = (int32_t*)work, *const b = a + kBlock;
+	for (int32_t i = 0; i < 2 * kBlock; i++)
+		a[i] = 0;
+	rowMix(k, l, r, n, a, b, outS);
+	if (rows[k].value[LOCALS] == kMin)
+		return;
+	fx.f[fm1::FX_LOUD] = fm1::fxLoud(rows[k].value[LOCALS]);
+	float *const p = work, *const q = work + kBlock;
+	for (int32_t i = 0; i < n; i++)
+		p[i] = (float)a[i];
+	if (!one)
+		for (int32_t i = 0; i < n; i++)
+			q[i] = (float)b[i];
+	float* const both[2] = {p, q};
+	fm1::fxCompress(fx, both, one ? 1 : 2, n, work + 2 * kBlock);
+	const Place& at = kitAt[rowKit[k]];
+	const float volume = at.shared ? (float)at.volume * (1.f / 134217728.f) : 1.f;
+	for (int32_t i = 0; i < n; i++) {
+		outL[i] += (int32_t)(p[i] * volume);
+		outR[i] += (int32_t)((one ? p : q)[i] * volume);
+	}
 }
 
 /// Which core plays what this half: the dearest track or row goes where there's less to do, and so on down. Nothing of either
@@ -4523,7 +4756,22 @@ static void shareOut() {
 	for (int i = 1; i < kTracks + kRows; i++) // (nearly in order already)
 		for (int j = i; j && cost[dearest[j]].dear > cost[dearest[j - 1]].dear; j--)
 			std::swap(dearest[j], dearest[j - 1]);
-	uint32_t kitsOf[2] = {}; // their channels
+	uint32_t kitsOf[2] = {}; // their channels, and the reverb send's
+	// A kit with effects of its own is one piece of work: they come after all of its rows
+	kitsPinned = 0;
+	for (int k = 0; k < kKits; k++) {
+		if (!fxOn(kTracks + kRows + k))
+			continue;
+		uint32_t dear = kitFxCost[k].dear;
+		for (int row = 0; row < rowsHere; row++)
+			if (rowKit[row] == k && rows[row].loaded)
+				dear += cost[kTracks + row].dear;
+		const int core = bribe_share >= 0 ? !(bribe_share & 1024) : load[0] >= load[1];
+		kitCore[k] = (int8_t)core;
+		kitsPinned |= 1u << k;
+		load[core] += dear;
+		cores[core].base += (int32_t)kitFxCost[k].dear;
+	}
 	for (const uint8_t item : dearest) {
 		const uint32_t dear = cost[item].dear;
 		if (item < kTracks) {
@@ -4539,6 +4787,8 @@ static void shareOut() {
 			cores[core].base += (int32_t)(cost[item].steady + track.unheard);
 			track.unheard = 0;
 			cores[core].playing |= track.count() != 0;
+			if (fxOn(item))
+				kitsOf[core] |= 1u << BRIBE_SEND_CHANNEL;
 			continue;
 		}
 		const int k = item - kTracks;
@@ -4548,12 +4798,15 @@ static void shareOut() {
 		int core = load[0] >= load[1] || dear <= kShareLeast;
 		if (bribe_share >= 0)
 			core = !(bribe_share & 1024) && !(bribe_share & 2048 && k & 1);
+		const bool pinned = kitsPinned >> rowKit[k] & 1;
+		if (pinned)
+			core = kitCore[rowKit[k]];
 		if (row.core != core)
 			toCore(row, core);
 		kitPass[core].rows |= 1u << k;
 		if (!row.loaded)
 			continue;
-		load[core] += dear;
+		load[core] += pinned ? 0 : dear;
 		cores[core].rows += dear;
 		cores[core].base += (int32_t)cost[item].steady;
 		const Place& at = kitAt[rowKit[k]];
@@ -4563,6 +4816,7 @@ static void shareOut() {
 	}
 	used |= kitsOf[0] | kitsOf[1];
 	sharedChannels = (uint16_t)(kitsOf[0] & kitsOf[1]);
+	channelsOf[0] = (uint16_t)kitsOf[0], channelsOf[1] = (uint16_t)kitsOf[1];
 	sharedDone = false;
 	bribe_used[kitBack] = (uint16_t)used;
 }
@@ -4723,16 +4977,9 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 	KitCount& count = kitCount[c];
 	count = {1, 0, 0, 0};
 	// Where they go: the stream's own, or the second core's beside it
-	uint32_t mine = 0;
-	for (int k = 0; k < rowsHere; k++)
-		if ((pass.rows >> k & 1) && rows[k].loaded)
-			mine |= 3u << 2 * kitAt[rowKit[k]].pair | 1u << BRIBE_SEND_CHANNEL;
+	const uint32_t mine = channelsOf[c];
 	const uint32_t beside = c ? sharedChannels : 0u;
 	const auto channel = [&](int k) __attribute__((always_inline)) { return beside >> k & 1 ? shared[k] : bribe_out[kitBack][k]; };
-	for (int k = 0; k < BRIBE_CHANNELS; k++)
-		if (mine >> k & 1)
-			for (uint32_t i = 0; i < n; i++)
-				channel(k)[i] = 0;
 	int32_t* const outS = channel(BRIBE_SEND_CHANNEL);
 	if (pass.tight) { // the last half only just made it: the hit that's rung the longest fades, before the sound breaks up
 		pass.tight = false;
@@ -4747,7 +4994,8 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		}
 	}
 	// A row's hit is only its own business, as a track's voice's (Snd::at): the others render the block whole
-	uint32_t rowFrom[kRows], took[kRows] = {};
+	uint32_t rowFrom[kRows], took[kRows] = {}, fxTook[kKits] = {};
+	uint32_t sounding = 0; // which kits made anything in this block
 	const auto playRow = [&](int k, uint32_t from, uint32_t end) __attribute__((noinline)) { // some of its block into the kit
 		Row& row = rows[k];
 		const uint32_t frames = end - from;
@@ -4758,13 +5006,26 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		if (row.leaving && !row.count()) { // its tails are over
 			row.leaving = false;
 			row.setup(body, 0);
+			fxLeave(kTracks + k);
 		}
 		const int pair = 2 * kitAt[rowKit[k]].pair;
-		if (!row.loaded || !row.count() || !(mine >> pair & 1)) // (one that's only just here: from the next half)
+		if (!row.loaded || !(mine >> pair & 1)) // (one that's only just here: from the next half)
 			return;
+		Fx* const fx = fxOn(kTracks + k);
 		int32_t *const outL = channel(pair) + from, *const outR = channel(pair + 1) + from;
+		if (!row.count()) {
+			if (fx && fx->compWas && fx->rests((int32_t)frames)) {
+				for (uint32_t j = 0; j < frames; j++)
+					l[j] = r[j] = 0;
+				rowSqueeze(k, *fx, l, r, true, (int32_t)frames, outL, outR, outS + from, c);
+			}
+			return;
+		}
+		if (fx)
+			fx->quiet = 0;
+		sounding |= 1u << rowKit[k];
 		KitSink sink;
-		bool direct = rowSink(k, (int32_t)frames, outL, outR, outS + from, sink);
+		bool direct = rowSink(k, (int32_t)frames, outL, outR, outS + from, sink) && !fx;
 #ifndef BRIBE_FM1
 		direct = direct && !bribe_kit_tap;
 #endif
@@ -4786,6 +5047,20 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 			for (uint32_t j = 0; j < frames; j++)
 				bribe_kit_tap[2 * (from + j)] += l[j], bribe_kit_tap[2 * (from + j) + 1] += r[j];
 #endif
+		if (fx) {
+			uint32_t apart = 0; // whether the sides are the same
+			for (uint32_t j = 0; j < frames; j++)
+				apart |= (uint32_t)(l[j] ^ r[j]);
+			fxRun(*fx, fm1::FXS_CRUSH | fm1::FXS_EQ, l, apart ? r : nullptr, (int32_t)frames, nullptr, c);
+			if (!apart)
+				for (uint32_t j = 0; j < frames; j++)
+					r[j] = l[j];
+			if (fx->on(fm1::FXF_COMP)) {
+				rowSqueeze(k, *fx, l, r, !apart, (int32_t)frames, outL, outR, outS + from, c);
+				return;
+			}
+			fx->compWas = 0;
+		}
 		rowMix(k, l, r, (int32_t)frames, outL, outR, outS + from);
 		TP(tribe_prof_mix += bribe_ticks() - mixAt);
 	};
@@ -4824,6 +5099,15 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 				kCopy(body, at + 1, length - 1);
 				if (const uint32_t kit = body[0] - 64u; kit < (uint32_t)kKits && (body[1] & 15) < 5)
 					kitNext[kit] = {(uint8_t)(body[1] & 15), (body[1] & 16) != 0, (int32_t)Bruno::get32(body + 2)};
+			}
+			else if (type == (BRIBE_OF_ROW | BRIBE_FX)) { // (each is one core's to change: the one that plays it)
+				kCopy(body, at + 1, length - 1);
+				if (const uint32_t kit = body[0] - 64u; kit < (uint32_t)kKits) {
+					if (kitCore[kit] == c)
+						fxSet(kTracks + kRows + (int)kit, body + 1, done);
+				}
+				else if (body[0] < rowsHere && (pass.rows >> body[0] & 1))
+					fxSet(kTracks + body[0], body + 1, done);
 			}
 			else {
 				kCopy(body, at + 1, length - 1);
@@ -4868,11 +5152,36 @@ static __attribute__((noinline)) void playTracksRows(int c, uint32_t n, uint8_t*
 		}
 		TP(loopAt = bribe_ticks());
 		TP(tribe_prof_loop[1] += loopAt - rowsAt);
+		for (uint32_t left = kitsPinned; left; left &= left - 1) { // the whole kit's
+			const int kit = __builtin_ctz(left);
+			Fx* const fx = kitCore[kit] == c ? fxOn(kTracks + kRows + kit) : nullptr;
+			if (!fx || !(sounding >> kit & 1 ? (fx->quiet = 0, true) : fx->rests((int32_t)until)))
+				continue;
+			const uint32_t began = ticksNow();
+			const int pair = 2 * kitAt[kit].pair;
+			const uint32_t own = fx->w[fm1::FX_OWN];
+			if (sounding >> kit & 1 && !(own & fm1::FXS_EQ))
+				fxAlong(*fx, own, channel(pair) + done, channel(pair + 1) + done, (int32_t)until, c);
+			if (own)
+				fxRun(*fx, own, channel(pair) + done, channel(pair + 1) + done, (int32_t)until, outS + done, c);
+			fxTook[kit] += ticksNow() - began;
+		}
+		sounding = 0;
 		done += until;
 	}
 	for (int k = 0; k < rowsHere; k++)
 		if (pass.rows >> k & 1)
 			cost[kTracks + k].took(took[k], 0, 1024);
+	for (uint32_t left = kitsPinned; left; left &= left - 1)
+		if (const int kit = __builtin_ctz(left); kitCore[kit] == c) {
+			uint32_t& dear = kitFxCost[kit].dear;
+			dear = fxTook[kit] > dear ? dear + (fxTook[kit] - dear) / 2 : dear - (dear - fxTook[kit] + 1023) / 1024;
+		}
+}
+static int32_t* sendOf(int core) {
+	if (!(channelsOf[core] >> BRIBE_SEND_CHANNEL & 1))
+		return nullptr; // (its effects are only just here: from the next half)
+	return core && (sharedChannels >> BRIBE_SEND_CHANNEL & 1) ? shared[BRIBE_SEND_CHANNEL] : bribe_out[kitBack][BRIBE_SEND_CHANNEL];
 }
 /// What the second core made of the kits both have rows of, into the stream's own channels: the first core, once both are done
 extern "C" void bribe_kit_sum(void) {
@@ -4889,15 +5198,21 @@ extern "C" void bribe_kit_sum(void) {
 /// A core's part of a half: its kit rows, then its tracks
 static INLINE void corePart(int c, uint32_t n) {
 	static uint8_t bodies[2][BRIBE_SETUP_MOST + 4];
+	for (int k = 0; k < BRIBE_CHANNELS; k++)
+		if (channelsOf[c] >> k & 1) {
+			int32_t* const to = c && (sharedChannels >> k & 1) ? shared[k] : bribe_out[kitBack][k];
+			for (uint32_t i = 0; i < n; i++)
+				to[i] = 0;
+		}
 	if (c || kitPass[0].rows)
 		playTracksRows(c, n, bodies[c]);
-	if (c) {
-		BARRIER();
-		sharedDone = sharedChannels != 0;
-	}
 	for (uint32_t t = 0; t < kTracks; t++)
 		if (tracks[t].core == c)
 			trackHalf(t, tracksTo, kitTime, kitDelay, n, bodies[c]);
+	if (c) { // (the tracks' reverb sends are in there too)
+		BARRIER();
+		sharedDone = sharedChannels != 0;
+	}
 }
 /// The second core's part of a half (n: 64 frames)
 extern "C" void bribe_kit_job(uint32_t n) {
@@ -4986,4 +5301,8 @@ extern "C" uint32_t bribe_maths(int which, uint32_t n) {
 	(void)out;
 	return best;
 }
+#endif
+
+#ifdef BRIBE_FM1
+extern "C" { extern const uint32_t bribe_sizes[3]; const uint32_t bribe_sizes[3] = {sizeof(fm1::Fx), sizeof(KitFx), sizeof(Filters)}; }
 #endif
