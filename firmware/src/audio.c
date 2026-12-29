@@ -150,7 +150,7 @@ static volatile uint32_t kit_job_last;
 /* The screen's load meter (bribe_face.c): the busiest 16 halves in a row (23 ms) of either core since last asked, in
  * thousandths of what they have. Measured: notes begin to be let go when this passes 780 to 830, whatever the mean says */
 #define LOAD_RUN 16u
-static volatile uint32_t load_most;
+static volatile uint32_t load_most, load_said;           /* since the screen asked, since the Deluge was told (bribe_fm1.c) */
 static void load_half(uint32_t first, uint32_t second)
 {
     static uint32_t ring[2][LOAD_RUN], sum[2], at;
@@ -161,6 +161,7 @@ static void load_half(uint32_t first, uint32_t second)
     at = (at + 1u) % LOAD_RUN;
     first = sum[0] > sum[1] ? sum[0] : sum[1];
     load_most = first > load_most ? first : load_most;
+    load_said = first > load_said ? first : load_said;
 }
 #endif
 static void kit_run(uint32_t n)

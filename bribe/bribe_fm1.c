@@ -15,7 +15,8 @@ static uint32_t bribe_linked(void)                     /* a Deluge is linked (it
     return bribe_ever && fm1_ms - bribe_heard_at < 1500u;
 }
 #if BRIBE_ONLY
-extern volatile uint32_t kit_job_sum, kit_job_halves;   /* audio.c */
+#include "full.h"
+static uint32_t load_told(void);                       /* bribe_face.c */
 #endif
 #if BRIBE_ONLY
 /* The Deluge's OLED picture, 128 x 48 (GLO, bribe_face.c): six rows of 128 bytes, a byte eight pixels down, bit 0 the top. We
@@ -122,15 +123,11 @@ static void bribe_service(void)
         bribe_ever = 1;
     }
     if (bribe_ever && fm1_ms - bribe_heard_at < 500u && fm1_ms - sent_at >= 100u) {
+#if BRIBE_ONLY && BRIBE_KIT && !defined(TRIBE_BENCH)
+        static bribe_full_t full;
+        uint32_t load = bribe_full(&full, load_told());
+#else
         uint32_t load = song.cpu_q8 * 100u / 256u;
-#if BRIBE_ONLY
-        static uint32_t kit_sum;                        /* the second core's load since the last one */
-        static uint32_t kit_halves;
-        uint32_t sum = kit_job_sum, halves = kit_job_halves, second = 0;
-        if (halves > kit_halves && sum > kit_sum)
-            second = (sum - kit_sum) / (halves - kit_halves) * 100u / (HALF_FRAMES * 544u);
-        kit_sum = sum;
-        kit_halves = halves;
 #endif
         uint8_t b[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x03, 48, 0x00, (uint8_t)bribe_voices(),
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
@@ -140,7 +137,7 @@ static void bribe_service(void)
 #endif
                        BRIBE_WIRE_VERSION, (uint8_t)(load > 127u ? 127u : load),
 #if BRIBE_ONLY
-                       (uint8_t)(second > 127u ? 127u : second), (uint8_t)(bribe_cut() & 0x7Fu),
+                       0, (uint8_t)(bribe_cut() & 0x7Fu),  /* (0: its second core's, until sat30) */
                        mir_want,
 #else
                        0, 0, 0,

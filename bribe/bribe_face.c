@@ -101,6 +101,13 @@ static uint32_t load_take(void)
     irq_restore(f);
     return m / (LOAD_RUN * (HALF_FRAMES * 544u) / 1000u);
 }
+static uint32_t load_told(void)                            /* the same since the Deluge was last told (bribe_fm1.c) */
+{
+    uint32_t f = irq_save(), m = load_said;
+    load_said = 0;
+    irq_restore(f);
+    return m / (LOAD_RUN * (HALF_FRAMES * 544u) / 1000u);
+}
 #define BM_SEGS 20u
 #define BM_W 24u
 #define BM_TOP 780u               /* thousandths of a core: FULL */
