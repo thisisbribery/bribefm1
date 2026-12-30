@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * The FM-1's screen while a Deluge is linked: the Bribery acid smiley, as Glass shows it when it finds a Deluge.
- * The link comes up: it fades in, grins, the brows come down, the charge shakes it. Then it holds, and charges again
+ * The link comes up: it fades in and the charge shakes it. Then it holds, and charges again
  * every few seconds. Touch anything on the FM-1 and its own page is back; 3 s untouched and the face returns (no
- * intro). Drawn only when the picture changes (a held face costs nothing); the art is bribe_face.h
+ * fade). Drawn only when the picture changes (a held face costs nothing); the art is bribe_face.h
  * (bribe/face/gen_face.py). BRIBE_ONLY: GLO is the Deluge's OLED screen instead, SEL its tracks, HOME the face again. Either side of it: how full the FM-1 is (BRIBE_ONLY, bf_meter). Included by felucca.c after gfx.c, ui.c and bribe_fm1.c, before fmini_app.c. */
 #include "bribe_face.h"
 
 #define BF_IDLE_MS 3000u          /* untouched this long: the face */
+#define BF_FADE_MS 380u           /* the fade in; the charge comes right after */
 #define BF_CHARGE_EVERY 6000u
 #define BF_CHARGE_MS 600u
 #define BF_X 32u                  /* the art and its shadows: these columns and rows; black around them */
@@ -17,7 +18,7 @@
 
 static uint8_t bf_on, bf_was_linked;
 static uint32_t bf_link_at, bf_key = 0xFFFFFFFFu;
-static uint8_t bf_row_base[240], bf_row_step[240];
+static uint8_t bf_row_base[240];
 
 typedef struct {
     const uint8_t *p;
@@ -49,30 +50,23 @@ static uint16_t bf_rgb(uint32_t r, uint32_t g, uint32_t b, uint32_t level)   /* 
     return swap16((uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | b >> 3));
 }
 
-/* step: 0 the held face, 1.. the intro's; charge 0 none, 1 / 2 the off-register shadows; level the fade */
-static void bf_draw(uint32_t step, uint32_t charge, uint32_t level)
+/* charge 0 none, 1 / 2 the off-register shadows; level the fade */
+static void bf_draw(uint32_t charge, uint32_t level)
 {
     static const int8_t SRC[3][2] = {{0, 0}, {3, -3}, {-2, 4}};   /* where the cyan / magenta shadows come from */
     uint16_t pal[BRIBE_FACE_NCOL], cyan = bf_rgb(21, 217, 190, level), mag = bf_rgb(230, 28, 193, level);
-    bf_dec_t base = {BRIBE_FACE_DATA, 0, 0}, st = {BRIBE_FACE_DATA + BRIBE_FACE_AT[step], 0, 0};
-    uint32_t y0 = BRIBE_FACE_ROWS[step][0], y1 = y0 + BRIBE_FACE_ROWS[step][1], band, y = 0, x, i;
+    bf_dec_t base = {BRIBE_FACE_DATA, 0, 0};
+    uint32_t band, y, x, i;
     for (i = 0; i < BRIBE_FACE_NCOL; i++)
         pal[i] = bf_rgb(BRIBE_FACE_RGB[i][0], BRIBE_FACE_RGB[i][1], BRIBE_FACE_RGB[i][2], level);
-    for (; y < BF_Y; y++) {                        /* (nothing in these, but they come first in the art) */
+    for (y = 0; y < BF_Y; y++)                     /* (nothing in these, but they come first in the art) */
         bf_row(&base, bf_row_base);
-        if (step && y >= y0 && y < y1)
-            bf_row(&st, bf_row_step);
-    }
     for (band = 0; band < BF_STRIPS; band++) {
         cv_begin(BF_W, BF_STRIP, 0);
-        for (i = 0; i < BF_STRIP; i++, y++) {
+        for (i = 0; i < BF_STRIP; i++) {
             const uint8_t *row = bf_row_base;
             uint16_t *o = cv_px + i * BF_W;
             bf_row(&base, bf_row_base);
-            if (step && y >= y0 && y < y1) {
-                bf_row(&st, bf_row_step);
-                row = bf_row_step;
-            }
             for (x = BF_X; x < BF_X + BF_W; x++) {
                 uint8_t c = row[x];
                 uint16_t v = pal[c];
@@ -373,7 +367,10 @@ static void bf_buttons(void)
 /* fa_draw, every pass: 1 = the face is up (the page is not drawn), 0 = the page. busy: something the page must show */
 static int bribe_face(int busy)
 {
-    uint32_t linked = bribe_linked(), t, step = 0, charge = 0, level = 16, key, i;
+    uint32_t linked = bribe_linked(), t, charge = 0, level = 16, key;
+#if BRIBE_ONLY
+    uint32_t i;
+#endif
     if (linked && !bf_was_linked)
         bf_link_at = fm1_ms;
     bf_was_linked = (uint8_t)linked;
@@ -388,7 +385,7 @@ static int bribe_face(int busy)
     if (bf_mirror != mir_want) {
         bf_mirror = mir_want;
         bf_on = 0;
-        bf_link_at = fm1_ms - BRIBE_FACE_MS[0];        /* (the face held, no intro) */
+        bf_link_at = fm1_ms - BF_FADE_MS;              /* (no fade) */
     }
     i = !bf_on;
 #endif
@@ -413,18 +410,13 @@ static int bribe_face(int busy)
     }
 #endif
     t = fm1_ms - bf_link_at;
-    if (t < BRIBE_FACE_MS[0]) {                    /* the intro */
-        for (i = 1; i < BRIBE_FACE_STEPS; i++)
-            if (t >= BRIBE_FACE_MS[i])
-                step = i;
-        if (t < 380u) {                            /* the fade in: 1 - (1 - u)^3 */
-            uint32_t u = 16u - t * 16u / 380u;
-            level = 16u - u * u * u / 256u;
-        }
+    if (t < BF_FADE_MS) {                          /* 1 - (1 - u)^3 */
+        uint32_t u = 16u - t * 16u / BF_FADE_MS;
+        level = 16u - u * u * u / 256u;
     } else {
-        uint32_t ph = t - BRIBE_FACE_MS[0];
+        uint32_t ph = t - BF_FADE_MS;
         if (ph < 360u)
-            charge = 1u + (ph / 100u) % 3u;        /* the intro's charge */
+            charge = 1u + (ph / 100u) % 3u;        /* the first charge */
         else {
             ph = (ph - 360u) % BF_CHARGE_EVERY;
             if (ph >= BF_CHARGE_EVERY - BF_CHARGE_MS)
@@ -433,10 +425,10 @@ static int bribe_face(int busy)
         if (charge == 3u)
             charge = 0;
     }
-    key = step | charge << 4 | level << 8;
+    key = charge << 4 | level << 8;
     if (key != bf_key) {
         bf_key = key;
-        bf_draw(step, charge, level);
+        bf_draw(charge, level);
     }
     return 1;
 }
