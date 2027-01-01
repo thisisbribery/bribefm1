@@ -510,6 +510,7 @@ void Open303::triggerNote(int32_t note, bool accent) {
 	}
 	oscFreq = noteToFrequency(note);
 	pitchSlew = oscFreq;
+	pickPalm(false);
 	mainEnv = 1.f / mainEnvCoeff;
 	ampAttackPending = true;
 	ampNoteOn = true;
@@ -519,7 +520,91 @@ void Open303::triggerNote(int32_t note, bool accent) {
 void Open303::slideToNote(int32_t note, bool accent) {
 	oscFreq = noteToFrequency(note);
 	setAccentState(accent);
+	pickPalm(true);
 	sounding = true;
+}
+
+namespace {
+constexpr float kPalmAccent = 0.25f; ///< (the Deluge's open303.cpp says what each is)
+constexpr float kPalmSlide = 0.7f;
+constexpr float kPalmLift = 0.05f;
+constexpr float kPalmFloor = -16.f;
+constexpr float kPalmDull = 8.813781f;
+constexpr float kPalmDullOverNote = 2.f;
+constexpr int32_t kPalmStep = 32; ///< The Deluge moves it on by this much, so a pick's snap is as long here
+/// log2(x), x above 0 (quadratic fit, within 0.01 octave)
+inline float palmLog2(float x) {
+	const uint32_t bits = std::bit_cast<uint32_t>(x);
+	const float m = std::bit_cast<float>((bits & 0x007FFFFFu) | 0x3F800000u);
+	return (float)((int32_t)(bits >> 23) - 127) + (-0.33582878f * m + 2.f) * m - 1.65871022f;
+}
+} // namespace
+
+[[gnu::noinline]] void Open303::setPalm(float weight) {
+	palm.weight = weight;
+	palm.moving = true;
+	feelPalm();
+}
+
+[[gnu::noinline]] void Open303::feelPalm() {
+	// Accents poke through, by as much as the accent knob has them, and a slid note rings on
+	const float lighter = (1.f - kPalmAccent * accentGain) * (palm.slid ? kPalmSlide : 1.f);
+	palm.feel = isPositive(palm.weight) ? PalmFeel::of(palm.weight * lighter) : PalmFeel{};
+}
+
+[[gnu::noinline]] void Open303::pickPalm(bool slide) {
+	palm.slid = slide;
+	palm.lifting = slide;
+	feelPalm();
+	if (!slide) {
+		palm.level = 0.f;
+		palm.dark = 0.f;
+		palm.pluck = 1.f;
+		palm.pull = palm.feel.weight * (1.f - palm.feel.pluck);
+	}
+}
+
+/// Moves the palm on by the next n samples. Its level and its pull on the cutoff go in straight lines across them
+[[gnu::noinline]] void Open303::movePalm(int32_t n) {
+	PalmLines& lines = palmNow;
+	lines = PalmLines{};
+	if (!palmed()) {
+		palm.moving = false;
+		return;
+	}
+	const float samples = (float)n;
+	const float perSample = 1.f / samples;
+	lines.level = palmPow2(palm.level), lines.pull = palm.pull, lines.dark = palm.dark;
+	if (palm.lifting) {
+		palm.level += samples * kPalmLift;
+		if (floatBits(palm.level) >= 0) {
+			palm.level = 0.f;
+			palm.lifting = false;
+		}
+	}
+	else if (!isBelow(attackRamp, 1.f)) { // It only starts to die once it's swelled in
+		palm.level = std::max(palm.level - samples * palm.feel.rate, kPalmFloor);
+	}
+	const float dark = palm.level * palm.feel.weight * PalmFeel::kDarkening;
+	for (int32_t left = n; left > 0; left -= kPalmStep) {
+		const float some = (float)std::min(left, kPalmStep);
+		palm.pluck -= palm.pluck * (some * PalmFeel::kPluckFade);
+		const float pull = palm.feel.weight * (1.f - palm.feel.pluck * palm.pluck);
+		palm.pull += (pull - palm.pull) * (some * PalmFeel::kSmoothing);
+		palm.dark += (dark - palm.dark) * (some * PalmFeel::kSmoothing);
+	}
+	if (!isPositive(palm.weight) && isBelow(palm.pull, 0.001f)) {
+		palm.pull = 0.f; // Off the string
+	}
+	lines.levelStep = (palmPow2(palm.level) - lines.level) * perSample;
+	lines.pullStep = (palm.pull - lines.pull) * perSample;
+	lines.darkStep = (palm.dark - lines.dark) * perSample;
+	lines.dull = std::max(kPalmDull, palmLog2(oscFreq) + kPalmDullOverNote);
+}
+
+[[gnu::noinline]] float Open303::PalmLines::cutoff(float hz, int32_t at) const {
+	const float above = std::max(palmLog2(hz) - dull, 0.f);
+	return hz * palmPow2((dark + darkStep * (float)at) - above * (pull + pullStep * (float)at));
 }
 
 void Open303::releaseNote() {
@@ -565,6 +650,9 @@ void Open303::noteOff(int32_t note) {
 		return; // Wasn't playing
 	}
 	numNotes = kept;
+	if (numNotes != 0 && noteList[0] != currentNote) {
+		pickPalm(true); // A pull-off sounds the string as a slide does
+	}
 	currentNote = numNotes ? noteList[0] : -1;
 	releaseNote();
 }
@@ -597,6 +685,7 @@ void Open303::reset() {
 	attackRamp = 1.f;
 	sweepFatigue = 0.f;
 	sweepAmount = 0.f;
+	palm.level = palm.dark = palm.pull = 0.f;
 }
 
 template <FilterMode mode, int32_t mostOversampling, bool plain>
@@ -605,6 +694,10 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 	// Glide the cutoff across the buffer so turning the knob doesn't zipper
 	const int32_t size = (int32_t)buffer.size();
 	const float cutoffStep = (controls.cutoff - cutoffNow) / (float)size;
+	if (palm.moving) {
+		movePalm(size);
+	}
+	const bool palming = palm.moving;
 
 	// Drive: an overdrive pedal after the filter, run oversampled so it doesn't alias. The lows are cut 6 dB on the way
 	// into the clipper and put back after it, so the bass stays full but doesn't turn to mush, and accents, louder,
@@ -725,6 +818,9 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 			exponent = envScaler * (mainEnv - envOffset) + sweep + trackExp;
 			if (fmOn) {
 				cutoffs[i] = cutoffNow * fastExp2(exponent);
+				if (palming) {
+					cutoffs[i] = palmNow.cutoff(cutoffs[i], done + i + 1);
+				}
 			}
 			if (i == 0 && filterJump) {
 				firstCutoff = cutoffNow * fastExp2(exponent);
@@ -827,6 +923,9 @@ void Open303::renderVoice(std::span<int32_t> buffer, float gain) {
 				if (isBelow(attackRamp, 1.f)) {
 					attackRamp = clampTo(attackRamp + attackStep, 0.f, 1.f);
 					amp *= attackRamp;
+				}
+				if (palming) {
+					amp *= palmNow.level + palmNow.levelStep * (float)(done - n + i + 1);
 				}
 				amp = ampDeClicker.process(amp * v2Level);
 

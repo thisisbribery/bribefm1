@@ -24,6 +24,7 @@
 #undef private
 #include "dsp/drum_synth/tribe.h"
 #include "dsp/filter/bruno106_core.h"
+#include "dsp/palm_feel.h"
 #include "dsp/tb303/open303.h"
 #include "fx.h"
 #include <algorithm>
@@ -486,6 +487,7 @@ struct Voice {
 	uint8_t note;
 	uint8_t from, envFrom;    ///< How far into the block being made its sound is, and its envelopes are (Snd::at)
 	int16_t noteCode;
+	uint16_t pluck;           ///< PALM's snap at the front of a note, 65534 all of it. Its last bit: the palm's nearly silenced it (rating())
 	uint32_t smoothing, jumped; ///< Expression on its way, and there
 	uint32_t order;
 	int32_t source[SOURCES];
@@ -625,10 +627,66 @@ struct Head : Work {
 	uint8_t hungry;           ///< A note's waiting for a voice from the other tracks: for how many halves. kStarved: there's none, its own oldest goes
 	uint8_t place, placeNext; ///< A track's first channel of the stream (bribe.h). It moves between halves
 	bool monoOut;             ///< The stream has one channel for it: the Deluge does its pan
+	uint8_t palm;             ///< What PALM has to do with it (PALM_LIVE and on). 0 nothing
 	int slotsHere;            ///< How many voices are its own
 	uint32_t unheard;         ///< What the notes begun inside the last half didn't cost it yet, about (ticks)
 	uint32_t voiceTicks;      ///< What one of its voices takes a half, about (ticks). 0 not known yet
 };
+
+// --- PALM -------------------------------------------------------------------------------------------------------------
+// The Deluge's (dsp/palm.h there), its sums once a voice's block: a level on top of the note's own envelope that falls from
+// each pick on, and a cutoff that's pulled down with it, the voice's own or one filter's for the whole track
+enum : uint8_t {
+	PALM_LIVE = 1,   ///< It's down, or was since the track was last silent
+	PALM_VOICES = 2, ///< The voices' own cutoffs do the dulling, till there's silence
+	PALM_TRACK = 4,  ///< ... or one filter on all of them
+	PALM_LPF = 8,    ///< The voice being made has its LPF in for it
+	PALM_PRIME = 16, ///< The track's filter comes in on a note that's sounding
+};
+constexpr int32_t kPalmOpen = 0x7FFFFFD2; ///< The param from here up: off
+constexpr float kPalmDull = 21.92f, kPalmDullOverNote = 17.313f, kPalmWide = 25.98f, kPalmLowest = 18.f; ///< Cutoffs, log2 of LPF_FREQ's final (palm.cpp there)
+constexpr int32_t kPalmWideFreq = 66184956;
+constexpr int16_t kPalmAnew = 1; ///< palmDark: none yet, so it's where it should be at once
+constexpr float kDarkUnit = 2048.f;
+struct PalmTrack {
+	int32_t param;
+	float dark; ///< Its filter's, in octaves
+} palmTracks[kTracks];
+LATE float palmOctaves[kSlots]; ///< A voice's level under the palm, in doublings: 0 at the pick
+LATE int16_t palmDark[kSlots];  ///< How far its cutoff's pulled down, in 1/2048 octave
+LATE float palmLadders[kTracks][2][4];
+inline float palmLog2(float x) { // (within 0.01 octave)
+	uint32_t bits;
+	memcpy(&bits, &x, 4);
+	const uint32_t frac = (bits & 0x007FFFFFu) | 0x3F800000u;
+	float m;
+	memcpy(&m, &frac, 4);
+	return (float)((int32_t)(bits >> 23) - 127) + (-0.33582878f * m + 2.f) * m - 1.65871022f;
+}
+/// How far the palm pulls a cutoff (log2) down, in octaves (0 or less)
+float palmDarkness(const deluge::dsp::PalmFeel& feel, float patch, float octaves, float pluck, int note) {
+	const float dull = std::max(kPalmDull, (float)note * (1.f / 12.f) + kPalmDullOverNote);
+	const float pull = feel.weight * (1.f - feel.pluck * pluck);
+	const float cutoff = patch - pull * std::max(patch - dull, 0.f) + deluge::dsp::PalmFeel::kDarkening * feel.weight * octaves;
+	return std::max(cutoff, std::min(patch, kPalmLowest)) - patch;
+}
+/// A track's filter: the Deluge's 24 dB ladder with no resonance, which is four of the same lowpass
+__attribute__((noinline)) void palmLadder(float* s, int32_t* x, int32_t n, float m) {
+	float s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
+	for (int32_t i = 0; i < n; i++) {
+		const float a = ((float)x[i] - s0) * m, b = a + s0;
+		s0 = b + a;
+		const float c = (b - s1) * m, d = c + s1;
+		s1 = d + c;
+		const float e = (d - s2) * m, f = e + s2;
+		s2 = f + e;
+		const float g = (f - s3) * m, h = g + s3;
+		s3 = h + g;
+		x[i] = (int32_t)h;
+	}
+	s[0] = s0, s[1] = s1, s[2] = s2, s[3] = s3;
+}
+
 /// A track's voices, or a row's one. (A track's are apart from it: how many depends on its place, and the code is the same)
 template <bool kTribe> struct Snd;
 using Bruno = Snd<false>;
@@ -980,7 +1038,7 @@ void envelopesTo(Voice& v) {
 			                (uint32_t)v.final[ENV_RELEASE + e], e == 0 && P.snappy);
 	v.envFrom = (uint8_t)at;
 }
-bool hearsEnvelope(int e) const { return !e || (P.sourcesUsed & (1u << (ENV_0 + e))) || (e == 1 && P.env2); }
+INLINE bool hearsEnvelope(int e) const { return !e || (P.sourcesUsed & (1u << (ENV_0 + e))) || (e == 1 && P.env2); }
 void fade(Voice& v) {
 	envelopesTo(v);
 	v.env[0].release(FAST_RELEASE);
@@ -1525,6 +1583,129 @@ void startStock(int slot, bool fresh) {
 		}
 	}
 }
+/// PALM's knob: at once, so a step's own lands on its note
+RARE void palmFrom(const uint8_t* b) {
+	if (b[0] != BRIBE_PALM)
+		return;
+	const int32_t to = (int32_t)get32(b + 1);
+	palmTracks[this->self].param = to;
+	if (this->palm || to >= kPalmOpen)
+		return;
+	this->palm = PALM_LIVE;
+	for (Voice& v : all())
+		v.pluck = 0;
+}
+/// A new pick of a string that's sounding: at full level again. (A new voice has pluck 0, which underPalm() takes as that)
+RARE void palmPick(int slot) {
+	if (!voices[slot].pluck)
+		return; // (not heard yet: it's still to start)
+	voices[slot].pluck = 65534;
+	palmOctaves[slot] = 0.f;
+}
+/// A note's coming, on the voice of the last one or (-1) a new one. After silence, where the dulling's done is open again
+RARE void palmNote(int slot) {
+	if (slot < 0) {
+		int n = 0;
+		for (const Voice& v : all())
+			n += v.used;
+		if (!n)
+			this->palm = palmTracks[this->self].param < kPalmOpen ? PALM_LIVE : 0;
+		return;
+	}
+	Env& e = voices[slot].env[0]; // (its attack picks up from what was heard)
+	if (voices[slot].pluck)
+		e.last = (int32_t)((float)e.last * deluge::dsp::palmPow2(palmOctaves[slot]));
+	palmPick(slot);
+}
+/// A voice's block under the palm, after its cables and before its filters: its level, and its cutoff in final[LPF_FREQ]
+/// (renderVoice() puts that back)
+RARE int32_t underPalm(Voice& v, int slot, int32_t n, int32_t level) {
+	using Feel = deluge::dsp::PalmFeel;
+	uint8_t& palm = this->palm;
+	palm &= ~PALM_LPF;
+	const int32_t param = palmTracks[this->self].param;
+	const bool open = param >= kPalmOpen;
+	if (!v.pluck)
+		v.pluck = 65534, palmOctaves[slot] = 0.f, palmDark[slot] = kPalmAnew;
+	float octaves = palmOctaves[slot];
+	if (open && octaves == 0.f && palmDark[slot] >= 0)
+		return level;
+	const Feel feel = open ? Feel{} : Feel::of(Feel::weightOf(param));
+	if (!open && v.env[0].state != ATTACK) // (a slow sound swells in first)
+		octaves -= (float)n * feel.rate;
+	palmOctaves[slot] = octaves;
+	const float pluck = (float)(v.pluck & 65534) * (1.f - std::min((float)n * Feel::kPluckFade, 1.f));
+	v.pluck = (uint16_t)(std::max((uint32_t)pluck & 65534u, 2u) | (octaves < -6.6f));
+	if (!(palm & (PALM_VOICES | PALM_TRACK))) {
+		// A sound with no filters, or its LPF open, gets one for the whole track. Not with drive: that comes after a
+		// voice's filter, and what's dulled before it still has its bite
+		FilterMode lpf, hpf;
+		filterModes(v, slot, lpf, hpf);
+		const bool out = P.engine ? lpf == FilterMode::OFF : !lpfOn();
+		if (!P.filters || (out && !P.drive)) {
+			palm |= v.started ? PALM_TRACK | PALM_PRIME : PALM_TRACK;
+			palmTracks[this->self].dark = v.started ? 0.f : -99.f;
+			memset(palmLadders[this->self], 0, sizeof palmLadders[0]);
+		}
+		else
+			palm |= PALM_VOICES;
+	}
+	if (palm & PALM_VOICES) {
+		const int32_t f = std::max(v.final[LPF_FREQ], (int32_t)1);
+		const float target = palmDarkness(feel, std::min(palmLog2((float)f), kPalmWide), octaves, pluck * (1.f / 65534.f), v.noteCode + P.transpose);
+		float dark = target;
+		if (palmDark[slot] != kPalmAnew) {
+			dark = (float)palmDark[slot] * (1.f / kDarkUnit);
+			dark += (target - dark) * std::min((float)n * Feel::kSmoothing, 1.f);
+			if (open && dark > -0.01f)
+				dark = 0.f; // off the string: the cutoff's its own again
+		}
+		palmDark[slot] = (int16_t)(std::max(dark, -15.f) * kDarkUnit);
+		palm |= PALM_LPF;
+		if (dark < 0.f)
+			v.final[LPF_FREQ] = (int32_t)((float)std::min(f, kPalmWideFreq) * deluge::dsp::palmPow2(dark));
+	}
+	if (!open && v.env[1].state == DECAY && hearsEnvelope(1)) { // envelope 2 dies with the string: 69 dB in its 2^23
+		const uint32_t rate = (uint32_t)(feel.rate * (8388608.f / 11.5f)), own = (uint32_t)v.final[ENV_DECAY + 1];
+		if (rate > own)
+			v.env[1].pos = std::min(v.env[1].pos + (rate - own) * (uint32_t)n, (uint32_t)8388607);
+	}
+	if (octaves < -13.3f) // 80 dB down
+		v.env[0].enter(OFF);
+	return (int32_t)((float)level * deluge::dsp::palmPow2(octaves));
+}
+/// The track's own filter, if that's where the dulling is: for the loudest string, the highest of those picked together
+RARE void palmTone(int32_t* l, int32_t* r, int32_t n) {
+	using Feel = deluge::dsp::PalmFeel;
+	PalmTrack& own = palmTracks[this->self];
+	const Voice* top = nullptr;
+	float octaves = 0.f;
+	for (int k = 0; k < slots(); k++) {
+		const Voice& v = voices[slot(k)];
+		const float its = palmOctaves[slot(k)];
+		if (v.used && v.pluck && (!top || its > octaves || (its == octaves && v.noteCode > top->noteCode)))
+			top = &v, octaves = its;
+	}
+	if (top) {
+		const Feel feel = own.param >= kPalmOpen ? Feel{} : Feel::of(Feel::weightOf(own.param));
+		const float target = palmDarkness(feel, kPalmWide, octaves, (float)(top->pluck & 65534) * (1.f / 65534.f), top->noteCode + P.transpose);
+		own.dark = target > own.dark ? target // a pick: bright at once, over what's left of the notes before
+		                             : own.dark + (target - own.dark) * std::min((float)n * Feel::kSmoothing, 1.f);
+	}
+	else if (own.dark < -50.f)
+		return;
+	const float tanned = (float)instantTan(shlSat((int32_t)deluge::dsp::palmPow2(kPalmWide + own.dark), 5)); // (curveFrequency())
+	const float m = std::max(tanned / (268435456.f + tanned), 4317840.f / 2147483648.f);
+	auto& s = palmLadders[this->self];
+	if (this->palm & PALM_PRIME) {
+		this->palm &= ~PALM_PRIME;
+		for (int i = 0; i < 4; i++)
+			s[0][i] = (float)l[0], s[1][i] = r ? (float)r[0] : 0.f;
+	}
+	palmLadder(s[0], l, n, m);
+	if (r)
+		palmLadder(s[1], r, n, m);
+}
 void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 #if defined(TRIBE_PROF)
 	uint32_t onAt = kTribe ? bribe_ticks() : 0;
@@ -1617,7 +1798,7 @@ void startNote(Voice& v, int slot, int note, int velocity, bool fresh) {
 	v.gainWas = 0;
 }
 static bool fading(const Voice& v) { return v.env[0].state >= FAST_RELEASE && v.env[0].fastRate >= kSoftCull; }
-static uint32_t rating(const Voice& v) { return ((uint32_t)v.env[0].state << 24) + ((0u - v.env[0].entered) & 0xFFFFFFu); }
+static uint32_t rating(const Voice& v) { return ((uint32_t)std::max<int32_t>(v.env[0].state, (v.pluck & 1) * RELEASE) << 24) + ((0u - v.env[0].entered) & 0xFFFFFFu); } ///< (one the palm's nearly silenced: as let go)
 /// The voices it may have at once, one fading out besides
 int limitOf(int slots) const { return std::max(1, std::min(mostVoicesOf(), slots - 1)); }
 int mostVoicesOf() const { return asDeluge ? std::min<int>(P.maxVoices, kPlaying) : P.maxVoices >= kOpenFrom ? kSlots : P.maxVoices; }
@@ -1696,10 +1877,7 @@ bool crowdedHere() {
 int acquire() {
 	const int limit = limitOf(slots()), playing = playingNow();
 	if (playing >= limit || (playing && !kTribe && !roomHere(voiceTicks))) {
-		Voice* worst = nullptr;
-		for (Voice& v : all())
-			if (v.used && !fading(v) && (!worst || rating(*worst) < rating(v)))
-				worst = &v;
+		Voice* worst = tail(ATTACK);
 		if (playing < limit && worst->env[0].state < RELEASE) {
 			if constexpr (!kTribe)
 				if (Voice* const other = tailHere(this->core, 0)) // another track's tail, before a note that's held
@@ -1752,6 +1930,8 @@ void noteOnNow(int note, int velocity) { // Sound::noteOnPostArpeggiator()
 			else
 				reuse = s;
 		}
+	if (!kTribe && this->palm)
+		palmNote(P.polyphony == LEGATO && legato >= 0 ? legato : reuse);
 	if (P.polyphony == LEGATO && legato >= 0) {
 		soundTo(legato);
 		Voice& v = voices[legato];
@@ -1835,6 +2015,8 @@ void noteOffNow(int note) { // Sound::noteOffPostArpeggiator()
 				v.note = (uint8_t)back;
 				v.noteCode = (int16_t)back;
 				v.smoothing = 7;
+				if (!kTribe && this->palm)
+					palmPick(s);
 				if (portamento != kMin)
 					glideFrom(v);
 				setPitch(v, s);
@@ -1867,7 +2049,7 @@ void silence() {
 /// Whether a filter's in, and which, for this block (Voice::render(), Sound::render() there)
 deluge::dsp::filter::FilterSet& filterModes(const Voice& v, int slot, FilterMode& lpf, FilterMode& hpf) {
 	deluge::dsp::filter::FilterSet& fs = filters[slot].fs();
-	lpf = P.filters && (P.lpfMode == (uint8_t)FilterMode::TRANSISTOR_24DB_DRIVE || P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2
+	lpf = P.filters && ((!kTribe && (this->palm & PALM_LPF)) || P.lpfMode == (uint8_t)FilterMode::TRANSISTOR_24DB_DRIVE || P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2
 	                    || value[LPF_MORPH] > kMin)
 	          ? (FilterMode)P.lpfMode : FilterMode::OFF;
 	hpf = P.filters && (P.hpfCabled || value[HPF_FREQ] != kMin || value[HPF_MORPH] > kMin) ? (FilterMode)P.hpfMode : FilterMode::OFF;
@@ -2428,6 +2610,9 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 
 	const bool startAtLevel = !v.started && v.final[ENV_ATTACK] > 245632;
 	int32_t level = shlSat(mul(v.final[VOLUME], (v.source[ENV_0] >> 1) + 1073741824), 2);
+	const int32_t cutoffWas = v.final[LPF_FREQ];
+	if (!kTribe && this->palm)
+		level = underPalm(v, slot, n, level);
 	const bool ownFilter = !P.engine && !kTribe; ///< BRUNO106's loop with its filter's (filterBlock())
 	const bool lpf = ownFilter && lpfOn();
 	if (lpf) {
@@ -2444,6 +2629,8 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 		v.filter.wasOff = true;
 	v.filtersWere = lpf;
 	const int32_t gain = ownFilter ? (int32_t)((uint32_t)mul(P.unisonLevel << 1, 1720000000) << 1) : filterGain(v, slot);
+	if (!kTribe && this->palm)
+		v.final[LPF_FREQ] = cutoffWas;
 	const bool fm = P.stock && stockSet().mode == StockSet::FM;
 	int32_t oscLevel = P.filters ? mulR(v.final[OSC_A_VOLUME], gain) : v.final[OSC_A_VOLUME] >> 4;
 	int32_t oscLevel2 = !P.saws && !P.stock ? 0 : P.filters ? mulR(v.final[OSC_B_VOLUME], gain) : v.final[OSC_B_VOLUME] >> 4;
@@ -2721,7 +2908,7 @@ bool renderVoice(Voice& v, int slot, int32_t* outL, int32_t* outR, int32_t n, bo
 	return !over && !ended;
 }
 
-bool lpfOn() const { return P.lpf && (P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin); }
+INLINE bool lpfOn() const { return P.lpf && ((!kTribe && (this->palm & PALM_LPF)) || P.cutoffCabled || value[LPF_FREQ] < 0x7FFFFFD2 || value[LPF_MORPH] > kMin); }
 /// A kit row whose voice will go straight into the kit (KitSink: renderVoice()'s tail), so it needs no clear buffers
 bool goesDirect() const {
 	const bool voicePan = P.panCabled || P.spread;
@@ -2794,6 +2981,9 @@ void renderSound(int32_t* outL, int32_t* outR, int32_t n, KitSink* sink = nullpt
 	expressionChanged = 0;
 	if (!any || (sink && sink->used))
 		return;
+	if constexpr (!kTribe)
+		if (this->palm & PALM_TRACK)
+			palmTone(outL, stereo ? outR : nullptr, n);
 	if (monoOut)
 		return;
 	if (!stereo)
@@ -3108,6 +3298,8 @@ void run(uint8_t type, const uint8_t* b) {
 			portamento = (int32_t)get32(b + 1);
 		else if (b[0] == BRIBE_SATURATION)
 			knobMoved(DRIVE, (int32_t)get32(b + 1));
+		else if (!kTribe)
+			palmFrom(b);
 		break;
 	case BRIBE_CABLE: {
 		uint32_t to;
@@ -3172,6 +3364,8 @@ RARE void reset() {
 	for (int32_t& v : value)
 		v = kMin;
 	portamento = lastNote = kMin;
+	if constexpr (!kTribe)
+		this->palm = 0, palmTracks[this->self].param = kMax;
 	bendRange = 2;
 	globalLfo[0].phase = globalLfo[1].phase = 0;
 	globalSource[SIDECHAIN] = 0;
@@ -3183,11 +3377,11 @@ RARE void reset() {
 	globalChanged = expressionChanged = 0;
 	commonStale = true;
 }
-/// Its let go note that's furthest gone
-Voice* tail() {
+/// Its let go note that's furthest gone. from ATTACK: held ones too
+__attribute__((noinline)) Voice* tail(int from = RELEASE) {
 	Voice* worst = nullptr;
 	for (Voice& v : all())
-		if (v.used && v.env[0].state >= RELEASE && !fading(v) && (!worst || rating(*worst) < rating(v)))
+		if (v.used && v.env[0].state >= from && !fading(v) && (!worst || rating(*worst) < rating(v)))
 			worst = &v;
 	return worst;
 }
@@ -3481,6 +3675,12 @@ struct Acid {
 		loaded = stale = true;
 	}
 	void knobTo(int p, int32_t to) { stale |= value[p] != to, value[p] = to; }
+	RARE void palmFrom(const uint8_t* b) {
+		if (b[0] != BRIBE_PALM)
+			return;
+		const int32_t to = (int32_t)Bruno::get32(b + 1);
+		v().setPalm(to >= kPalmOpen ? 0.f : deluge::dsp::PalmFeel::weightOf(to));
+	}
 	void run(uint8_t type, const uint8_t* b) {
 		if (!built)
 			return;
@@ -3495,6 +3695,8 @@ struct Acid {
 			v().reset();
 		else if (type == BRIBE_UNPATCHED && b[0] == BRIBE_SATURATION)
 			driveKnob = (int32_t)Bruno::get32(b + 1);
+		else if (type == BRIBE_UNPATCHED)
+			palmFrom(b);
 		else if (type == BRIBE_PATCHED && b[0] < LOCALS)
 			glideTo(glides, knobAt, b[0], (int32_t)Bruno::get32(b + 1), eventTime, [this](int p, int32_t to) { knobTo(p, to); });
 	}

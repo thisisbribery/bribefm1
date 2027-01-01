@@ -333,6 +333,33 @@ template <FilterMode mode, bool hot, int32_t os>
 	v.filter.jumpTo(v.filter.coefficientsFor(from), here.coef[0], std::min(n, Open303::kControlInterval));
 	v.filterJump = false;
 }
+/// PALM's pull on the cutoffs (one a control block), and on the jump's. And its level, into the VCA's
+[[gnu::noinline]] void palmCutoffs(const Open303& v, float* cutoffs, const float* cut, int32_t n, float& jumpFrom) {
+	int32_t at = 0;
+	jumpFrom = v.palmNow.cutoff(jumpFrom, 1);
+	for (float* c = cutoffs; c != cut; c++) {
+		at = std::min(at + Open303::kControlInterval, n);
+		*c = v.palmNow.cutoff(*c, at);
+	}
+}
+[[gnu::noinline]] void palmLevels(const Open303& v, float* amp, int32_t n) {
+	float level = v.palmNow.level;
+	const float step = v.palmNow.levelStep;
+	for (int32_t i = 0; i < n; i++) {
+		level += step;
+		amp[i] *= level;
+	}
+}
+/// The end of envRun(), whichever it was
+[[gnu::noinline]] void settingsRunOn(Open303& v, float* cutoffs, const float* cut, int32_t n, float jumpFrom) {
+	if (v.palm.moving) {
+		palmCutoffs(v, cutoffs, cut, n, jumpFrom);
+	}
+	settingsRun(v.filter, cutoffs, cut);
+	if (v.filterJump) {
+		jumpRun(v, jumpFrom, n);
+	}
+}
 /// The main envelope into Parts::amp, the sweep behind it, and the filter's settings at each control block's last sample.
 /// up and down: the held sweep's two speeds, else what the sweep takes of the envelope and what it keeps. slid: the
 /// tracking at each control block, or null and it's trackHeld
@@ -401,10 +428,7 @@ template <Sweep kind>
 		}
 	}
 	v.mainEnv = env, v.rc2 = rc, v.cutoffNow = cutoffNow;
-	settingsRun(v.filter, cutoffs, cut);
-	if (v.filterJump) {
-		jumpRun(v, jumpFrom, n);
-	}
+	settingsRunOn(v, cutoffs, cut, n, jumpFrom);
 }
 /// The VCA's level into Parts::amp (which has the main envelope): the note's decay or its release, the envelope, the declicker
 [[gnu::noinline]] void levelRun(Open303& v, int32_t n, float vca) {
@@ -436,6 +460,9 @@ template <Sweep kind>
 		for (int32_t i = 0; i < n; i++) {
 			here.amp[i] *= level;
 		}
+	}
+	if (v.palm.moving) {
+		palmLevels(v, here.amp, n);
 	}
 	// The declicker, a lowpass (b1 = 2 b0, b2 = b0)
 	const float b0 = v.ampDeClicker.b0, a1 = v.ampDeClicker.a1, a2 = v.ampDeClicker.a2;
@@ -637,6 +664,9 @@ void Open303::renderParts(int32_t* to, int32_t size, float gain) {
 #ifdef TRIBE_PROF
 		uint32_t lapAt = bribe_ticks();
 #endif
+		if (palm.moving) {
+			movePalm(n);
+		}
 		// The pitch, through a slide. Once a step no longer moves it, it's there
 		const bool sliding = floatBits(oscFreq + pitchSlewCoeff * (pitchSlew - oscFreq)) != floatBits(pitchSlew);
 		float track[kPartBlocks];

@@ -35,6 +35,7 @@
  */
 #pragma once
 
+#include "dsp/palm_feel.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -406,6 +407,9 @@ public:
 		}
 	}
 
+	/// PALM: how heavy the palm is on the string, 0 (off) to 1
+	void setPalm(float weight);
+
 	bool isSounding() const { return sounding; }
 	bool isNoteHeld(int32_t note) const {
 		for (int32_t i = 0; i < numNotes; i++) {
@@ -438,6 +442,21 @@ public: // (open303_fm1.h works on their states)
 	void setAccentState(bool accent);
 	void calculateEnvModScalerAndOffset();
 	void setDrive(float drive);
+	/// A new note under the palm: picked, or slid to
+	void pickPalm(bool slide);
+	/// The palm as the note playing has it
+	void feelPalm();
+	struct PalmLines {
+		float level = 1.f, levelStep = 0.f; ///< To multiply by, and how that moves each sample
+		float pull = 0.f, pullStep = 0.f;
+		float dark = 0.f, darkStep = 0.f;
+		float dull = 0.f; ///< The cutoff it's pulled toward, in octaves from 1 Hz
+		/// A cutoff (Hz) this many samples on
+		float cutoff(float hz, int32_t at) const;
+	};
+	void movePalm(int32_t n); ///< into palmNow
+	/// Whether there's anything for it to do: it's down, or it was and this note hasn't got over it
+	bool palmed() const { return isPositive(palm.weight) || floatBits(palm.level) < 0 || isPositive(palm.pull); }
 	void setV2(); ///< What V2 has that goes by the cutoff and resonance
 	void setSquare(uint32_t shape); ///< V2's square, for a pitch
 	/// The overdrive's clipper: a tanh-like soft clip, flat at +-1 from +-3, with an offset for even harmonics (the
@@ -551,6 +570,21 @@ public: // (open303_fm1.h works on their states)
 		return octave < 6 ? octave * 4 + ((at >> (top - 2)) & 3) : octave * 4;
 	}
 	void clearV2() { couplingLow = biteLow = sagLow = 0.f; }
+
+	/// PALM, on top of the 303's own envelopes and knobs, which carry on beneath it: so a slide, which doesn't start
+	/// the 303's again, can lift the palm and the note is there
+	struct Palm {
+		float weight = 0.f; ///< As asked for
+		PalmFeel feel;      ///< As this note has it: accents and slides get less
+		float level = 0.f;  ///< In octaves (6 dB): 0 at the pick, then down
+		float pluck = 1.f;  ///< 1 at the pick, gone in about 20 ms
+		float pull = 0.f;   ///< How much of the cutoff above dull is taken off, 0 to 1
+		float dark = 0.f;   ///< And how far down it goes as the note dies, in octaves
+		bool slid = false;
+		bool lifting = false; ///< On its way back up for a slide
+		bool moving = false;  ///< There may be something for it to do (movePalm() sees whether), and palmNow is how it goes
+	} palm;
+	PalmLines palmNow;
 
 	TeeBeeFilter filter;
 	Biquad ampDeClicker;
