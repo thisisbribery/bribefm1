@@ -61,9 +61,16 @@ where this chip needed it, and stand on the same work. The notices that belong t
 - GIN: the synthesis core of [GIN](https://github.com/squarewave-studio/op1-mods) by SquareWave Studio, and
   [libpo32](https://github.com/ericlewis/libpo32) by Eric Lewis (both MIT)
 - DX7: msfa by Google Inc. and Pascal Gauthier, from [Dexed](https://github.com/asb2m10/dexed) (Apache-2.0; the MkI engine GPL-3.0)
+- Glass over Bluetooth: the Bluetooth stack (`bribe/ble/bt/`) is Henri David's, written for
+  [Optimist](https://github.com/w0ts/optimist) (GPL-3.0-only or MPL-2.0) and taken by way of
+  [fm1-base](https://github.com/tidelands/fm1-base). The radio's side (`bribe/ble/chip/`) is from
+  [felucca-bsp](https://github.com/hugelton/felucca-bsp) by Leo Kuroshita and Charles Vestal (MPL-2.0), with the radio's
+  calibration from JieLi's AC79 SDK and its start-up values from M-VAVE's [fm1_open](https://github.com/m-vave/fm1_open)
+  (both Apache-2.0)
 - CHIP: its combined waveforms are tables from [reSID](https://github.com/libsidplayfp/resid) by Dag Lem (GPL-2.0-or-later),
   and its filter follows reSID's notes on the chip
 
+`firmware/hal/fm1_power.h` is felucca-bsp's supply set-up, by Charles Vestal and Leo Kuroshita (MPL-2.0), and
 `firmware/hal/fm1_clock.h` (360 MHz whichever boot loader started the FM-1) is changed from
 [felucca-bsp](https://github.com/hugelton/felucca-bsp)'s `chip/fm1_clock.h` by Charles Vestal, MPL-2.0, whose steps are from
 [m-bootloader](https://github.com/jvitkauskas/m-bootloader) (MIT).

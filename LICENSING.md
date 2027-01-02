@@ -92,7 +92,7 @@ Every distribution of a package carries the licence texts with it: the release f
 
 ## No vendor material
 
-No M-VAVE material is part of Felucca. The firmware links no vendor code and contains no vendor
+No M-VAVE material is part of Felucca (BribeFM1 has the radio's start-up values, in the table above). The firmware links no vendor code and contains no vendor
 data, and the packages hold only Felucca and the three SDK files above. The installer's
 "Return to official V15" holds only the official file's size and SHA-256: you select the
 official firmware file you downloaded yourself, and it is checked and installed in your browser,
@@ -111,6 +111,10 @@ as a whole (GPL-3.0-only). Within it, these keep their own licences, with their 
 | What | Licence | Where |
 | --- | --- | --- |
 | The FM-1's clock, from felucca-bsp by Charles Vestal | MPL-2.0 | `firmware/hal/fm1_clock.h`; the licence is at <https://mozilla.org/MPL/2.0/> |
+| The Bluetooth stack by Henri David, from Optimist (<https://github.com/w0ts/optimist>) | GPL-3.0-only or MPL-2.0 | `bribe/ble/bt/`, `bribe/ble/LICENSES/MPL-2.0.txt` |
+| The radio and supply code from felucca-bsp by Leo Kuroshita and Charles Vestal (<https://github.com/hugelton/felucca-bsp>) | GPL-3.0-only or MPL-2.0, as each file says | `bribe/ble/chip/`, `firmware/hal/fm1_power.h` |
+| The radio's calibration, after JieLi's AC79 SDK | Apache-2.0 | `bribe/ble/chip/fm1_rf_cal.h`, `LICENSES/Apache-2.0.txt` |
+| The radio's start-up values, recorded from M-VAVE's FM-1_015.fwsc, which M-VAVE publishes under Apache-2.0 in fm1_open (<https://github.com/m-vave/fm1_open>) | Apache-2.0 | `bribe/ble/chip/ble_rf_tables.h`, `LICENSES/Apache-2.0.txt` |
 | Open303 by Robin Schmidt | MIT | `bench/src_eng/dsp/tb303/` |
 | Rings by Emilie Gillet | MIT | `bribe/rings*`, `LICENSES/MIT-Rings.txt` |
 | GIN by SquareWave Studio, libpo32 by Eric Lewis | MIT | `bench/src_eng/dsp/drum_synth/gin.*` |
@@ -128,4 +132,5 @@ by those owners.
 
 ## Radio
 
-Felucca never enables the Bluetooth / Wi-Fi radio of the hardware.
+Felucca never enables the Bluetooth / Wi-Fi radio of the hardware. BribeFM1 uses Bluetooth, for Glass, from the moment a
+Deluge with beta 1.81.8 or later connects to it. It never uses Wi-Fi.
