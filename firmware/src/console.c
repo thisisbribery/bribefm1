@@ -609,6 +609,153 @@ static void con_padtest(void)
 #endif
 
 static void con_bench(void);
+#if BLE_TEST                 /* the Bluetooth speed test (bribe/ble/ble_test.c) */
+#include "../../bribe/ble/ble_test.h"
+#include "fm1_power.h"
+/* pwr: the supply's registers. pwr stock: M-VAVE's own power set-up first (the 1.3 V supply on its DC-DC, hal/fm1_power.h) */
+#if !GLASS                   /* (their room is the screens') */
+static void con_pwr(const char *p)
+{
+    uint32_t i, f;
+    if (con_word(&p, "stock")) {
+        f = irq_save();
+        i = (uint32_t)fm1_power_stock();
+        irq_restore(f);
+        con_kv("pwr_moved", (int32_t)i);
+    }
+    for (i = 0; i < sizeof FM1_POWER_REGS; i++) {
+        f = irq_save();
+        con_hex(FM1_POWER_REGS[i], 2);
+        con_puts("=");
+        con_hex(fm1_p33_read(FM1_POWER_REGS[i]), 2);
+        irq_restore(f);
+        con_puts(" ");
+    }
+    con_puts("\r\nble_end 1\r\n");
+}
+/* the second core held (0) or started again (1) */
+static void con_core1(int on)
+{
+    uint32_t f = irq_save();                              /* (so no job is out) */
+    if (!on)
+        fm1_cpu1_hold();
+    else {
+        fm1_guard_unlock_top();
+        fm1_guard_pc_open();
+        fm1_cpu1_start();
+        fm1_guard_enable(FM1_GUARD_PC);
+        fm1_guard_lock_top();
+    }
+    irq_restore(f);
+}
+#endif
+static uint8_t con_ble_up;
+static void con_ble_stat(void)
+{
+    const struct bt_stats *s = bt_look();
+    con_kv("ble_up", con_ble_up);
+    con_kv("ble_start_us", (int32_t)s->start_us);
+    con_kv("ble_cal", (int32_t)s->cal);
+    con_kv("ble_connected", (int32_t)s->connected);
+    con_kv("ble_listening", (int32_t)s->listening);
+    con_kv("ble_interval", (int32_t)s->interval);         /* x 1.25 ms */
+    con_kv("ble_said", (int32_t)s->said);
+    con_kv("ble_mtu", (int32_t)s->mtu);
+    con_kv("ble_octets", (int32_t)s->octets);
+    con_kv("ble_bytes", (int32_t)s->bytes);
+    con_kv("ble_frames", (int32_t)s->frames);
+    con_kv("ble_late_most_ms", (int32_t)s->late_most_ms);
+    con_kv("ble_behind", (int32_t)s->behind);
+    con_kv("ble_in", (int32_t)s->in);
+    con_kv("ble_changes", (int32_t)s->changes);
+    con_kv("ble_events", (int32_t)s->events);
+    con_kv("ble_rx", (int32_t)s->rx);
+    con_kv("ble_rx_bad", (int32_t)s->rx_bad);
+    con_kv("ble_tx", (int32_t)s->tx);
+    con_kv("ble_acked", (int32_t)s->acked);
+    con_kv("ble_irqs", (int32_t)s->irqs);
+    con_kv("ble_irq_us", (int32_t)(s->irq_ticks / 24u));
+    con_kv("ble_irq_rx_most_us", (int32_t)(s->irq_most[0] / 24u));
+    con_kv("ble_irq_ev_most_us", (int32_t)(s->irq_most[1] / 24u));
+    con_kv("ble_end", 1);
+}
+static void con_ble_start(void)
+{
+    uint32_t f = irq_save();
+    fm1_guard_unlock_top();                               /* the vectors, for the radio's two */
+    bt_attach();
+    fm1_guard_lock_top();
+    irq_restore(f);
+    con_ble_up = (uint8_t)bt_start(&fm1_ms);
+    bt_clear();
+}
+#if GLASS
+/* the main loop (bribe_only.c). The radio needs the DC-DC's supply, at every start: on the weak regulator, with both cores at
+ * 360 MHz, its calibration crashed core 0. Once: not after a failed start, so a radio that crashes it can't keep it from playing */
+static uint8_t glass_tried;
+static void glass_service(void)
+{
+    if (glass_wanted() && !glass_tried && !con_ble_up && !bootguard.failed) {
+        glass_tried = 1;
+        fm1_power_stock();
+        con_ble_start();
+    }
+    glass_idle(con_ble_up);
+}
+#endif
+/* ble on | off | clear | stat | send BYTES EVERY_US (0: as fast as it goes) | stop */
+static void con_ble(const char *p)
+{
+    int a, b;
+    (void)a, (void)b;
+#if !GLASS
+    if (con_word(&p, "crumb")) {                          /* where the radio's start-up had got to (kept over a restart) */
+        const volatile uint32_t *c = bt_crumb();
+        for (a = 0; a < 6; a++) {
+            con_hex(c[a], 8);
+            con_puts(" ");
+        }
+        con_puts("\r\nble_end 1\r\n");
+        return;
+    }
+    if (con_word(&p, "core1")) {                          /* ble core1 0 | 1 */
+        con_core1(con_num(&p, &a) != 0);
+        con_kv("core1", fm1_c1_on);
+        con_puts("ble_end 1\r\n");
+        return;
+    }
+#endif
+    if (con_word(&p, "on")) {
+        if (!con_ble_up) {
+            con_ble_start();
+        } else
+            bt_enable(1);
+    } else if (!con_ble_up)
+        con_puts("ble on first\r\n");
+    else if (con_word(&p, "off"))
+        bt_enable(0);
+    else if (con_word(&p, "clear"))
+        bt_clear();
+#if !GLASS
+    else if (con_word(&p, "ask")) {                       /* ble ask LO HI TIMEOUT */
+        uint32_t lo = con_num(&p, &a), hi = con_num(&p, &a);
+        bt_ask(lo, hi, con_num(&p, &a));
+    }
+    else if (con_word(&p, "per"))
+        bt_per(con_num(&p, &a));
+    else if (con_word(&p, "stop"))
+        bt_send(0, 0, 0);
+    else if (con_word(&p, "send")) {
+        uint32_t size = con_num(&p, &a), every = con_num(&p, &b);
+        if (a && b)
+            bt_send(size, every, 1);
+        else
+            con_puts("ble send BYTES EVERY_US\r\n");
+    }
+#endif
+    con_ble_stat();
+}
+#endif
 #ifdef OSC_BENCH             /* BRIBERSAW and the DX7, a speed test (bench/osc) */
 int osc_count(void);
 const char *osc_name(int i);
@@ -638,6 +785,14 @@ static void con_exec(const char *p)
         con_status();
     else if (con_word(&p, "bench"))
         con_bench();
+#if BLE_TEST
+    else if (con_word(&p, "ble"))
+        con_ble(p);
+#if !GLASS
+    else if (con_word(&p, "pwr"))
+        con_pwr(p);
+#endif
+#endif
 #if BRIBE_KIT && !defined(TRIBE_BENCH)
     else if (con_word(&p, "kitstat"))
         con_kitstat();

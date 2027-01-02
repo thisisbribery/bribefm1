@@ -133,6 +133,10 @@ void fm1_fault_c(uint32_t *f)
         /* the second core faulted (after Jangada): this runs on it. Its record only, no screen and no reset from
          * here (a reset from core 1 would hold core 1 first, itself: a frozen FM-1). It stops; core 0's next wait
          * times out (fm1_cpu1_wait), holds it, and the FM-1 goes on with one core */
+#if BLE_TEST                                      /* (it gets an echo of core 0's faults: that one's record stays) */
+        for (;;)
+            ;
+#endif
         fm1_crash.magic = FM1_CRASH_MAGIC;
         fm1_crash.count = count + 1u;
         fm1_crash.core = 1;

@@ -364,6 +364,24 @@ static void bf_buttons(void)
 }
 #endif
 
+#if GLASS
+/* Over the smiley and the Deluge's screen: GLASS while one is connected, BLUETOOTH while there's none. (The tracks take the whole screen) */
+static uint8_t bg_shown;                                /* 0 not drawn, else what is, and 1 */
+static void bf_glass(void)
+{
+    const uint8_t is = (uint8_t)(1u + (con_ble_up ? 1u + (uint32_t)glass_listening() : 0u));
+    if (is == bg_shown || bf_mirror == 2u)
+        return;
+    bg_shown = is;
+    cv_begin(120, 15, 0);
+    if (is > 1u) {
+        const char *t = is > 2u ? "GLASS" : "BLUETOOTH";
+        cv_text((120 - text_w(&AF_S, t)) / 2, 0, &AF_S, t, is > 2u ? bm_rgb(255, 31, 214) : bm_rgb(120, 120, 128));
+    }
+    cv_blit(60, 8);
+}
+#endif
+
 /* fa_draw, every pass: 1 = the face is up (the page is not drawn), 0 = the page. busy: something the page must show */
 static int bribe_face(int busy)
 {
@@ -396,11 +414,17 @@ static int bribe_face(int busy)
         bm_lit = 99u;
         bm_shown = 999u;
         load_take();
+#if GLASS
+        bg_shown = 0;
+#endif
 #endif
     }
     bf_on = 1;
 #if BRIBE_ONLY
     bf_meter();
+#if GLASS
+    bf_glass();
+#endif
     if (bf_mirror) {
         if (bf_mirror == 2u)
             bf_list_draw((int)i);

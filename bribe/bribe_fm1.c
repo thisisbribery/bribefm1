@@ -137,7 +137,11 @@ static void bribe_service(void)
 #endif
                        BRIBE_WIRE_VERSION, (uint8_t)(load > 127u ? 127u : load),
 #if BRIBE_ONLY
-                       BRIBE_CAN_PALM, (uint8_t)(bribe_cut() & 0x7Fu),  /* (its second core's load until sat30, then 0) */
+                       BRIBE_CAN_PALM
+#if GLASS
+                           | (bootguard.failed ? 0 : BRIBE_CAN_GLASS)
+#endif
+                       , (uint8_t)(bribe_cut() & 0x7Fu),  /* (its second core's load until sat30, then 0) */
                        mir_want,
 #else
                        0, 0, 0,

@@ -50,6 +50,7 @@ enum {
 #define BRIBE_PORTAMENTO 30     /* the Deluge's UNPATCHED_PORTAMENTO */
 #define BRIBE_SATURATION 13 /* ... and the saturation's drive (UNPATCHED_SATURATION) */
 #define BRIBE_PALM 31        /* ... PALM: how open the string is (dsp/palm.h there) */
+#define BRIBE_CAN_GLASS 2    /* bit 1, its Bluetooth takes Glass (bribe/ble/ble_glass.c) */
 #define BRIBE_CAN_PALM 1     /* in the answer, where a second load was: bit 0, its tracks have PALM */
 #ifndef BRIBE_HALF
 #define BRIBE_HALF 64           /* frames: the FM-1's half buffer (core.h HALF_FRAMES) */

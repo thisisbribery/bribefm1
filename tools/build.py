@@ -242,6 +242,12 @@ def build_app():
         flags.append("-DENGINE_BENCH=1")
     if os.environ.get("OSC_BENCH") == "1":
         flags.append("-DOSC_BENCH=1")
+    ble = os.environ.get("BLE_TEST") == "1"          # the Bluetooth speed test (bribe/ble/)
+    if ble:
+        flags.append("-DBLE_TEST=1")
+    glass = os.environ.get("GLASS") == "1"           # with BLE_TEST=1: Glass over the Bluetooth instead (bribe/ble/ble_glass.c)
+    flags.append(f"-DGLASS={int(glass)}")
+    if os.environ.get("USB_PID"): flags.append(f"-DFELUCCA_USB_PID={os.environ['USB_PID']}")   # (a test: the Mac keeps what it learnt of ours)
     kit = os.environ.get("TRIBE_BENCH") != "1" and os.environ.get("BRIBE_KIT") != "0"   # Bribe Link: the Deluge's kit rows
     flags.append(f"-DBRIBE_KIT={int(kit)}")
     if os.environ.get("BRIBE_NANLOG") == "1": flags.append("-DBRIBE_NANLOG=1")
@@ -318,6 +324,11 @@ def build_app():
     else:
         tc("pi32v2/bin/clang++", *cxx, SRC / "bribe" / "bribe_voice.cpp", "-o", OUT / "bribe_voice.o")
     tc("pi32v2/bin/clang++", *cxx, SRC / "bench" / "src" / "dsp" / "drum_synth" / "bruno106.cpp", "-o", OUT / "bruno106_osc.o")
+    if ble:
+        unit = "ble_glass" if os.environ.get("GLASS") == "1" else "ble_test"
+        tc("cc", *[f for f in flags if f not in ("-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen")], "-Ibribe/ble/chip", "-Ibribe/ble/bt",
+           "-Wno-unused-function", "-ffunction-sections", "-fdata-sections", "-c", SRC / "bribe" / "ble" / f"{unit}.c", "-o", OUT / f"{unit}.o")
+        tribe = tribe + [OUT / f"{unit}.o"]
     if kit:
         pass
     elif os.environ.get("TRIBE_BENCH") == "1":
@@ -452,7 +463,8 @@ def check(img, syms, dis, rt):
         notes.append(f"flash: {APP_SLOT - len(img)} B of {APP_SLOT} free")
     if region["RAM"][0] + ram_len != region["POOL"][0]:
         errors.append("app.ld: POOL does not start where RAM ends")
-    if ram_len - bss < 4096:                      # keep >= 4 KiB of .bss spare (state the audio side touches)
+    glass = os.environ.get("GLASS") == "1"        # (HOT: no stack there and nothing sized while it runs, as with the pool below)
+    if not (glass and HOT) and ram_len - bss < 4096:                      # keep >= 4 KiB of .bss spare (state the audio side touches)
         errors.append(f"RAM headroom {ram_len - bss} B < 4096 B")
     # (a speed-test build may say less. The Bribe Link build: 0, nothing in it is sized while it runs and nobody reads past the end)
     pool_min = int(os.environ.get("FM1_BENCH_POOL_MIN", "0" if HOT else "8192"))

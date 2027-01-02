@@ -22,6 +22,11 @@ typedef struct {
 } aafont_t;
 typedef struct { const char *name; uint16_t bg, surf, text, theme, accent; } ui_pal_t;
 typedef struct { uint16_t off; uint8_t w; const char *label; } kc_t;
+#if GLASS
+#define AF_PAIRS(x) 0                   /* (kern(): none of them) */
+#else
+#define AF_PAIRS(x) x
+#endif
 #include "ui_fonts.h"                   /* AF_S 12 px / 400, AF_M 15 px / 500, AF_L 28 px / 600 */
 #include "ui_palettes.h"
 #include "ui_keycaps.h"                 /* KC_*: the keycaps / badges (tools/gen_aa_keycaps.py), KNOB_* arcs */
@@ -67,7 +72,11 @@ typedef struct { uint16_t off; uint8_t w; const char *label; } kc_t;
 #define AL_CELLS 32u                               /* the next cells (cv_rrect), not ink: a row of keys, a fill */
 #define AL_N(n) ((uint32_t)(n) << 8)
 
-#if BRIBE_ONLY
+#if BLE_TEST && !GLASS
+#define CV_MAX (240u * 19u)       /* (a line of AF_M, no more) */
+#elif GLASS
+#define CV_MAX (240u * 23u)       /* (a line of the track list, the biggest thing drawn) */
+#elif BRIBE_ONLY
 #define CV_MAX (240u * 30u)       /* (the face is drawn in strips: bribe_face.c) */
 #else
 #define CV_MAX (240u * 124u)      /* the graph strip is 240 x 124 */
@@ -411,7 +420,11 @@ static void cv_alpha(int32_t x, int32_t y, uint32_t w, uint32_t h, const uint8_t
  * 256-entry table made once per font in RAM (symbol | length << 8; 0 = a longer code: bit by bit). The
  * stream is read in order, so rows outside the clip are decoded and dropped; a run spans rows */
 #define HC_FONTS 3                       /* the codes: the faces M and L (gen_aa_font.py HUFF), the icons (AI_HC) */
-static struct { const uint8_t *hc; uint16_t lut[256]; } hc_tab[HC_FONTS] __attribute__((section(".pool")));
+static struct { const uint8_t *hc; uint16_t lut[256]; } hc_tab[HC_FONTS]
+#if !GLASS                                          /* (there, in .bss: the pool has the canvas and the sounds) */
+    __attribute__((section(".pool")))
+#endif
+    ;
 static const uint16_t *hc_lut(const uint8_t *hc)
 {
     uint32_t k, len, code = 0, sym = 15, i;
@@ -512,6 +525,10 @@ static uint32_t glyph(const aafont_t *f, uint32_t ch)
 
 static int32_t kern(const aafont_t *f, uint32_t a, uint32_t b)       /* 1/16 px */
 {
+#if GLASS                                             /* (no pairs in the flash, by AF_PAIRS: 5.7 KB) */
+    (void)f, (void)a, (void)b;
+    return 0;
+#else
     uint32_t key = (a << 8) | b, lo = 0, hi = f->nk;
     while (lo < hi) {
         uint32_t m = (lo + hi) / 2u;
@@ -523,6 +540,7 @@ static int32_t kern(const aafont_t *f, uint32_t a, uint32_t b)       /* 1/16 px 
             hi = m;
     }
     return 0;
+#endif
 }
 
 static uint32_t fold(const aafont_t *f, uint32_t c) { return c >= 'a' && c <= 'z' && f->last < 'a' && glyph_at(f, c) < 0 ? c - 32u : c; }

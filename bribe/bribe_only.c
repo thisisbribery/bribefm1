@@ -11,7 +11,13 @@ static void bo_wait_page(void)
 {
     lcd_fill(0, 0, 240, 240, T_BG);
     bo_text(92, "BRIBEFM1", T_THEME);
+#if BLE_TEST
+    bo_text(124, !(bribe_ever && fm1_ms - bribe_heard_at < 500u) ? "WAITING FOR DELUGE" : "DELUGE CONNECTED", T_TEXT);
+    if (con_ble_up)
+        bo_text(148, glass_listening() ? "GLASS ON BLUETOOTH" : "BLUETOOTH READY", T_TEXT);
+#else
     bo_text(124, "WAITING FOR DELUGE", T_TEXT);
+#endif
 }
 
 static void fm1_beat_restart(void)                      /* (hal/fm1_beat.h) */
@@ -86,6 +92,9 @@ static void fm1_main(void)
             fm1_enter_uboot();
         }
         bribe_service();
+#if GLASS
+        glass_service();
+#endif
         master_poll();
         if (fm1_ms - batt_at >= 1000u) {
             int32_t b = fm1_adc_read(FM1_ADC_BATT);
@@ -114,6 +123,16 @@ static void fm1_main(void)
         else if (shown || !drawn)
             bo_wait_page(), shown = 0;
         drawn = 1;
+#if GLASS
+        {
+            static uint32_t said;
+            uint32_t is = 1u | (bribe_ever && fm1_ms - bribe_heard_at < 500u) << 1 | (uint32_t)con_ble_up << 2 |
+                          (con_ble_up && glass_listening()) << 3;
+            if (is != said && !shown)                   /* (the screens say it themselves: bribe_face.c bf_glass) */
+                bo_wait_page();
+            said = is;
+        }
+#endif
         while (fm1_ms - m < 15u)
             ;
     }

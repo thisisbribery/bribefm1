@@ -43,9 +43,9 @@ SECTIONS
     _c1_load = LOADADDR(.c1_text);
     .data : { . = ALIGN(4); _data_start = .; *(.data*) *(.sdata*) . = ALIGN(4); _data_end = .; } > RAM AT > PACKED
     _packed = LOADADDR(.c1_text) + SIZEOF(.c1_text);
-    .bss (NOLOAD) : { _bss_start = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _bss_end = .; } > RAM
+    .bss (NOLOAD) : { _bss_start = .; *(EXCLUDE_FILE(*ble_test.o *ble_glass.o) .bss*) *(.sbss*) *(COMMON) . = ALIGN(4); _bss_end = .; } > RAM
     .low (NOLOAD) : { _low_start = .; *(.pool.low) *(.pool.ua_wide) . = ALIGN(4); _low_end = .; } > LOW
-    .pool (NOLOAD) : { _pool_start = .; *(.pool*) . = ALIGN(4); _pool_end = .; } > POOL
+    .pool (NOLOAD) : { _pool_start = .; *(.pool*) *ble_test.o(.bss*) *ble_glass.o(.bss*) . = ALIGN(4); _pool_end = .; } > POOL
     .noinit (NOLOAD) : { *(.noinit) *(.noinit.*) } > NOINIT  /* (.noinit.late: ours, after the crash records, which stay where they are) */
     _guard0 = 0x01C78800; _ustack_lo = 0x01C78900; _ustack_top = 0x01C7A000;
     _guard1 = 0x01C7A000; _sstack_lo = 0x01C7A100; _sstack_top = 0x01C7C000;

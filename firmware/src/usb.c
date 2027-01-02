@@ -233,6 +233,13 @@ static struct {
     volatile uint8_t ota_req;    /* F0 22 24 35 7F F7: M-UPGRADE upgrade command (FELUCCA_OTA) */
 } usb;
 
+#if GLASS && defined(FELUCCA_LOADER)
+#undef GLASS
+#define GLASS 0
+#endif
+#if GLASS
+#include "../../bribe/ble/ble_test.h"                 /* the second MIDI cable: for Glass, over Bluetooth */
+#endif
 #if FELUCCA_OTA
 /* M-UPGRADE SysEx (ota.c): one received frame at a time (7-bit bytes between
  * F0 and F7; frames arriving while one is pending are dropped, the host
@@ -422,6 +429,25 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define D_AS(s)
 #define D_ASO(s)
 #endif
+#if GLASS                                              /* a second port, for Glass: jacks 5 to 8 */
+#define MIDI2_LEN 32
+#define D_MIDI(m)                                                                                    \
+    9, 4, (m), 0, 2, 1, 3, 0, 0,                                                                     \
+    7, 0x24, 1, 0x00, 0x01, 0x61, 0x00,                                                              \
+    6, 0x24, 2, 1, 1, 0,                                                                             \
+    6, 0x24, 2, 2, 2, 0,                                                                             \
+    9, 0x24, 3, 1, 3, 1, 2, 1, 0,                                                                    \
+    9, 0x24, 3, 2, 4, 1, 1, 1, 0,                                                                    \
+    6, 0x24, 2, 1, 5, 0,                                                                             \
+    6, 0x24, 2, 2, 6, 0,                                                                             \
+    9, 0x24, 3, 1, 7, 1, 6, 1, 0,                                                                    \
+    9, 0x24, 3, 2, 8, 1, 5, 1, 0,                                                                    \
+    9, 5, 0x01, 2, 64, 0, 0, 0, 0,                                                                   \
+    6, 0x25, 1, 2, 1, 5,                                                                             \
+    9, 5, 0x81, 2, 64, 0, 0, 0, 0,                                                                   \
+    6, 0x25, 1, 2, 3, 7,
+#else
+#define MIDI2_LEN 0
 #define D_MIDI(m)                                                                                    \
     9, 4, (m), 0, 2, 1, 3, 0, 0,                                                                     \
     7, 0x24, 1, 0x00, 0x01, 0x41, 0x00,                                                              \
@@ -433,9 +459,10 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
     5, 0x25, 1, 1, 1,                                                                                \
     9, 5, 0x81, 2, 64, 0, 0, 0, 0,                                                                   \
     5, 0x25, 1, 1, 3,
+#endif
 #define D_AUDIO(a) D_AC(a) D_MIDI((a) + 1) D_AS((a) + 2) D_ASO((a) + 3)   /* audio + MIDI from interface a */
 #define AUD_NIF (2 + FELUCCA_UAC + FELUCCA_UAC_OUT)
-#define AUD_LEN (92 + (63 + FMT_LEN) * FELUCCA_UAC + (63 + FMT_OUT_LEN) * FELUCCA_UAC_OUT)
+#define AUD_LEN (92 + MIDI2_LEN + (63 + FMT_LEN) * FELUCCA_UAC + (63 + FMT_OUT_LEN) * FELUCCA_UAC_OUT)
 #define D_CDC(c)                                                                                     \
     D_IAD((c), 2, 2, 2, 1),                                /* IAD: CDC ACM */                           \
     9, 4, (c), 0, 1, 2, 2, 1, 0,                           /* communication */                          \
@@ -449,7 +476,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
     7, 5, 0x83, 2, 64, 0, 0,                               /* EP3 IN bulk */
 #define CDC_LEN 66                                         /* with its IAD */
 #define BCD_LO(cdc)                                                                                  \
-    (0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K) + 0x08 * FELUCCA_UAC_AS_FIRST + 0x40 * FELUCCA_UAC_OUT + ((cdc) ? 0x01 + 2 * FELUCCA_USB_LAYOUT : 0))
+    (0x20 * (MIDI2_LEN != 0) + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K) + 0x08 * FELUCCA_UAC_AS_FIRST + 0x40 * FELUCCA_UAC_OUT + ((cdc) ? 0x01 + 2 * FELUCCA_USB_LAYOUT : 0))
 #define D_DEV(bcdusb, cls, sub, proto, cdc)                                                          \
     18, 1, (bcdusb) & 0xFF, (bcdusb) >> 8, (cls), (sub), (proto), 64, 0x09, 0x12, FELUCCA_USB_PID & 0xFF, \
     FELUCCA_USB_PID >> 8, BCD_LO(cdc), 0x03, 1, 2, 0, 1
@@ -1151,6 +1178,12 @@ static void sysex_byte(uint8_t b)
 static void midi_in_event(uint32_t pkt)                 /* one USB-MIDI event packet */
 {
     uint32_t cin = pkt & 15u, st = (pkt >> 8) & 0xFFu;
+#if GLASS
+    if ((pkt & 0xF0u) == 0x10u) {                      /* the second cable: for Glass (bribe/ble/ble_glass.c) */
+        glass_from_deluge(pkt, fm1_ms);
+        return;
+    }
+#endif
     if (cin >= 4u && cin <= 7u) {
         uint32_t k, nb = cin == 4u || cin == 7u ? 3u : cin == 6u ? 2u : 1u;
         for (k = 0; k < nb; k++)
@@ -1266,7 +1299,13 @@ static void ota_frame_done(void)
 static void ep1_tx(void)
 {
     uint32_t csr, n = 0;
-#if FELUCCA_OTA
+#if GLASS
+    static uint32_t gl;                                 /* the next one for Glass's cable, 0 none */
+    if (!gl)
+        gl = glass_to_deluge(fm1_ms);
+    if (mo_w == mo_r && so_w == so_r && !gl)
+        return;
+#elif FELUCCA_OTA
     if (mo_w == mo_r && so_w == so_r)
         return;
 #else
@@ -1304,6 +1343,16 @@ static void ep1_tx(void)
         RING_PUBLISH();
         mo_r++;
     }
+#if GLASS
+    while (gl && n < 64u) {
+        ep1tx[n] = (uint8_t)gl;
+        ep1tx[n + 1] = (uint8_t)(gl >> 8);
+        ep1tx[n + 2] = (uint8_t)(gl >> 16);
+        ep1tx[n + 3] = (uint8_t)(gl >> 24);
+        n += 4u;
+        gl = glass_to_deluge(fm1_ms);
+    }
+#endif
     if (!n)
         return;
     fm1_usb_ep_send(1, ep1tx, n);
